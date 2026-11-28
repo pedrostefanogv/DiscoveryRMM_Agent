@@ -174,3 +174,51 @@ func TestAnnotationStore_TTLFadeAndPrune(t *testing.T) {
 		t.Fatalf("esperava 0 shapes e nextWake=0 após expirar")
 	}
 }
+
+func TestAnnotationStore_MagnifierLifecycleAndClamp(t *testing.T) {
+	store := NewAnnotationStore()
+	now := time.Unix(2000, 0)
+
+	// Desativar quando já inativa não muda estado
+	changed, err := store.Apply([]byte(`{"op":"magnifier","active":false}`), now)
+	if err != nil || changed {
+		t.Fatalf("esperava changed=false e err=nil, obteve changed=%v err=%v", changed, err)
+	}
+
+	// Ativar com valores fora dos limites faz clamp
+	changed, err = store.Apply([]byte(`{"op":"magnifier","active":true,"x":-0.3,"y":1.4,"zoom":9,"radius":0.9,"pinned":true}`), now)
+	if err != nil || !changed {
+		t.Fatalf("Apply(magnifier active) falhou: changed=%v err=%v", changed, err)
+	}
+	mag := store.Magnifier()
+	if mag == nil {
+		t.Fatalf("esperava magnifier ativo")
+	}
+	if mag.X != 0 || mag.Y != 1 || mag.Zoom != MaxMagnifierZoom || mag.Radius != MaxMagnifierRadius || !mag.Pinned {
+		t.Fatalf("valores após clamp inesperados: %+v", mag)
+	}
+
+	// Atualizar posição e desativar
+	changed, err = store.Apply([]byte(`{"op":"magnifier","active":true,"x":0.4,"y":0.6,"zoom":2.5,"radius":0.2,"pinned":false}`), now)
+	if err != nil || !changed {
+		t.Fatalf("atualização da lupa falhou: changed=%v err=%v", changed, err)
+	}
+	mag = store.Magnifier()
+	if mag == nil || mag.X != 0.4 || mag.Y != 0.6 || mag.Zoom != 2.5 || mag.Radius != 0.2 || mag.Pinned {
+		t.Fatalf("estado atualizado inesperado: %+v", mag)
+	}
+
+	changed, err = store.Apply([]byte(`{"op":"magnifier","active":false}`), now)
+	if err != nil || !changed {
+		t.Fatalf("desativação da lupa falhou: changed=%v err=%v", changed, err)
+	}
+	if store.Magnifier() != nil {
+		t.Fatalf("esperava magnifier nil após desativação")
+	}
+
+	// Clear também desativa a lupa
+	_, _ = store.Apply([]byte(`{"op":"magnifier","active":true,"x":0.5,"y":0.5,"zoom":2,"radius":0.15}`), now)
+	if !store.Clear() || store.Magnifier() != nil {
+		t.Fatalf("esperava Clear() limpar também a lupa")
+	}
+}

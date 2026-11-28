@@ -27,6 +27,15 @@ const (
 	defaultAnnotationWidth float64 = 4
 	minAnnotationWidth     float64 = 1
 	maxAnnotationWidth     float64 = 24
+
+	// Limites e padrões da lupa remota.
+	MinMagnifierZoom     float64 = 1.5
+	MaxMagnifierZoom     float64 = 5.0
+	DefaultMagnifierZoom float64 = 2.0
+
+	MinMagnifierRadius     float64 = 0.05
+	MaxMagnifierRadius     float64 = 0.45
+	DefaultMagnifierRadius float64 = 0.15
 )
 
 // AnnotationTool identifica o tipo geométrico da anotação.
@@ -56,6 +65,23 @@ type AnnotationCommand struct {
 	Width  float64           `json:"width,omitempty"`
 	TTLMs  int               `json:"ttlMs,omitempty"`
 	Points []AnnotationPoint `json:"points,omitempty"`
+
+	// Campos opcionais para op == "magnifier"
+	Active bool    `json:"active,omitempty"`
+	X      float64 `json:"x,omitempty"`
+	Y      float64 `json:"y,omitempty"`
+	Zoom   float64 `json:"zoom,omitempty"`
+	Radius float64 `json:"radius,omitempty"`
+	Pinned bool    `json:"pinned,omitempty"`
+}
+
+// AnnotationMagnifier representa o estado ativo da lupa remota.
+type AnnotationMagnifier struct {
+	X      float64
+	Y      float64
+	Zoom   float64
+	Radius float64
+	Pinned bool
 }
 
 // AnnotationShape representa uma anotação validada pronta para renderização.
@@ -72,8 +98,9 @@ type AnnotationShape struct {
 
 // AnnotationStore gerencia o conjunto ativo de anotações de forma thread-safe.
 type AnnotationStore struct {
-	mu     sync.Mutex
-	shapes []AnnotationShape
+	mu        sync.Mutex
+	shapes    []AnnotationShape
+	magnifier *AnnotationMagnifier
 }
 
 // NewAnnotationStore cria um novo store de anotações vazio.
@@ -135,18 +162,65 @@ func (s *AnnotationStore) Apply(raw []byte, now time.Time) (bool, error) {
 	case "clear":
 		return s.Clear(), nil
 
+	case "magnifier":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !cmd.Active {
+			if s.magnifier == nil {
+				return false, nil
+			}
+			s.magnifier = nil
+			return true, nil
+		}
+		zoom := cmd.Zoom
+		if math.IsNaN(zoom) || math.IsInf(zoom, 0) || zoom <= 0 {
+			zoom = DefaultMagnifierZoom
+		} else if zoom < MinMagnifierZoom {
+			zoom = MinMagnifierZoom
+		} else if zoom > MaxMagnifierZoom {
+			zoom = MaxMagnifierZoom
+		}
+		radius := cmd.Radius
+		if math.IsNaN(radius) || math.IsInf(radius, 0) || radius <= 0 {
+			radius = DefaultMagnifierRadius
+		} else if radius < MinMagnifierRadius {
+			radius = MinMagnifierRadius
+		} else if radius > MaxMagnifierRadius {
+			radius = MaxMagnifierRadius
+		}
+		s.magnifier = &AnnotationMagnifier{
+			X:      clamp01(cmd.X),
+			Y:      clamp01(cmd.Y),
+			Zoom:   zoom,
+			Radius: radius,
+			Pinned: cmd.Pinned,
+		}
+		return true, nil
+
 	default:
 		return false, fmt.Errorf("operação de anotação desconhecida: %q", cmd.Op)
 	}
 }
 
-// Clear remove todas as anotações ativas.
+// Clear remove todas as anotações ativas e desativa a lupa.
 func (s *AnnotationStore) Clear() bool {
 	s.mu.Lock()
-	changed := len(s.shapes) > 0
+	changed := len(s.shapes) > 0 || s.magnifier != nil
 	s.shapes = nil
+	s.magnifier = nil
 	s.mu.Unlock()
 	return changed
+}
+
+// Magnifier devolve uma cópia do estado atual da lupa (ou nil quando inativa).
+func (s *AnnotationStore) Magnifier() *AnnotationMagnifier {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.magnifier == nil {
+		return nil
+	}
+	cp := *s.magnifier
+	return &cp
 }
 
 // Prune remove anotações expiradas e informa se algo foi removido.

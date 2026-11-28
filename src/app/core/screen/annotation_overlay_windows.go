@@ -23,10 +23,14 @@ const (
 	msgAnnotationRedraw = 0x8000 + 1 // WM_APP + 1
 	msgAnnotationClose  = 0x8000 + 2 // WM_APP + 2
 
-	timerAnnotationFade    = 1
-	timerAnnotationTopmost = 2
-	annotationFadeTickMS   = 33
-	annotationTopmostMS    = 1000
+	timerAnnotationFade       = 1
+	timerAnnotationTopmost    = 2
+	timerAnnotationMagRefresh = 3
+	annotationFadeTickMS      = 33
+	annotationTopmostMS       = 1000
+	annotationMagRefreshMS    = 250
+
+	annoSrcCopy = 0x00CC0020
 
 	maNoActivate = 3
 	swHide       = 0
@@ -68,6 +72,8 @@ var (
 	procAnnoCreateDIBSection     = annoGdi32.NewProc("CreateDIBSection")
 	procAnnoSelectObject         = annoGdi32.NewProc("SelectObject")
 	procAnnoDeleteObject         = annoGdi32.NewProc("DeleteObject")
+	procAnnoBitBlt               = annoGdi32.NewProc("BitBlt")
+	procAnnoGdiFlush             = annoGdi32.NewProc("GdiFlush")
 	procAnnoGetModuleHandleW     = annoKernel32.NewProc("GetModuleHandleW")
 )
 
@@ -143,6 +149,16 @@ type AnnotationOverlay struct {
 	dibBits      unsafe.Pointer
 	dibW         int
 	dibH         int
+
+	magSnapDC        uintptr
+	magSnapBitmap    uintptr
+	magSnapOldBitmap uintptr
+	magSnapBits      unsafe.Pointer
+	magSnapW         int
+	magSnapH         int
+	magSnapValid     bool
+	magPrevRect      image.Rectangle
+	magRefreshActive bool
 
 	closed  atomic.Bool
 	readyCh chan struct{}
@@ -304,6 +320,7 @@ func (o *AnnotationOverlay) runLoop() {
 	}
 
 	o.releaseDIB()
+	o.releaseMagSnap()
 	annoInstancesMu.Lock()
 	delete(annoInstances, hwnd)
 	annoInstancesMu.Unlock()
@@ -337,17 +354,24 @@ func annotationWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 				o.redraw()
 			case timerAnnotationTopmost:
 				o.reassertTopmost()
+			case timerAnnotationMagRefresh:
+				o.mu.Lock()
+				b := o.bounds
+				o.mu.Unlock()
+				o.refreshMagSnapOutside(b, o.magPrevRect)
 			}
 		}
 		return 0
 	case msgAnnotationClose:
 		procAnnoKillTimer.Call(hwnd, timerAnnotationFade)
 		procAnnoKillTimer.Call(hwnd, timerAnnotationTopmost)
+		procAnnoKillTimer.Call(hwnd, timerAnnotationMagRefresh)
 		procAnnoDestroyWindow.Call(hwnd)
 		return 0
 	case winui.MsgDestroy:
 		procAnnoKillTimer.Call(hwnd, timerAnnotationFade)
 		procAnnoKillTimer.Call(hwnd, timerAnnotationTopmost)
+		procAnnoKillTimer.Call(hwnd, timerAnnotationMagRefresh)
 		procAnnoPostQuitMessage.Call(0)
 		return 0
 	}
@@ -385,7 +409,14 @@ func (o *AnnotationOverlay) redraw() {
 	}
 
 	shapes, nextWake := o.store.Snapshot(time.Now())
-	if len(shapes) == 0 || bounds.Dx() <= 0 || bounds.Dy() <= 0 {
+	mag := o.store.Magnifier()
+	if (len(shapes) == 0 && mag == nil) || bounds.Dx() <= 0 || bounds.Dy() <= 0 {
+		if o.magRefreshActive {
+			procAnnoKillTimer.Call(hwnd, timerAnnotationMagRefresh)
+			o.magRefreshActive = false
+		}
+		o.releaseMagSnap()
+		o.magPrevRect = image.Rectangle{}
 		if wasVisible {
 			procAnnoShowWindow.Call(hwnd, swHide)
 			procAnnoKillTimer.Call(hwnd, timerAnnotationTopmost)
@@ -407,15 +438,59 @@ func (o *AnnotationOverlay) redraw() {
 		return
 	}
 
+	if mag == nil {
+		if o.magRefreshActive {
+			procAnnoKillTimer.Call(hwnd, timerAnnotationMagRefresh)
+			o.magRefreshActive = false
+		}
+		o.releaseMagSnap()
+		o.magPrevRect = image.Rectangle{}
+	} else {
+		if !o.magSnapValid || o.magSnapW != w || o.magSnapH != h {
+			o.captureFullMagSnap(bounds)
+		}
+		if o.magSnapValid && !o.magRefreshActive {
+			procAnnoSetTimer.Call(hwnd, timerAnnotationMagRefresh, annotationMagRefreshMS, 0)
+			o.magRefreshActive = true
+		}
+	}
+
 	// Zera todos os pixels para ARGB = 0x00000000 (100% transparente).
 	byteLen := w * h * 4
-	clear(unsafe.Slice((*byte)(o.dibBits), byteLen))
+	dstSlice := unsafe.Slice((*byte)(o.dibBits), byteLen)
+	clear(dstSlice)
 
-	if canvas := winui.NewPARGBCanvas(o.dibBits, w, h); canvas != nil {
-		for _, sh := range shapes {
-			drawAnnotationShapeGDIPlus(canvas, w, h, sh)
+	if len(shapes) > 0 {
+		if canvas := winui.NewPARGBCanvas(o.dibBits, w, h); canvas != nil {
+			for _, sh := range shapes {
+				drawAnnotationShapeGDIPlus(canvas, w, h, sh)
+			}
+			canvas.Close()
 		}
-		canvas.Close()
+	}
+
+	if mag != nil && o.magSnapValid && o.magSnapBits != nil && o.magSnapW == w && o.magSnapH == h {
+		minDim := float64(w)
+		if float64(h) < minDim {
+			minDim = float64(h)
+		}
+		radiusPx := mag.Radius * minDim
+		if radiusPx < 24 {
+			radiusPx = 24
+		}
+		if maxR := minDim * 0.45; radiusPx > maxR {
+			radiusPx = maxR
+		}
+		cx := mag.X * float64(w)
+		cy := mag.Y * float64(h)
+		snapSlice := unsafe.Slice((*byte)(o.magSnapBits), byteLen)
+		drawMagnifierLens(dstSlice, snapSlice, w, h, cx, cy, radiusPx, mag.Zoom)
+		if canvas := winui.NewPARGBCanvas(o.dibBits, w, h); canvas != nil {
+			drawMagnifierChromeGDIPlus(canvas, cx, cy, radiusPx, mag.Pinned)
+			canvas.Close()
+		}
+		pad := int(math.Ceil(radiusPx)) + 20
+		o.magPrevRect = image.Rect(int(cx)-pad, int(cy)-pad, int(cx)+pad, int(cy)+pad).Intersect(image.Rect(0, 0, w, h))
 	}
 
 	ptDst := annoPoint{X: int32(bounds.Min.X), Y: int32(bounds.Min.Y)}
@@ -540,6 +615,383 @@ func (o *AnnotationOverlay) releaseDIB() {
 	o.dibBits = nil
 	o.dibW = 0
 	o.dibH = 0
+}
+
+func (o *AnnotationOverlay) ensureMagSnap(w, h int) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	if o.magSnapDC != 0 && o.magSnapW == w && o.magSnapH == h && o.magSnapBits != nil {
+		return true
+	}
+	o.releaseMagSnap()
+
+	screenDC, _, _ := procAnnoGetDC.Call(0)
+	if screenDC == 0 {
+		return false
+	}
+	defer procAnnoReleaseDC.Call(0, screenDC)
+
+	dc, _, _ := procAnnoCreateCompatibleDC.Call(screenDC)
+	if dc == 0 {
+		return false
+	}
+
+	bmi := annoBitmapInfoHeader{
+		Size:        uint32(unsafe.Sizeof(annoBitmapInfoHeader{})),
+		Width:       int32(w),
+		Height:      -int32(h),
+		Planes:      1,
+		BitCount:    32,
+		Compression: 0,
+	}
+
+	var bits unsafe.Pointer
+	bmp, _, _ := procAnnoCreateDIBSection.Call(
+		dc,
+		uintptr(unsafe.Pointer(&bmi)),
+		0,
+		uintptr(unsafe.Pointer(&bits)),
+		0,
+		0,
+	)
+	if bmp == 0 || bits == nil {
+		procAnnoDeleteDC.Call(dc)
+		return false
+	}
+
+	oldBmp, _, _ := procAnnoSelectObject.Call(dc, bmp)
+	o.magSnapDC = dc
+	o.magSnapBitmap = bmp
+	o.magSnapOldBitmap = oldBmp
+	o.magSnapBits = bits
+	o.magSnapW = w
+	o.magSnapH = h
+	return true
+}
+
+func (o *AnnotationOverlay) releaseMagSnap() {
+	o.magSnapValid = false
+	if o.magSnapDC == 0 {
+		return
+	}
+	if o.magSnapOldBitmap != 0 {
+		procAnnoSelectObject.Call(o.magSnapDC, o.magSnapOldBitmap)
+	}
+	if o.magSnapBitmap != 0 {
+		procAnnoDeleteObject.Call(o.magSnapBitmap)
+	}
+	procAnnoDeleteDC.Call(o.magSnapDC)
+	o.magSnapDC = 0
+	o.magSnapBitmap = 0
+	o.magSnapOldBitmap = 0
+	o.magSnapBits = nil
+	o.magSnapW = 0
+	o.magSnapH = 0
+}
+
+func (o *AnnotationOverlay) captureFullMagSnap(bounds image.Rectangle) bool {
+	w, h := bounds.Dx(), bounds.Dy()
+	if !o.ensureMagSnap(w, h) {
+		return false
+	}
+	screenDC, _, _ := procAnnoGetDC.Call(0)
+	if screenDC == 0 {
+		return false
+	}
+	defer procAnnoReleaseDC.Call(0, screenDC)
+
+	ret, _, _ := procAnnoBitBlt.Call(
+		o.magSnapDC,
+		0, 0,
+		uintptr(w), uintptr(h),
+		screenDC,
+		uintptr(bounds.Min.X), uintptr(bounds.Min.Y),
+		annoSrcCopy,
+	)
+	if ret == 0 {
+		return false
+	}
+	procAnnoGdiFlush.Call()
+	o.magSnapValid = true
+	return true
+}
+
+func (o *AnnotationOverlay) refreshMagSnapOutside(bounds image.Rectangle, exclude image.Rectangle) {
+	w, h := bounds.Dx(), bounds.Dy()
+	if !o.magSnapValid || o.magSnapDC == 0 || o.magSnapW != w || o.magSnapH != h {
+		return
+	}
+	screenDC, _, _ := procAnnoGetDC.Call(0)
+	if screenDC == 0 {
+		return
+	}
+	defer procAnnoReleaseDC.Call(0, screenDC)
+
+	full := image.Rect(0, 0, w, h)
+	ex := exclude.Intersect(full)
+	var strips [4]image.Rectangle
+	n := 0
+	if ex.Empty() {
+		strips[0] = full
+		n = 1
+	} else {
+		if ex.Min.Y > 0 {
+			strips[n] = image.Rect(0, 0, w, ex.Min.Y)
+			n++
+		}
+		if ex.Max.Y < h {
+			strips[n] = image.Rect(0, ex.Max.Y, w, h)
+			n++
+		}
+		if ex.Min.X > 0 {
+			strips[n] = image.Rect(0, ex.Min.Y, ex.Min.X, ex.Max.Y)
+			n++
+		}
+		if ex.Max.X < w {
+			strips[n] = image.Rect(ex.Max.X, ex.Min.Y, w, ex.Max.Y)
+			n++
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		r := strips[i]
+		if r.Empty() {
+			continue
+		}
+		procAnnoBitBlt.Call(
+			o.magSnapDC,
+			uintptr(r.Min.X), uintptr(r.Min.Y),
+			uintptr(r.Dx()), uintptr(r.Dy()),
+			screenDC,
+			uintptr(bounds.Min.X+r.Min.X), uintptr(bounds.Min.Y+r.Min.Y),
+			annoSrcCopy,
+		)
+	}
+	procAnnoGdiFlush.Call()
+}
+
+// drawMagnifierLens renderiza a lente circular ampliada (com sombra externa e
+// amostragem bilinear) de snap para dst em formato 32bpp PARGB (BGRA).
+func drawMagnifierLens(dst, snap []byte, w, h int, cx, cy, radius, zoom float64) {
+	if w <= 0 || h <= 0 || radius <= 1 || zoom <= 0 {
+		return
+	}
+	need := w * h * 4
+	if len(dst) < need || len(snap) < need {
+		return
+	}
+
+	const shadowPad = 12.0
+	const shadowOffY = 3.0
+	outerR := radius + shadowPad
+
+	minX := int(math.Floor(cx - outerR - 1))
+	maxX := int(math.Ceil(cx + outerR + 1))
+	minY := int(math.Floor(cy - outerR - 1 + shadowOffY))
+	if int(math.Floor(cy-outerR-1)) < minY {
+		minY = int(math.Floor(cy - outerR - 1))
+	}
+	maxY := int(math.Ceil(cy + outerR + 1 + shadowOffY))
+	if minX < 0 {
+		minX = 0
+	}
+	if minY < 0 {
+		minY = 0
+	}
+	if maxX >= w {
+		maxX = w - 1
+	}
+	if maxY >= h {
+		maxY = h - 1
+	}
+
+	invZoom := 1.0 / zoom
+	stride := w * 4
+
+	for y := minY; y <= maxY; y++ {
+		dy := float64(y) + 0.5 - cy
+		dyShadow := dy - shadowOffY
+		rowOff := y * stride
+		for x := minX; x <= maxX; x++ {
+			dx := float64(x) + 0.5 - cx
+			dist := math.Hypot(dx, dy)
+			idx := rowOff + x*4
+
+			if dist > radius+0.5 {
+				distShadow := math.Hypot(dx, dyShadow)
+				if distShadow < outerR && distShadow > radius-0.5 {
+					t := 1.0 - (distShadow-radius)/shadowPad
+					if t > 0 {
+						if t > 1 {
+							t = 1
+						}
+						sa := uint8(math.Round(t * t * 110))
+						if sa > 0 {
+							// SrcOver PARGB para sombra preta (0,0,0,sa) sobre dst
+							invSa := 1.0 - float64(sa)/255.0
+							outB := uint8(math.Round(float64(dst[idx]) * invSa))
+							outG := uint8(math.Round(float64(dst[idx+1]) * invSa))
+							outR := uint8(math.Round(float64(dst[idx+2]) * invSa))
+							outA := uint8(math.Round(float64(sa) + float64(dst[idx+3])*invSa))
+							dst[idx] = clampUint8(outB, outA)
+							dst[idx+1] = clampUint8(outG, outA)
+							dst[idx+2] = clampUint8(outR, outA)
+							dst[idx+3] = outA
+						}
+					}
+				}
+				continue
+			}
+
+			// Antialiasing de 1px na borda da lente
+			cov := 1.0
+			if dist > radius-0.5 {
+				cov = (radius + 0.5) - dist
+				if cov < 0 {
+					cov = 0
+				} else if cov > 1 {
+					cov = 1
+				}
+			}
+
+			sx := cx + dx*invZoom - 0.5
+			sy := cy + dy*invZoom - 0.5
+
+			var b, g, r float64
+			if sx < 0 || sy < 0 || sx >= float64(w-1) || sy >= float64(h-1) {
+				if sx >= -0.5 && sy >= -0.5 && sx <= float64(w)-0.5 && sy <= float64(h)-0.5 {
+					ix := int(math.Round(sx))
+					iy := int(math.Round(sy))
+					if ix < 0 {
+						ix = 0
+					} else if ix >= w {
+						ix = w - 1
+					}
+					if iy < 0 {
+						iy = 0
+					} else if iy >= h {
+						iy = h - 1
+					}
+					sIdx := iy*stride + ix*4
+					b = float64(snap[sIdx])
+					g = float64(snap[sIdx+1])
+					r = float64(snap[sIdx+2])
+				} else {
+					// Cor de fundo #020617 (BGRA: 0x17, 0x06, 0x02)
+					b = 0x17
+					g = 0x06
+					r = 0x02
+				}
+			} else {
+				x0 := int(sx)
+				y0 := int(sy)
+				fx := sx - float64(x0)
+				fy := sy - float64(y0)
+				w00 := (1 - fx) * (1 - fy)
+				w10 := fx * (1 - fy)
+				w01 := (1 - fx) * fy
+				w11 := fx * fy
+
+				i00 := y0*stride + x0*4
+				i10 := i00 + 4
+				i01 := i00 + stride
+				i11 := i01 + 4
+
+				b = float64(snap[i00])*w00 + float64(snap[i10])*w10 + float64(snap[i01])*w01 + float64(snap[i11])*w11
+				g = float64(snap[i00+1])*w00 + float64(snap[i10+1])*w10 + float64(snap[i01+1])*w01 + float64(snap[i11+1])*w11
+				r = float64(snap[i00+2])*w00 + float64(snap[i10+2])*w10 + float64(snap[i01+2])*w01 + float64(snap[i11+2])*w11
+			}
+
+			alpha := uint8(math.Round(cov * 255))
+			scale := float64(alpha) / 255.0
+			srcB := clampUint8(uint8(math.Round(clampFloat(b, 0, 255)*scale)), alpha)
+			srcG := clampUint8(uint8(math.Round(clampFloat(g, 0, 255)*scale)), alpha)
+			srcR := clampUint8(uint8(math.Round(clampFloat(r, 0, 255)*scale)), alpha)
+
+			if alpha == 255 || dst[idx+3] == 0 {
+				dst[idx] = srcB
+				dst[idx+1] = srcG
+				dst[idx+2] = srcR
+				dst[idx+3] = alpha
+			} else {
+				// SrcOver PARGB na borda antialiased preservando formas/sombra atrás
+				invA := 1.0 - float64(alpha)/255.0
+				outA := uint8(math.Round(float64(alpha) + float64(dst[idx+3])*invA))
+				outB := uint8(math.Round(float64(srcB) + float64(dst[idx])*invA))
+				outG := uint8(math.Round(float64(srcG) + float64(dst[idx+1])*invA))
+				outR := uint8(math.Round(float64(srcR) + float64(dst[idx+2])*invA))
+				dst[idx] = clampUint8(outB, outA)
+				dst[idx+1] = clampUint8(outG, outA)
+				dst[idx+2] = clampUint8(outR, outA)
+				dst[idx+3] = outA
+			}
+		}
+	}
+}
+
+func clampUint8(v, maxVal uint8) uint8 {
+	if v > maxVal {
+		return maxVal
+	}
+	return v
+}
+
+func clampFloat(v, minVal, maxVal float64) float64 {
+	if v < minVal {
+		return minVal
+	}
+	if v > maxVal {
+		return maxVal
+	}
+	return v
+}
+
+func drawMagnifierChromeGDIPlus(canvas *winui.PARGBCanvas, cx, cy, radius float64, pinned bool) {
+	if canvas == nil || radius <= 4 {
+		return
+	}
+	// Retículo central sutil com vão no centro
+	reticleARGB := uint32(0x80FFFFFF)
+	reticlePolys := make([][]winui.PointF, 0, 4)
+	reticlePolys = append(reticlePolys, buildPolylinePolygons([]winui.PointF{
+		{X: float32(cx - 10), Y: float32(cy)},
+		{X: float32(cx - 4), Y: float32(cy)},
+	}, 1.2)...)
+	reticlePolys = append(reticlePolys, buildPolylinePolygons([]winui.PointF{
+		{X: float32(cx + 4), Y: float32(cy)},
+		{X: float32(cx + 10), Y: float32(cy)},
+	}, 1.2)...)
+	reticlePolys = append(reticlePolys, buildPolylinePolygons([]winui.PointF{
+		{X: float32(cx), Y: float32(cy - 10)},
+		{X: float32(cx), Y: float32(cy - 4)},
+	}, 1.2)...)
+	reticlePolys = append(reticlePolys, buildPolylinePolygons([]winui.PointF{
+		{X: float32(cx), Y: float32(cy + 4)},
+		{X: float32(cx), Y: float32(cy + 10)},
+	}, 1.2)...)
+	canvas.FillPolygons(reticlePolys, reticleARGB, true)
+
+	// Anel externo escuro + anel principal (azul se fixada, branco se livre)
+	ringStroke := 2.0
+	ringARGB := uint32(0xE6FFFFFF)
+	if pinned {
+		ringStroke = 3.0
+		ringARGB = uint32(0xFF3B82F6)
+	}
+	outerPolys := buildEllipseRingPolygons(
+		cx-(radius+1.5), cy-(radius+1.5),
+		cx+(radius+1.5), cy+(radius+1.5),
+		1.2,
+	)
+	canvas.FillPolygons(outerPolys, 0x73000000, false)
+
+	mainPolys := buildEllipseRingPolygons(
+		cx-radius, cy-radius,
+		cx+radius, cy+radius,
+		ringStroke,
+	)
+	canvas.FillPolygons(mainPolys, ringARGB, false)
 }
 
 func drawAnnotationShapeGDIPlus(canvas *winui.PARGBCanvas, w, h int, sh AnnotationShape) {
