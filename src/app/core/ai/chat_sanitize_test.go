@@ -93,3 +93,25 @@ func TestSanitizeAssistantText_NoLeak(t *testing.T) {
 		t.Fatalf("texto limpo alterado: %q", clean)
 	}
 }
+
+func TestSanitizeAssistantText_ModernDSMLVariants(t *testing.T) {
+	s1 := "Vou fazer uma verificação.\n<｜DSML｜ function_calls>\n<｜DSML｜ invoke name=\"get_agent_sensors\">\n</｜DSML｜ invoke>\n</｜DSML｜ function_calls>"
+	s2 := "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"event_log\">\n<｜DSML｜parameter name=\"action\" string=\"true\">query</｜DSML｜parameter>\n<｜DSML｜parameter name=\"limit\" string=\"false\">15</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>"
+	s3 := "Vou fazer uma verificação.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_agent_sensors\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+	s4 := "=\"get_agent_sensors\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+
+	c1, r1 := sanitizeAssistantText(s1)
+	if !r1 || c1 != "Vou fazer uma verificação." {
+		t.Fatalf("S1 inesperado: removed=%v clean=%q", r1, c1)
+	}
+
+	for i, sample := range []string{s1, s2, s3, s4} {
+		clean, removed := sanitizeAssistantText(sample)
+		if !removed {
+			t.Fatalf("S%d: esperado removed=true", i+1)
+		}
+		if strings.Contains(clean, "DSML") {
+			t.Fatalf("S%d: vazamento DSML não removido: %q", i+1, clean)
+		}
+	}
+}

@@ -122,6 +122,12 @@ func (a *App) SetNativeNotifications(ns uiNotifications) {
 			a.openChatFromNotification()
 			return
 		}
+		// Clique no toast de mensagem recebida no Chat de Suporte: traz a janela
+		// para a frente e abre a aba do suporte (não a do Chat IA).
+		if result.Response.ID == supportChatMessageNotificationID {
+			a.openSupportChatFromNotification()
+			return
+		}
 		// Clique no toast nativo de uma automation task ("Toast nativo do app"):
 		// traz a janela do agent para a frente (o detalhe fica na tarefa/historico).
 		if strings.HasPrefix(result.Response.ID, "automation-") {

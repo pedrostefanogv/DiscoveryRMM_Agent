@@ -66,8 +66,9 @@ var a2uiRendered = false;
 var LEAK_OPEN_A2UI = "```a2ui";
 var LEAK_OPEN_JSON = "```json";
 var LEAK_OPEN_FENCE = "```";
-var DSML_OPEN_RE = /<[｜|]DSML[｜|][a-z_]*>/;
-var DSML_CLOSE_RE = /<\/[｜|]DSML[｜|][a-z_]*>/;
+var DSML_OPEN_RE = /<\s*\/?\s*[｜|]\s*DSML\s*[｜|][^>]*>/;
+var DSML_CLOSE_RE = /<\s*\/\s*[｜|]\s*DSML\s*[｜|]\s*([a-z_]+)\s*>/i;
+var DSML_OUTER_SECTIONS = { function_calls: true, tool_calls: true, calls: true, tool_invokes: true };
 // Padrões de vazamento dentro de blocos ```json (usados pelo filtro e pela
 // sanitização final).
 var INVOKE_ARRAY_RE = /^\s*\[\s*\{\s*"name"\s*:/;
@@ -108,7 +109,7 @@ function filterA2uiTokens(token) {
       var candidates = [];
       if (openA2ui !== -1) candidates.push({ idx: openA2ui, kind: "a2ui", len: LEAK_OPEN_A2UI.length });
       if (openJson !== -1) candidates.push({ idx: openJson, kind: "json", len: LEAK_OPEN_JSON.length });
-      if (openDsml !== -1) candidates.push({ idx: openDsml, kind: "dsml", len: f.buffer.match(DSML_OPEN_RE)[0].length });
+      if (openDsml !== -1) candidates.push({ idx: openDsml, kind: "dsml", len: 0 });
       if (openThink !== -1) {
         var thinkMatch = f.buffer.match(THINK_OPEN_RE)[0];
         candidates.push({ idx: openThink, kind: "think", len: thinkMatch.length });
@@ -191,19 +192,32 @@ function filterA2uiTokens(token) {
       f.state = "";
       progress = true;
     } else if (f.state === "dsml") {
-      // Dentro de marcação DSML: procura o fechamento </｜DSML｜...>.
-      var closeD = f.buffer.search(DSML_CLOSE_RE);
-      if (closeD === -1) {
-        // Sem fechamento ainda: descarta tudo, mantendo os últimos 24 chars
-        // (sufixo potencial de "</｜DSML｜tool_invokes>", ~21 chars).
-        var keepD = Math.min(24, f.buffer.length);
+      // Dentro de marcação DSML: procura o próximo fechamento </｜DSML｜...>.
+      var closeMatch = f.buffer.match(DSML_CLOSE_RE);
+      if (!closeMatch) {
+        // Sem fechamento ainda: descarta tudo, mantendo os últimos 64 chars
+        // (tags de fechamento com espaços podem passar de 24 chars).
+        var keepD = Math.min(64, f.buffer.length);
         f.buffer = f.buffer.slice(f.buffer.length - keepD);
         break;
       }
-      var matchD = f.buffer.match(DSML_CLOSE_RE)[0];
-      f.buffer = f.buffer.slice(closeD + matchD.length);
-      f.state = "";
-      progress = true;
+      var section = (closeMatch[1] || "").toLowerCase();
+      f.buffer = f.buffer.slice(closeMatch.index + closeMatch[0].length);
+      if (DSML_OUTER_SECTIONS[section]) {
+        f.state = "";
+        progress = true;
+      } else {
+        var restD = f.buffer.replace(/^\s+/, "");
+        if (restD.length === 0) {
+          break;
+        }
+        if (restD.charAt(0) === "<") {
+          progress = true;
+        } else {
+          f.state = "";
+          progress = true;
+        }
+      }
     }
   }
 
@@ -211,9 +225,14 @@ function filterA2uiTokens(token) {
 }
 
 // Padrões de vazamento de tool calls emitidos como TEXTO pelo LLM.
-// 1. Marcação DSML nativa do modelo: <｜DSML｜tool_invokes>... (separador
-//    ｜ fullwidth ou | ASCII).
-var DSML_TAG_RE = /<\/?[｜|]DSML[｜|][a-z_]*>/g;
+// 1. Marcação DSML nativa do modelo: <｜DSML｜ function_calls>... (separador
+//    ｜ fullwidth ou | ASCII, com espaços e atributos opcionais).
+var DSML_OUTER_BLOCK_RE = /<\s*[｜|]\s*DSML\s*[｜|]\s*(?:function_calls|tool_calls|calls|tool_invokes)\b[^>]*>[\s\S]*?<\s*\/\s*[｜|]\s*DSML\s*[｜|]\s*(?:function_calls|tool_calls|calls|tool_invokes)\s*>/gi;
+var DSML_INVOKE_BLOCK_RE = /<\s*[｜|]\s*DSML\s*[｜|]\s*invoke\b[^>]*>[\s\S]*?<\s*\/\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s*>/gi;
+var DSML_PARAMETER_BLOCK_RE = /<\s*[｜|]\s*DSML\s*[｜|]\s*parameter\b[^>]*>[\s\S]*?<\s*\/\s*[｜|]\s*DSML\s*[｜|]\s*parameter\s*>/gi;
+var DSML_UNCLOSED_TAIL_RE = /<\s*[｜|]\s*DSML\s*[｜|][\s\S]*$/gi;
+var DSML_TAG_RE = /<\s*\/?\s*[｜|]\s*DSML\s*[｜|][^>]*>/gi;
+var DSML_FRAGMENT_RE = /\/?\s*[｜|]\s*DSML\s*[｜|][^>\n]*>/gi;
 // 2. Tags <invoke>/<parameter>/<tool_invokes> soltas.
 var INVOKE_TAG_RE = /<\/?[｜|]?(?:invoke|parameter|tool_invokes)[｜|]?(?:\s[^>]*)?>/g;
 // 3. Bloco ```json cujo corpo é array de invokes ou ação A2UI.
@@ -225,9 +244,14 @@ var JSON_FENCE_RE = /```(?:json)?\s*([\s\S]*?)```/g;
 function sanitizeLeakedToolCalls(text) {
   if (!text) return text;
   var clean = text;
-  // Remove tags DSML e invoke/parameter soltas (o conteúdo entre elas em
-  // streaming é filtrado pelo buffer; aqui removemos o que sobrou).
-  clean = clean.replace(DSML_TAG_RE, "");
+  // Remove blocos DSML, caudas abertas e tags/fragmentos restantes.
+  clean = clean
+    .replace(DSML_OUTER_BLOCK_RE, "")
+    .replace(DSML_INVOKE_BLOCK_RE, "")
+    .replace(DSML_PARAMETER_BLOCK_RE, "")
+    .replace(DSML_UNCLOSED_TAIL_RE, "")
+    .replace(DSML_TAG_RE, "")
+    .replace(DSML_FRAGMENT_RE, "");
   clean = clean.replace(INVOKE_TAG_RE, "");
   // Remove blocos de raciocínio <think>...</think> (e variantes) e tags
   // soltas — planejamento interno do modelo nunca deve vazar na conversa.

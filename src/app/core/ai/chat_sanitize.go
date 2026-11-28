@@ -20,14 +20,25 @@ import (
 // aplicada em camadas: backend (multi-round + fallback) e frontend (streaming).
 
 var (
-	// dsmlBlockRe captura a marcação DSML nativa do modelo. Formato real:
-	// <｜DSML｜tool_invokes>...</｜DSML｜tool_invokes> (separador ｜ fullwidth
-	// ou | ASCII, nome da seção em [a-z_]).
-	dsmlBlockRe = regexp.MustCompile(`(?s)<[/]?[｜|]DSML[｜|][a-z_]*>.*?<[/][｜|]DSML[｜|][a-z_]*>`)
+	// dsmlOuterBlockRe captura blocos externos DSML completos:
+	// <｜DSML｜ function_calls>...</｜DSML｜ function_calls> (e variantes
+	// tool_calls, calls, tool_invokes, com espaços e atributos opcionais).
+	dsmlOuterBlockRe = regexp.MustCompile(`(?is)<\s*[｜|]\s*DSML\s*[｜|]\s*(?:function_calls|tool_calls|calls|tool_invokes)\b[^>]*>[\s\S]*?<\s*/\s*[｜|]\s*DSML\s*[｜|]\s*(?:function_calls|tool_calls|calls|tool_invokes)\s*>`)
 
-	// dsmlOrphanRe captura tags DSML órfãs (sem par de abertura/fechamento
-	// completo — ex.: stream cortado no meio).
-	dsmlOrphanRe = regexp.MustCompile(`</?[｜|]DSML[｜|][a-z_]*>`)
+	// dsmlInvokeBlockRe captura blocos <｜DSML｜ invoke ...>...</｜DSML｜ invoke>.
+	dsmlInvokeBlockRe = regexp.MustCompile(`(?is)<\s*[｜|]\s*DSML\s*[｜|]\s*invoke\b[^>]*>[\s\S]*?<\s*/\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s*>`)
+
+	// dsmlParameterBlockRe captura blocos <｜DSML｜ parameter ...>...</｜DSML｜ parameter>.
+	dsmlParameterBlockRe = regexp.MustCompile(`(?is)<\s*[｜|]\s*DSML\s*[｜|]\s*parameter\b[^>]*>[\s\S]*?<\s*/\s*[｜|]\s*DSML\s*[｜|]\s*parameter\s*>`)
+
+	// dsmlUnclosedTailRe corta aberturas DSML sem fechamento (ex.: stream truncado).
+	dsmlUnclosedTailRe = regexp.MustCompile(`(?is)<\s*[｜|]\s*DSML\s*[｜|][\s\S]*$`)
+
+	// dsmlAnyTagRe captura qualquer tag DSML restante (incluindo fechamentos órfãos).
+	dsmlAnyTagRe = regexp.MustCompile(`(?is)<\s*/?\s*[｜|]\s*DSML\s*[｜|][^>]*>`)
+
+	// dsmlFragmentRe captura fragmentos DSML sem '<' inicial.
+	dsmlFragmentRe = regexp.MustCompile(`(?i)/?\s*[｜|]\s*DSML\s*[｜|][^>\n]*>`)
 
 	// jsonFenceRe captura blocos de código ```json ... ``` (ou ``` ... ```).
 	jsonFenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(.*?)```")
@@ -58,17 +69,21 @@ func sanitizeAssistantText(text string) (string, bool) {
 	clean := text
 	removed := false
 
-	// 1. Remove blocos DSML completos (com conteúdo).
-	if dsmlBlockRe.MatchString(clean) {
-		clean = dsmlBlockRe.ReplaceAllString(clean, "")
-		removed = true
+	// 1. Remove blocos DSML (externo, invoke, parameter), cauda aberta e tags/fragmentos restantes.
+	for _, re := range []*regexp.Regexp{
+		dsmlOuterBlockRe,
+		dsmlInvokeBlockRe,
+		dsmlParameterBlockRe,
+		dsmlUnclosedTailRe,
+		dsmlAnyTagRe,
+		dsmlFragmentRe,
+	} {
+		if re.MatchString(clean) {
+			clean = re.ReplaceAllString(clean, "")
+			removed = true
+		}
 	}
-	// 2. Remove tags DSML órfãs.
-	if dsmlOrphanRe.MatchString(clean) {
-		clean = dsmlOrphanRe.ReplaceAllString(clean, "")
-		removed = true
-	}
-	// 3. Remove <invoke>/<parameter>/<tool_invokes> soltos.
+	// 2. Remove <invoke>/<parameter>/<tool_invokes> soltos.
 	for _, re := range []*regexp.Regexp{invokeTagRe, parameterTagRe, toolInvokesTagRe} {
 		if re.MatchString(clean) {
 			clean = re.ReplaceAllString(clean, "")

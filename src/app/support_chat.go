@@ -57,6 +57,10 @@ func (a *App) supportChatService() *supportchat.Service {
 					a.setSupportChatLink(active)
 					a.EmitEvent(name, a.supportChatStateEventPayload(state)...)
 					a.syncSupportChatWindowFromEvent(name, data...)
+					// Mensagem NOVA do atendente com a janela fora de vista:
+					// toast nativo próprio (o convite tem o cartão dele em
+					// support_chat_invite_notification.go).
+					a.maybeNotifySupportChatMessage(state)
 					return
 				}
 			}

@@ -387,6 +387,14 @@ type App struct {
 	chatNotifyMu      sync.Mutex
 	chatNotifyPending bool
 	chatNotifyLastAt  time.Time
+	// ── Notificação nativa de mensagem RECEBIDA no Chat de Suporte ──
+	// O chat de suporte só avisava o CONVITE: uma mensagem do atendente durante
+	// a conversa não gerava toast nenhum e o usuário no tray/sem foco não via
+	// nada. lastMessage é a chave da última mensagem já notificada (dedupe de
+	// reentrega/replay) e lastMessageAt é o debounce da rajada.
+	supportChatNotifyMessageMu     sync.Mutex
+	supportChatNotifyLastMessage   string
+	supportChatNotifyLastMessageAt time.Time
 	// uiReady: o frontend já reportou estado (bindings carregados).
 	// pendingChatFocus: a abertura veio de clique em toast com o app fechado.
 	uiReady          atomic.Bool

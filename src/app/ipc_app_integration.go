@@ -606,6 +606,13 @@ func (a *App) startIPCClient() {
 				if name == supportChatStateEventName {
 					a.adoptSupportChatStateFromIPC(msg.Payload)
 					a.syncSupportChatWindowFromIPCPayload(msg.Payload)
+					// Modo companion: o processo do SERVIÇO é quem tem o NATS,
+					// mas só a UI tem o Wails/notificações — então o toast da
+					// mensagem recebida sai daqui (ver o comentário equivalente
+					// em support_chat_message_notification.go).
+					if state, ok := supportChatStateFromIPCPayload(msg.Payload); ok {
+						a.maybeNotifySupportChatMessage(state)
+					}
 				}
 				// Link REAL do canal publicado pelo SERVIÇO (o NATS não é
 				// desta processo). A UI guarda o valor e o repassa à janela
