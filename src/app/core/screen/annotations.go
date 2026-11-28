@@ -36,6 +36,10 @@ const (
 	MinMagnifierRadius     float64 = 0.05
 	MaxMagnifierRadius     float64 = 0.45
 	DefaultMagnifierRadius float64 = 0.15
+
+	// Limites e TTL do rastro do apontador laser ao vivo.
+	LaserTrailTTL       = 900 * time.Millisecond
+	MaxLaserTrailPoints = 48
 )
 
 // AnnotationTool identifica o tipo geométrico da anotação.
@@ -84,6 +88,20 @@ type AnnotationMagnifier struct {
 	Pinned bool
 }
 
+// AnnotationLaserPoint representa uma posição do apontador laser ao vivo.
+type AnnotationLaserPoint struct {
+	X  float64
+	Y  float64
+	At time.Time
+}
+
+// AnnotationLaser representa o ponteiro laser ao vivo com seu rastro recente.
+type AnnotationLaser struct {
+	ColorRGB uint32
+	Width    float64
+	Points   []AnnotationLaserPoint
+}
+
 // AnnotationShape representa uma anotação validada pronta para renderização.
 type AnnotationShape struct {
 	ID        string
@@ -101,6 +119,7 @@ type AnnotationStore struct {
 	mu        sync.Mutex
 	shapes    []AnnotationShape
 	magnifier *AnnotationMagnifier
+	laser     *AnnotationLaser
 }
 
 // NewAnnotationStore cria um novo store de anotações vazio.
@@ -197,19 +216,89 @@ func (s *AnnotationStore) Apply(raw []byte, now time.Time) (bool, error) {
 		}
 		return true, nil
 
+	case "laser":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !cmd.Active {
+			if s.laser == nil {
+				return false, nil
+			}
+			s.laser = nil
+			return true, nil
+		}
+		width := clampAnnotationWidth(cmd.Width)
+		colorRGB := parseHexRGB(cmd.Color, defaultAnnotationColor)
+		pt := AnnotationLaserPoint{
+			X:  clamp01(cmd.X),
+			Y:  clamp01(cmd.Y),
+			At: now,
+		}
+		var pts []AnnotationLaserPoint
+		if s.laser != nil {
+			cutoff := now.Add(-LaserTrailTTL)
+			for _, old := range s.laser.Points {
+				if old.At.After(cutoff) {
+					pts = append(pts, old)
+				}
+			}
+		}
+		pts = append(pts, pt)
+		if len(pts) > MaxLaserTrailPoints {
+			pts = append([]AnnotationLaserPoint(nil), pts[len(pts)-MaxLaserTrailPoints:]...)
+		}
+		s.laser = &AnnotationLaser{
+			ColorRGB: colorRGB,
+			Width:    width,
+			Points:   pts,
+		}
+		return true, nil
+
 	default:
 		return false, fmt.Errorf("operação de anotação desconhecida: %q", cmd.Op)
 	}
 }
 
-// Clear remove todas as anotações ativas e desativa a lupa.
+// Clear remove todas as anotações ativas e desativa lupa e laser.
 func (s *AnnotationStore) Clear() bool {
 	s.mu.Lock()
-	changed := len(s.shapes) > 0 || s.magnifier != nil
+	changed := len(s.shapes) > 0 || s.magnifier != nil || s.laser != nil
 	s.shapes = nil
 	s.magnifier = nil
+	s.laser = nil
 	s.mu.Unlock()
 	return changed
+}
+
+// LaserSnapshot devolve uma cópia do apontador laser ativo (com rastro ainda
+// válido em now) e o intervalo até o próximo redesenho de fade do rastro.
+func (s *AnnotationStore) LaserSnapshot(now time.Time) (*AnnotationLaser, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.laser == nil || len(s.laser.Points) == 0 {
+		return nil, 0
+	}
+	cutoff := now.Add(-LaserTrailTTL)
+	lastIdx := len(s.laser.Points) - 1
+	kept := s.laser.Points[:0]
+	for i, pt := range s.laser.Points {
+		if i == lastIdx || pt.At.After(cutoff) {
+			kept = append(kept, pt)
+		}
+	}
+	s.laser.Points = kept
+
+	ptsCopy := make([]AnnotationLaserPoint, len(kept))
+	copy(ptsCopy, kept)
+	cp := &AnnotationLaser{
+		ColorRGB: s.laser.ColorRGB,
+		Width:    s.laser.Width,
+		Points:   ptsCopy,
+	}
+	var wake time.Duration
+	if len(ptsCopy) > 1 {
+		wake = 33 * time.Millisecond
+	}
+	return cp, wake
 }
 
 // Magnifier devolve uma cópia do estado atual da lupa (ou nil quando inativa).
@@ -326,14 +415,7 @@ func buildAnnotationShape(cmd AnnotationCommand, now time.Time) (AnnotationShape
 		pts[i].Y = clamp01(pts[i].Y)
 	}
 
-	width := cmd.Width
-	if math.IsNaN(width) || math.IsInf(width, 0) || width <= 0 {
-		width = defaultAnnotationWidth
-	} else if width < minAnnotationWidth {
-		width = minAnnotationWidth
-	} else if width > maxAnnotationWidth {
-		width = maxAnnotationWidth
-	}
+	width := clampAnnotationWidth(cmd.Width)
 
 	var expiresAt time.Time
 	ttlMs := cmd.TTLMs
@@ -358,6 +440,19 @@ func buildAnnotationShape(cmd AnnotationCommand, now time.Time) (AnnotationShape
 		ExpiresAt: expiresAt,
 		Alpha:     1.0,
 	}, nil
+}
+
+func clampAnnotationWidth(width float64) float64 {
+	if math.IsNaN(width) || math.IsInf(width, 0) || width <= 0 {
+		return defaultAnnotationWidth
+	}
+	if width < minAnnotationWidth {
+		return minAnnotationWidth
+	}
+	if width > maxAnnotationWidth {
+		return maxAnnotationWidth
+	}
+	return width
 }
 
 func clamp01(v float64) float64 {

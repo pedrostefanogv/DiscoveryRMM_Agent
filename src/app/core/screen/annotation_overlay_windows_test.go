@@ -232,6 +232,47 @@ func TestDrawMagnifierLens_ComposesOverExistingShapesAndWhiteBorder(t *testing.T
 	}
 }
 
+func TestDrawLaserPointerGDIPlus_HeadTrailAndPARGB(t *testing.T) {
+	const w, h = 240, 160
+	buf := make([]byte, w*h*4)
+	canvas := winui.NewPARGBCanvas(unsafe.Pointer(&buf[0]), w, h)
+	if canvas == nil {
+		t.Fatalf("NewPARGBCanvas retornou nil")
+	}
+	defer canvas.Close()
+
+	now := time.Unix(4000, 0)
+	laser := &AnnotationLaser{
+		ColorRGB: 0xFF3B30,
+		Width:    5,
+		Points: []AnnotationLaserPoint{
+			{X: 0.2, Y: 0.5, At: now.Add(-200 * time.Millisecond)},
+			{X: 0.6, Y: 0.5, At: now},
+		},
+	}
+
+	drawLaserPointerGDIPlus(canvas, w, h, laser, now)
+
+	headX, headY := int(0.6*w), int(0.5*h)
+	headIdx := (headY*w + headX) * 4
+	if buf[headIdx+3] < 240 || buf[headIdx] < 200 || buf[headIdx+1] < 200 || buf[headIdx+2] < 200 {
+		t.Fatalf("centro da cabeça do laser deveria ser branco opaco, BGRA=(%d,%d,%d,%d)", buf[headIdx], buf[headIdx+1], buf[headIdx+2], buf[headIdx+3])
+	}
+
+	trailX, trailY := int(0.4*w), int(0.5*h)
+	trailIdx := (trailY*w + trailX) * 4
+	if buf[trailIdx+3] == 0 {
+		t.Fatalf("rastro do laser deveria ter alpha > 0 no ponto médio")
+	}
+
+	for i := 0; i < len(buf); i += 4 {
+		b, g, r, a := buf[i], buf[i+1], buf[i+2], buf[i+3]
+		if b > a || g > a || r > a {
+			t.Fatalf("pixel %d viola premultiplied alpha: BGRA=(%d,%d,%d,%d)", i/4, b, g, r, a)
+		}
+	}
+}
+
 func TestAnnotationOverlay_MagnifierVisibilityLifecycle(t *testing.T) {
 	ov := NewAnnotationOverlay(image.Rect(0, 0, 320, 240))
 	defer ov.Close()

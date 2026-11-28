@@ -408,9 +408,14 @@ func (o *AnnotationOverlay) redraw() {
 		return
 	}
 
-	shapes, nextWake := o.store.Snapshot(time.Now())
+	now := time.Now()
+	shapes, nextWake := o.store.Snapshot(now)
 	mag := o.store.Magnifier()
-	if (len(shapes) == 0 && mag == nil) || bounds.Dx() <= 0 || bounds.Dy() <= 0 {
+	laser, laserWake := o.store.LaserSnapshot(now)
+	if laserWake > 0 && (nextWake == 0 || laserWake < nextWake) {
+		nextWake = laserWake
+	}
+	if (len(shapes) == 0 && mag == nil && laser == nil) || bounds.Dx() <= 0 || bounds.Dy() <= 0 {
 		if o.magRefreshActive {
 			procAnnoKillTimer.Call(hwnd, timerAnnotationMagRefresh)
 			o.magRefreshActive = false
@@ -491,6 +496,13 @@ func (o *AnnotationOverlay) redraw() {
 		}
 		pad := int(math.Ceil(radiusPx)) + 20
 		o.magPrevRect = image.Rect(int(cx)-pad, int(cy)-pad, int(cx)+pad, int(cy)+pad).Intersect(image.Rect(0, 0, w, h))
+	}
+
+	if laser != nil && len(laser.Points) > 0 {
+		if canvas := winui.NewPARGBCanvas(o.dibBits, w, h); canvas != nil {
+			drawLaserPointerGDIPlus(canvas, w, h, laser, now)
+			canvas.Close()
+		}
 	}
 
 	ptDst := annoPoint{X: int32(bounds.Min.X), Y: int32(bounds.Min.Y)}
@@ -992,6 +1004,61 @@ func drawMagnifierChromeGDIPlus(canvas *winui.PARGBCanvas, cx, cy, radius float6
 		ringStroke,
 	)
 	canvas.FillPolygons(mainPolys, ringARGB, false)
+}
+
+func drawLaserPointerGDIPlus(canvas *winui.PARGBCanvas, w, h int, laser *AnnotationLaser, now time.Time) {
+	if canvas == nil || laser == nil || len(laser.Points) == 0 || w <= 0 || h <= 0 {
+		return
+	}
+	stroke := laser.Width
+	if stroke < 1 {
+		stroke = 1
+	}
+	rgb := laser.ColorRGB & 0x00FFFFFF
+
+	// Rastro luminoso com decaimento quadrático por idade
+	for i := 0; i+1 < len(laser.Points); i++ {
+		p0 := laser.Points[i]
+		p1 := laser.Points[i+1]
+		age := now.Sub(p1.At)
+		if age < 0 {
+			age = 0
+		}
+		t := 1.0 - float64(age)/float64(LaserTrailTTL)
+		if t <= 0 {
+			continue
+		}
+		if t > 1 {
+			t = 1
+		}
+		fade := t * t
+		segPts := []winui.PointF{
+			{X: float32(p0.X * float64(w)), Y: float32(p0.Y * float64(h))},
+			{X: float32(p1.X * float64(w)), Y: float32(p1.Y * float64(h))},
+		}
+		segWidth := math.Max(1.5, stroke*(0.35+0.65*t))
+
+		if glowAlpha := uint32(math.Round(fade * 80)); glowAlpha > 0 {
+			canvas.FillPolygons(buildPolylinePolygons(segPts, segWidth+10*t), (glowAlpha<<24)|rgb, true)
+		}
+		if mainAlpha := uint32(math.Round(fade * 220)); mainAlpha > 0 {
+			canvas.FillPolygons(buildPolylinePolygons(segPts, segWidth), (mainAlpha<<24)|rgb, true)
+		}
+		if coreAlpha := uint32(math.Round(fade * 230)); coreAlpha > 0 {
+			canvas.FillPolygons(buildPolylinePolygons(segPts, math.Max(1.2, segWidth*0.42)), (coreAlpha<<24)|0x00FFFFFF, true)
+		}
+	}
+
+	// Cabeça luminosa do apontador laser no último ponto
+	head := laser.Points[len(laser.Points)-1]
+	hx := head.X * float64(w)
+	hy := head.Y * float64(h)
+	headRadius := math.Max(6.0, stroke*1.3)
+
+	canvas.FillPolygons([][]winui.PointF{buildCirclePolygon(hx, hy, headRadius+8, 24)}, 0x40000000|rgb, true)
+	canvas.FillPolygons([][]winui.PointF{buildCirclePolygon(hx, hy, headRadius+3, 24)}, 0x80000000|rgb, true)
+	canvas.FillPolygons([][]winui.PointF{buildCirclePolygon(hx, hy, headRadius, 24)}, 0xFF000000|rgb, true)
+	canvas.FillPolygons([][]winui.PointF{buildCirclePolygon(hx, hy, math.Max(2.5, headRadius*0.45), 16)}, 0xFFFFFFFF, true)
 }
 
 func drawAnnotationShapeGDIPlus(canvas *winui.PARGBCanvas, w, h int, sh AnnotationShape) {

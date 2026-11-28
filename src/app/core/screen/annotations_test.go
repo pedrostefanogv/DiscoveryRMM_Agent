@@ -222,3 +222,51 @@ func TestAnnotationStore_MagnifierLifecycleAndClamp(t *testing.T) {
 		t.Fatalf("esperava Clear() limpar também a lupa")
 	}
 }
+
+func TestAnnotationStore_LaserLivePointerAndTrail(t *testing.T) {
+	store := NewAnnotationStore()
+	t0 := time.Unix(3000, 0)
+
+	// Desativar quando já inativo não muda estado
+	changed, err := store.Apply([]byte(`{"op":"laser","active":false}`), t0)
+	if err != nil || changed {
+		t.Fatalf("esperava changed=false e err=nil, obteve changed=%v err=%v", changed, err)
+	}
+
+	// Primeiro ponto do laser
+	changed, err = store.Apply([]byte(`{"op":"laser","active":true,"x":0.2,"y":0.3,"color":"#FF3B30","width":5}`), t0)
+	if err != nil || !changed {
+		t.Fatalf("Apply(laser p1) falhou: changed=%v err=%v", changed, err)
+	}
+	laser, wake := store.LaserSnapshot(t0)
+	if laser == nil || len(laser.Points) != 1 || wake != 0 {
+		t.Fatalf("snapshot inicial inesperado: laser=%+v wake=%v", laser, wake)
+	}
+
+	// Segundo ponto 100ms depois gera rastro e agenda wake de fade
+	t1 := t0.Add(100 * time.Millisecond)
+	_, err = store.Apply([]byte(`{"op":"laser","active":true,"x":0.6,"y":0.7,"color":"#FF3B30","width":5}`), t1)
+	if err != nil {
+		t.Fatalf("Apply(laser p2) falhou: %v", err)
+	}
+	laser, wake = store.LaserSnapshot(t1)
+	if laser == nil || len(laser.Points) != 2 || wake <= 0 {
+		t.Fatalf("esperava 2 pontos e wake > 0, obteve laser=%+v wake=%v", laser, wake)
+	}
+
+	// Após LaserTrailTTL do primeiro ponto, rastro expira mas cabeça permanece
+	t2 := t0.Add(LaserTrailTTL + 10*time.Millisecond)
+	laser, wake = store.LaserSnapshot(t2)
+	if laser == nil || len(laser.Points) != 1 || laser.Points[0].X != 0.6 || wake != 0 {
+		t.Fatalf("esperava apenas cabeça restante após TTL do rastro: laser=%+v wake=%v", laser, wake)
+	}
+
+	// Desativar limpa o laser
+	changed, err = store.Apply([]byte(`{"op":"laser","active":false}`), t2)
+	if err != nil || !changed {
+		t.Fatalf("Apply(laser false) falhou: changed=%v err=%v", changed, err)
+	}
+	if laser, _ := store.LaserSnapshot(t2); laser != nil {
+		t.Fatalf("esperava laser nil após desativar")
+	}
+}
