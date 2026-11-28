@@ -697,3 +697,96 @@ func TestHandleEnvelope_TypingAndAssistedActionEmitEvents(t *testing.T) {
 		t.Fatalf("eventos esperados [supportchat:typing, supportchat:assisted-action], obteve %v", emitted)
 	}
 }
+
+func TestHandleEnvelope_SortsCanonicalBeforeOptimisticAndUpdatesMatchingClientID(t *testing.T) {
+	svc := newTestService()
+
+	svc.mu.Lock()
+	svc.state.SessionID = testSessionID
+	svc.state.Status = StatusActive
+	svc.state.HasSession = true
+	svc.state.Messages = []Message{
+		{ID: "opt-1", ClientMessageID: "opt-1", SequenceNumber: 0, AuthorKind: "enduser", Body: "minha msg", CreatedAt: "2026-11-28T15:01:08.100Z"},
+	}
+	svc.mu.Unlock()
+
+	// Chega mensagem do suporte com sequência 1 via NATS: deve ficar ANTES da bolha otimista.
+	if err := svc.HandleEnvelope(messageEnvelope("srv-1", "ola do suporte", 1)); err != nil {
+		t.Fatalf("HandleEnvelope erro inesperado: %v", err)
+	}
+
+	msgs := svc.State().Messages
+	if len(msgs) != 2 {
+		t.Fatalf("esperava 2 mensagens, obteve %d: %+v", len(msgs), msgs)
+	}
+	if msgs[0].SequenceNumber != 1 || msgs[1].ClientMessageID != "opt-1" {
+		t.Fatalf("ordem esperada [seq=1, opt-1], obteve %+v", msgs)
+	}
+
+	// Se o envelope canônico da mesma ClientMessageID chegar depois, atualiza no lugar sem duplicar.
+	if err := svc.HandleEnvelope(messageEnvelope("opt-1", "minha msg", 2)); err != nil {
+		t.Fatalf("HandleEnvelope erro inesperado: %v", err)
+	}
+	msgs = svc.State().Messages
+	if len(msgs) != 2 || msgs[0].SequenceNumber != 1 || msgs[1].SequenceNumber != 2 {
+		t.Fatalf("esperava [seq=1, seq=2] sem duplicação, obteve %+v", msgs)
+	}
+}
+
+func TestHandleEnvelope_SequenceGapReconcilesOptimisticMessage(t *testing.T) {
+	reconciled := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/messages") {
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "m1", "clientMessageId": "opt-user", "sequenceNumber": 1, "authorKind": "EndUser", "body": "primeira do usuario", "createdAt": "2026-11-28T15:01:05Z", "attachments": []any{}},
+				{"id": "m2", "clientMessageId": "srv-2", "sequenceNumber": 2, "authorKind": "Support", "body": "resposta suporte", "createdAt": "2026-11-28T15:01:07Z", "attachments": []any{}},
+			})
+			select {
+			case reconciled <- struct{}{}:
+			default:
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	base := strings.TrimPrefix(strings.TrimPrefix(server.URL, "http://"), "https://")
+	svc := New(Deps{
+		Ctx:  t.Context,
+		Logf: func(string) {},
+		GetDebugConfig: func() DebugConfig {
+			return DebugConfig{AgentID: testAgentID, ApiScheme: "http", ApiServer: base, AuthToken: "mdz_test"}
+		},
+		Emit: func(string, ...any) {},
+	})
+
+	svc.mu.Lock()
+	svc.state.SessionID = testSessionID
+	svc.state.Status = StatusActive
+	svc.state.HasSession = true
+	// Mensagem do usuário ainda otimista (seq=0), mas no servidor já é seq=1.
+	svc.state.Messages = []Message{
+		{ID: "opt-user", ClientMessageID: "opt-user", SequenceNumber: 0, AuthorKind: "enduser", Body: "primeira do usuario", CreatedAt: "2026-11-28T15:01:05Z"},
+	}
+	svc.mu.Unlock()
+
+	// Chega resposta do suporte seq=2 (lacuna: prevMaxSeq=0, seq=2 > 1).
+	if err := svc.HandleEnvelope(messageEnvelope("srv-2", "resposta suporte", 2)); err != nil {
+		t.Fatalf("HandleEnvelope erro inesperado: %v", err)
+	}
+
+	<-reconciled
+	// Aguarda mergeMessages concluir após a resposta HTTP.
+	for i := 0; i < 50; i++ {
+		msgs := svc.State().Messages
+		if len(msgs) == 2 && msgs[0].SequenceNumber == 1 && msgs[1].SequenceNumber == 2 {
+			return
+		}
+		t.Logf("aguardando reconciliação...")
+	}
+	msgs := svc.State().Messages
+	if len(msgs) != 2 || msgs[0].SequenceNumber != 1 || msgs[1].SequenceNumber != 2 {
+		t.Fatalf("esperava [seq=1 (usuario), seq=2 (suporte)], obteve %+v", msgs)
+	}
+}

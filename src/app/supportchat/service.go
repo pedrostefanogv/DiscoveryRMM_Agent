@@ -367,12 +367,13 @@ func (s *Service) applyMessage(envelope Envelope) error {
 	if s.state.Messages == nil {
 		s.state.Messages = []Message{}
 	}
+	prevMaxSeq := s.maxCanonicalSequenceLocked()
 	// BUG LATENTE CORRIGIDO: a guarda olhava a ÚLTIMA mensagem da lista. Com uma
 	// bolha OTIMISTA no fim (sequência 0), a comparação nunca rejeitava nada e um
 	// envelope antigo (replay do consumer durável) era aplicado por cima da
 	// conversa. A referência tem de ser a MAIOR sequência canônica conhecida.
 	if envelope.Sequence > 0 {
-		if last := s.maxCanonicalSequenceLocked(); last > 0 && envelope.Sequence <= last {
+		if prevMaxSeq > 0 && envelope.Sequence <= prevMaxSeq {
 			s.mu.Unlock()
 			return nil
 		}
@@ -397,7 +398,7 @@ func (s *Service) applyMessage(envelope Envelope) error {
 		attachments = append(attachments, Attachment{ID: id})
 	}
 
-	s.state.Messages = append(s.state.Messages, Message{
+	incoming := Message{
 		ID:              envelope.ClientMessageID,
 		ClientMessageID: envelope.ClientMessageID,
 		SequenceNumber:  envelope.Sequence,
@@ -406,11 +407,45 @@ func (s *Service) applyMessage(envelope Envelope) error {
 		Body:            envelope.Body,
 		CreatedAt:       envelope.TimestampUTC,
 		Attachments:     attachments,
-	})
+	}
+
+	// Se já existe uma bolha otimista com o mesmo ClientMessageID, atualiza no lugar
+	// em vez de duplicar.
+	updatedExisting := false
+	if envelope.ClientMessageID != "" {
+		for i := range s.state.Messages {
+			if s.state.Messages[i].ClientMessageID == envelope.ClientMessageID {
+				s.state.Messages[i] = incoming
+				updatedExisting = true
+				break
+			}
+		}
+	}
+	if !updatedExisting {
+		s.state.Messages = append(s.state.Messages, incoming)
+	}
+
+	hasOptimistic := false
+	for _, m := range s.state.Messages {
+		if m.SequenceNumber == 0 {
+			hasOptimistic = true
+			break
+		}
+	}
+
+	sortMessages(s.state.Messages)
 	s.trimMessagesLocked()
 	s.mu.Unlock()
 
 	s.emitState("message")
+
+	// Se há lacuna de sequência ou bolha otimista pendente de confirmação,
+	// reconcilia via REST para que mensagens enviadas pelo usuário recebam sua
+	// sequência canônica imediatamente e não fiquem fora de ordem.
+	hasGap := envelope.Sequence > 0 && ((prevMaxSeq > 0 && envelope.Sequence > prevMaxSeq+1) || (prevMaxSeq == 0 && envelope.Sequence > 1))
+	if hasGap || hasOptimistic {
+		go s.reconcilePendingMessages(envelope.SessionID, prevMaxSeq)
+	}
 
 	// O envelope do NATS carrega só os IDs dos anexos. Os metadados (nome, tipo,
 	// tamanho) chegam no snapshot REST: sem esta busca imediata o anexo ficaria
@@ -419,6 +454,33 @@ func (s *Service) applyMessage(envelope Envelope) error {
 		go s.enrichAttachmentsFromREST(envelope.SessionID)
 	}
 	return nil
+}
+
+// reconcilePendingMessages busca o delta recente via REST quando uma lacuna de
+// sequência ou bolha otimista é detectada, garantindo ordem canônica imediata.
+func (s *Service) reconcilePendingMessages(sessionID string, afterSequence int64) {
+	ctxFn := s.deps.Ctx
+	if ctxFn == nil || sessionID == "" {
+		return
+	}
+
+	s.mu.Lock()
+	current := s.state.SessionID
+	s.mu.Unlock()
+	if current != sessionID {
+		return
+	}
+
+	base := ctxFn()
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(base, requestTimeout)
+	defer cancel()
+
+	if _, err := s.ListMessages(ctx, afterSequence, 50); err != nil {
+		s.deps.Logf("[supportchat] reconciliação de mensagens pendentes indisponível: " + err.Error())
+	}
 }
 
 // enrichAttachmentsFromREST busca o snapshot da sessão para completar os
@@ -1253,12 +1315,14 @@ func (s *Service) SendMessage(ctx context.Context, body string, attachmentIDs []
 			ClientMessageID: clientMessageID,
 			AuthorKind:      "enduser",
 			Body:            body,
-			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
+			CreatedAt:       time.Now().UTC().Format(time.RFC3339Nano),
 			Attachments:     attachments,
 		})
+		sortMessages(s.state.Messages)
 		s.trimMessagesLocked()
 		s.mu.Unlock()
 		s.emitState("message-sent-nats")
+		go s.confirmOptimisticMessage(sessionID, clientMessageID)
 		return nil
 	} else {
 		s.deps.Logf("[supportchat] envio via NATS falhou; usando REST: " + err.Error())
@@ -1278,6 +1342,56 @@ func (s *Service) SendMessage(ctx context.Context, body string, attachmentIDs []
 	s.mergeMessages([]Message{sent})
 	s.emitState("message-sent-rest")
 	return nil
+}
+
+// confirmOptimisticMessage aguarda um breve intervalo após o envio por NATS e
+// reconcilia via REST se a mensagem ainda estiver sem SequenceNumber, evitando
+// que a primeira mensagem do usuário fique presa como otimista fora de ordem.
+func (s *Service) confirmOptimisticMessage(sessionID, clientMessageID string) {
+	ctxFn := s.deps.Ctx
+	if ctxFn == nil || sessionID == "" || clientMessageID == "" {
+		return
+	}
+	base := ctxFn()
+	if base == nil {
+		base = context.Background()
+	}
+
+	timer := time.NewTimer(350 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-base.Done():
+		return
+	case <-timer.C:
+	}
+
+	s.mu.Lock()
+	if s.state.SessionID != sessionID {
+		s.mu.Unlock()
+		return
+	}
+	stillOptimistic := false
+	for _, m := range s.state.Messages {
+		if m.ClientMessageID == clientMessageID && m.SequenceNumber == 0 {
+			stillOptimistic = true
+			break
+		}
+	}
+	afterSeq := s.maxCanonicalSequenceLocked() - attachmentEnrichWindow
+	if afterSeq < 0 {
+		afterSeq = 0
+	}
+	s.mu.Unlock()
+
+	if !stillOptimistic {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(base, requestTimeout)
+	defer cancel()
+	if _, err := s.ListMessages(ctx, afterSeq, 50); err != nil {
+		s.deps.Logf("[supportchat] confirmação de mensagem otimista indisponível: " + err.Error())
+	}
 }
 
 // SendTyping envia sinal efêmero de "digitando..." para o suporte via REST.

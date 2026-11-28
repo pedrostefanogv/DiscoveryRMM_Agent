@@ -1019,15 +1019,25 @@
    * fechando e reabrindo a janela.
    */
   function mergeMessages(incoming) {
-    var seen = {};
+    var indexByKey = {};
     var merged = [];
 
     function push(message) {
       if (!message) return;
       var key = messageKey(message);
       if (!key) return;
-      if (seen[key]) return;
-      seen[key] = true;
+      if (Object.prototype.hasOwnProperty.call(indexByKey, key)) {
+        var idx = indexByKey[key];
+        var existing = merged[idx];
+        var existingSeq = Number(existing.sequenceNumber || 0);
+        var nextSeq = Number(message.sequenceNumber || 0);
+        // Nunca regredir uma mensagem canônica (sequenceNumber > 0) para otimista.
+        if (existingSeq <= 0 && nextSeq > 0) {
+          merged[idx] = message;
+        }
+        return;
+      }
+      indexByKey[key] = merged.length;
       merged.push(message);
     }
 
@@ -1035,12 +1045,11 @@
     (state.messages || []).forEach(push);
 
     // Sequência 0 = bolha otimista (ainda sem número canônico): vai para o FIM.
-    // Antes ela ordenava primeiro e a mensagem recém-enviada aparecia no topo da
-    // conversa até o snapshot canônico chegar.
+    // Preserva precisão em milissegundos para evitar inversão entre mensagens rápidas.
     function order(message) {
       if (message.sequenceNumber > 0) return message.sequenceNumber;
       var ts = message.createdAt ? new Date(message.createdAt).getTime() : 0;
-      return Number.MAX_SAFE_INTEGER - 1000000000000 + (Number.isFinite(ts) ? Math.floor(ts / 1000) : 0);
+      return Number.MAX_SAFE_INTEGER - 10000000000000 + (Number.isFinite(ts) ? ts : 0);
     }
 
     merged.sort(function (a, b) {
