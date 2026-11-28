@@ -1020,7 +1020,7 @@ func drawLaserPointerGDIPlus(canvas *winui.PARGBCanvas, w, h int, laser *Annotat
 	for i := 0; i+1 < len(laser.Points); i++ {
 		p0 := laser.Points[i]
 		p1 := laser.Points[i+1]
-		age := now.Sub(p1.At)
+		age := now.Sub(p0.At)
 		if age < 0 {
 			age = 0
 		}
