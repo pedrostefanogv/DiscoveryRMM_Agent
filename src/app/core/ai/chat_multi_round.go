@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"discovery/app/netutil"
@@ -66,16 +67,59 @@ func formatSSEError(err error) string {
 	return err.Error()
 }
 
-// maxMultiRounds limita o número de rounds do loop multi-round no agent.
-// Alinhado com o orçamento do servidor (MaxToolCallIterations, default 10,
-// clamp 1-20): o agent não deve desistir antes do servidor.
-const maxMultiRounds = 20
+// ── C3: alinhamento dos orçamentos (rounds × tempo) ───────────────────
+//
+// EVIDÊNCIA REAL (log do servidor): "orcamento de rounds: exhausted (11/10)".
+// O servidor conta rounds POR TURNO (AiChatTurnRound, TTL 15 min) e aplica o
+// próprio teto (MaxToolCallIterations, default 10, clamp 1-20) — esse teto
+// vale para as tools que ELE executa, mas o contador de turno avança a cada
+// request nosso. O agente tinha maxMultiRounds = 20 e só um relógio de parede
+// (maxMultiRoundTotal = 10 min): um turno longo estourava o orçamento do
+// SERVIDOR (11 rounds > 10) DENTRO da janela do cliente, e não havia nenhum
+// abort por ROUND no cliente — só por tempo. O resultado era o turno morrer no
+// meio com erro do servidor depois de já ter executado tools.
+//
+// Alinhamento adotado (sem dependência nova — o cliente NÃO conhece o limite
+// configurado no servidor, então usamos o DEFAULT documentado):
+//
+//   - maxMultiRounds = 10: o mesmo default de MaxToolCallIterations. O agente
+//     nunca envia mais rounds do que o servidor aceita por turno.
+//   - roundsPerTurnBudget = 10: teto explícito por turno, ortogonal ao tempo —
+//     fecha o furo de "não há abort por round".
+//   - serverTurnRoundTTL = 15 min: TTL do contador de rounds do servidor. O
+//     orçamento de TEMPO do cliente tem de caber dentro dele; caso contrário o
+//     servidor zera o contador (ou recusa o turno) enquanto nós ainda estamos
+//     no round N.
+//   - maxMultiRoundTotal = 10 min: continua sendo o deadline do cliente,
+//     agora MENOR que o TTL de 15 min do servidor — com 5 min de folga para
+//     latência, execução de tools e o round final. Antes o cliente podia
+//     gastar 10 min de parede em 20 rounds e ainda pedir o 21º, que o servidor
+//     já havia recusado no 11º.
+//
+// Referência do servidor: AgentAuthController.MaxToolCallIterations (default
+// 10, clamp 1-20) e AiChatTurnRound (TTL 15 min). Se o servidor for
+// reconfigurado para um teto diferente, estes valores precisam acompanhar —
+// deixamos a relação explícita aqui em vez de espalhar números soltos.
+const maxMultiRounds = 10
+
+// roundsPerTurnBudget é o teto de rounds de agente por turno. É o mesmo valor
+// de maxMultiRounds hoje, mas existe como constante própria para deixar claro
+// que o limite é de TURNO (não de uma única chamada) e para permitir abort
+// explícito com log quando o teto for atingido, em vez de o loop simplesmente
+// terminar por exaustão do for.
+const roundsPerTurnBudget = 10
+
+// serverTurnRoundTTL é o TTL do contador de rounds por turno no servidor
+// (AiChatTurnRound). Usado apenas para DOCUMENTAR/validar a relação: o
+// orçamento de tempo do cliente precisa caber dentro dele.
+const serverTurnRoundTTL = 15 * time.Minute
 
 // maxMultiRoundTotal limita o tempo TOTAL do loop multi-round (todos os
-// rounds + execução de tools). Com 20 rounds × timeout progressivo por round
-// (até 130s) + 60s por tool, o pior caso sem deadline passaria de 40min.
-// 10min é folga suficiente para tool chains longas sem deixar o usuário
-// esperando indefinidamente.
+// rounds + execução de tools). Precisa ser MENOR que serverTurnRoundTTL (15
+// min) para que o turno termine antes de o servidor considerar o contador de
+// rounds expirado. Com 10 rounds × timeout progressivo por round (até 240s) o
+// pior caso teórico estouraria o TTL — por isso o deadline de parede continua
+// sendo o corte autoritativo, aplicado round a round via clampToBudget (D5).
 const maxMultiRoundTotal = 10 * time.Minute
 
 func (s *Service) SendStreamMultiRound(
@@ -261,6 +305,12 @@ func (s *Service) SendStreamMultiRoundWithProgress(
 	var err error
 	totalToolCalls := 0
 	allCalledTools := make([]string, 0)
+	// C4: acumulador de TURNO das tools executadas com sucesso ("<nome>=ok").
+	// toolResultNames é local a cada round; o dedup do retry forçado precisa da
+	// visão do turno inteiro — era justamente entre rounds que get_inventory e
+	// as tools de software voltavam a ser chamadas (chat.db: 10 tool calls num
+	// turno, ids #64-#95).
+	allToolResultNames := make([]string, 0)
 	// terminalMessage: preenchido quando uma tool do round e TERMINAL (ex.:
 	// power_action restart/shutdown). Nesse caso o turno e encerrado na hora,
 	// sem novo round no LLM — ver terminalToolResult.
@@ -340,6 +390,26 @@ func (s *Service) SendStreamMultiRoundWithProgress(
 				Round:     round,
 				Error:     "deadline total do loop atingido",
 			})
+			break
+		}
+		// C3: abort explícito por ORÇAMENTO DE ROUNDS. Antes só existia o corte
+		// por tempo: o agente podia pedir rounds além do teto do servidor
+		// (AiChatTurnRound) e só descobria isso no erro
+		// "orcamento de rounds: exhausted (11/10)" — depois de já ter executado
+		// tools. Aqui o turno encerra no cliente, de forma limpa e logada, no
+		// mesmo limite que o servidor aplica por turno.
+		if round >= roundsPerTurnBudget {
+			s.logChatEntry(ChatLogEntry{
+				Type:      "multi_round_rounds_exhausted",
+				Method:    "multi_round",
+				SessionID: currentSessionID,
+				Round:     round,
+				Error: fmt.Sprintf("orcamento de rounds do turno esgotado (%d/%d) — encerrando antes do limite do servidor",
+					round, roundsPerTurnBudget),
+			})
+			if onStatus != nil {
+				onStatus("Limite de etapas do turno atingido — concluindo com o que já foi verificado...")
+			}
 			break
 		}
 		roundStart := time.Now()
@@ -546,6 +616,39 @@ func (s *Service) SendStreamMultiRoundWithProgress(
 					s.mu.RLock()
 					tools := s.openAIFunctionsLocked()
 					s.mu.RUnlock()
+					// C4: DEDUP de tool calls no retry forçado.
+					//
+					// EVIDÊNCIA REAL (chat.db): get_inventory e as tools de
+					// software foram chamadas repetidamente no MESMO turno
+					// (10 tool calls, ids #64-#95). O retry forçado reenviava o
+					// array Tools COMPLETO sem nenhuma instrução para não repetir
+					// o que já havia rodado com sucesso — o LLM reexecutava tudo,
+					// queimando orçamento e inflando o contexto a cada rodada.
+					//
+					// Abordagem escolhida: AVISO EXPLÍCITO na SystemNote, com a
+					// lista das tools já executadas com sucesso, em vez de REMOVER
+					// as tools do array. Motivo: remover tools quebraria o retry
+					// legítimo após uma FALHA real de tool (o modelo PRECISA
+					// poder repetir a chamada que falhou — ex.: timeout de
+					// winget, erro transitório do canal admin). O aviso preserva
+					// a capacidade de repetir e mira só o caso de loop.
+					//
+					// Só tools com execução BEM-SUCEDIDA entram na lista
+					// (toolResultNames registra "<nome>=ok" / "=err" / "=timeout").
+					note := retry
+					if done := successfulToolNames(allToolResultNames); len(done) > 0 {
+						note = retry + "\n\nIMPORTANTE: as ferramentas " +
+							strings.Join(done, ", ") +
+							" JÁ FORAM EXECUTADAS COM SUCESSO neste turno e os resultados estão no seu contexto — NAO as chame de novo. Use os resultados já obtidos e responda agora. Repita uma ferramenta apenas se ela tiver FALHADO (erro/timeout)."
+						s.logChatEntry(ChatLogEntry{
+							Type:      "tool_force_retry_dedup",
+							Method:    "multi_round",
+							SessionID: currentSessionID,
+							Round:     round,
+							ToolCalls: done,
+							Error:     "retry forçado: tools já executadas com sucesso declaradas na SystemNote para evitar loop",
+						})
+					}
 					// M3: o retry NÃO reenvia a userMessage como Message — isso
 					// duplicava a mensagem do usuário no histórico do servidor.
 					// Message fica vazio (null) e apenas o SystemNote orienta o
@@ -555,14 +658,14 @@ func (s *Service) SendStreamMultiRoundWithProgress(
 						Type:      "tool_force_retry",
 						Method:    "multi_round",
 						SessionID: currentSessionID,
-						Error:     retry,
+						Error:     note,
 					})
 					req = agentStreamRequest{
 						Message:    "",
 						SessionID:  currentSessionID,
 						Tools:      tools,
 						Model:      reqModel,
-						SystemNote: retry,
+						SystemNote: note,
 						Mode:       "tool_results",
 					}
 					if onStatus != nil {
@@ -846,6 +949,10 @@ func (s *Service) SendStreamMultiRoundWithProgress(
 			ToolResults:  toolResultNames,
 			LatencyMs:    int(roundElapsed.Milliseconds()),
 		})
+		// C4: consolida no escopo do TURNO os resultados deste round, para que o
+		// dedup do retry forçado (em qualquer round seguinte) saiba o que já
+		// executou com sucesso.
+		allToolResultNames = append(allToolResultNames, toolResultNames...)
 
 		// P2.11: canal de gravação local indisponível e não-retentável — não
 		// devolve os tool results ao LLM num novo round. O envelope estruturado
@@ -911,6 +1018,48 @@ func (s *Service) SendStreamMultiRoundWithProgress(
 		})
 		assistant = clean
 	}
+	// C2-COMPLEMENTO (task-8): PROSA DE PLANEJAMENTO EM INGLÊS na resposta final.
+	//
+	// EVIDÊNCIA REAL (chat.db id #167): a resposta entregue ao usuário foi
+	// "browser? No - let me run the actual diagnostics tools: performance
+	// snapshot, disk health, security status, windows update, event log,
+	// services, network." — raciocínio interno em inglês num turno em português.
+	//
+	// Por que AQUI (encerramento) e não só no retry: o turno real tinha 10 tool
+	// calls e o caminho de retry exige totalToolCalls == 0, então o detector
+	// antigo nunca rodava. Este é o único ponto onde a resposta final está em
+	// mãos, independentemente de quantas tools rodaram.
+	//
+	// A regra de idioma (usuário PT-BR + resposta EN = vazamento; usuário EN =
+	// preserva) está documentada em detectLeakedEnglishPlanning.
+	//
+	// Ação: NÃO exibir a prosa — substitui pelo fallback limpo já existente
+	// (cleanResponseFallback). Optamos por SUBSTITUIR em vez de devolver vazio
+	// porque o chamador emite onToken e o usuário precisa de uma mensagem
+	// acionável; vazio deixaria a bolha sem explicação.
+	// Referência de idioma: mensagem ATUAL + histórico recente do usuário. O
+	// histórico é essencial no caso REAL do id #167, cuja mensagem do turno é o
+	// clique de botão "Continuar" (sem nenhuma stopword) — sozinha ela não
+	// carrega idioma. Ver turnLanguageIsPortuguese.
+	userLangRef := userMessage
+	if isA2uiTurn {
+		// Turno de clique em surface não tem mensagem do usuário; a referência de
+		// idioma é só o histórico. Sem ele, o detector NÃO dispara.
+		userLangRef = s.lastUserContentSince(historyBeforeLen)
+	}
+	historyUsers := s.recentUserMessages(historyBeforeLen, 10)
+	if detectLeakedEnglishPlanning(userLangRef, historyUsers, assistant) {
+		s.logf("[chat] resposta descartada: prosa de planejamento em inglês vazada num turno em português (%d chars)", len([]rune(assistant)))
+		s.logChatEntry(ChatLogEntry{
+			Type:        "assistant_english_planning_leak",
+			Method:      "multi_round",
+			SessionID:   currentSessionID,
+			ResponseLen: len(assistant),
+			Assistant:   TruncateForLog(assistant, 1000),
+		})
+		assistant = cleanResponseFallback
+	}
+
 	// D1: turno encerrado com resposta PARCIAL por falha do servidor no meio
 	// do stream. O texto já produzido é preservado e o usuário recebe o aviso
 	// (com o traceId para o suporte) em vez de uma tela vazia seguida de
@@ -1061,6 +1210,60 @@ func (s *Service) lastAssistantContentSince(historySince int) string {
 		}
 	}
 	return ""
+}
+
+// lastUserContentSince devolve o conteúdo da última mensagem do USUÁRIO
+// adicionada ao histórico a partir de historySince (exclusivo). Espelha
+// lastAssistantContentSince e existe para dar ao detector de vazamento de
+// idioma (C2-complemento) uma referência de idioma em turnos SEM mensagem
+// digitada — o caso A2UI, em que o turno nasce de um clique em surface.
+//
+// Devolve "" quando não há mensagem de usuário no intervalo; nesse caso o
+// detector NÃO dispara (na dúvida, preserva a resposta).
+func (s *Service) lastUserContentSince(historySince int) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	start := historySince
+	if start > len(s.history) {
+		start = 0
+	}
+	for i := len(s.history) - 1; i >= start; i-- {
+		if s.history[i].Role == "user" && strings.TrimSpace(s.history[i].Content) != "" {
+			return s.history[i].Content
+		}
+	}
+	return ""
+}
+
+// recentUserMessages devolve até max mensagens do USUÁRIO no histórico, das mais
+// recentes para as mais antigas, sem sair antes de historySince (exclusivo).
+//
+// Usado pelo detector de vazamento de idioma (task-9) como referência do idioma
+// da conversa: a mensagem do turno pode ser um clique de botão ("Continuar")
+// sem nenhuma evidência de idioma, e é o histórico que diz que a conversa é PT.
+//
+// A coleta é feita ANTES da poda do histórico e limitada a max para manter a
+// medição barata e focada no contexto recente da conversa.
+func (s *Service) recentUserMessages(historySince, max int) []string {
+	if max <= 0 {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	start := historySince
+	if start < 0 || start > len(s.history) {
+		start = 0
+	}
+	out := make([]string, 0, max)
+	for i := len(s.history) - 1; i >= start && len(out) < max; i-- {
+		if s.history[i].Role != "user" {
+			continue
+		}
+		if c := strings.TrimSpace(s.history[i].Content); c != "" {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // budgetLeft é o orçamento RESTANTE do turno (maxMultiRoundTotal já decorrido
@@ -1539,7 +1742,59 @@ func clampToBudget(timeout, budget time.Duration) (time.Duration, bool) {
 // maxToolResultBytes limita o tamanho de cada tool result enviado ao servidor.
 // Resultados gigantes (get_inventory, list_installed_packages) podem estourar
 // limites do servidor e degradar o contexto do LLM.
+//
+// C5 (2026-11-28): o teto de 16 KB já existia, mas o tool result do
+// get_inventory continua sendo o maior ofensor do turno — o valor bruto é de
+// ~250.000 chars e ele era REINJETADO a cada round (várias vezes por turno),
+// inflando o contexto e ajudando a estourar o orçamento de rounds do servidor.
+// Duas mudanças:
+//
+//  1. heavyToolResultBytes (8 KB): tools de INVENTÁRIO/LISTAGEM entram com teto
+//     menor. O valor bruto útil para o LLM (SO, CPU, RAM, discos, rede,
+//     software) cabe folgadamente em 8 KB; o que passa disso é repetição de
+//     campos ou listas longas de software que o modelo não precisa ver inteiras
+//     para responder ("o X está instalado?"). Escolhido como METADE do teto
+//     geral: corta ~62% do que o corte de 16 KB deixava passar no caso real
+//     (250 KB -> 16 KB -> 8 KB), sem chegar ao ponto de remover seções
+//     (hardware/SO ficam nos primeiros KB do payload).
+//  2. O corte não é destrutivo para o modelo: truncateToolResult já marca o
+//     payload com _truncated/_originalBytes (markTruncatedJSON), então o LLM
+//     sabe que a lista está incompleta em vez de concluir errado.
 const maxToolResultBytes = 16 * 1024
+
+// heavyToolResultBytes é o teto para tools que devolvem inventário/listagem
+// completa (get_inventory, list_installed_packages, software list_installed).
+// Ver a justificativa de C5 acima.
+const heavyToolResultBytes = 8 * 1024
+
+// heavyToolResultNames são as tools cujo resultado é conhecidamente grande e
+// reinjetado a cada round. A comparação é feita sobre o nome normalizado
+// (minúsculas) e por SUFIXO, para pegar variantes com prefixo de namespace
+// MCP (ex.: "mcp.get_inventory").
+var heavyToolResultNames = []string{
+	"get_inventory",
+	"list_installed_packages",
+	"list_installed",
+	"list_start_menu",
+	"pending_updates",
+}
+
+// isHeavyToolResult identifica tools cujo resultado deve usar o teto reduzido
+// (heavyToolResultBytes) em vez do teto geral. Conservador de propósito: só
+// nomes conhecidos, para não cortar resultados de tools de diagnóstico textual
+// (logs, event log) que o modelo precisa ler na íntegra dentro de 16 KB.
+func isHeavyToolResult(toolName string) bool {
+	name := strings.ToLower(strings.TrimSpace(toolName))
+	if name == "" {
+		return false
+	}
+	for _, known := range heavyToolResultNames {
+		if name == known || strings.HasSuffix(name, "."+known) {
+			return true
+		}
+	}
+	return false
+}
 
 // interactiveToolTimeout é o teto DURO de uma tool que aguarda/executa após
 // consentimento do usuário. Sem ele, uma ação aprovada que travasse (winget,
@@ -1565,6 +1820,11 @@ const maxScreenshotToolResultBytes = 8 * 1024 * 1024
 // quebrado que faria o parse falhar no servidor.
 func truncateToolResult(toolName, result string) string {
 	limit := maxToolResultBytes
+	// C5: inventário/listagem completa usa teto REDUZIDO — o resultado é
+	// reinjetado a cada round e o bruto passa de 250.000 chars no caso real.
+	if isHeavyToolResult(toolName) {
+		limit = heavyToolResultBytes
+	}
 	hasImage := hasScreenshotImagePayload(toolName, result)
 	if hasImage {
 		limit = maxScreenshotToolResultBytes
@@ -2007,10 +2267,345 @@ func isDegeneratePunctLine(t string) bool {
 // A resposta do agente é em pt-BR; planejamento em inglês no meio dela é
 // vazamento. (Visto em produção em 20/09: "We need to respond properly...",
 // "Since they want verification, we can run listinstalledpackages...")
+//
+// C2 (2026-11-28): a lista NÃO continha "let me" — exatamente a construção da
+// evidência real do chat.db id #167, entregue como resposta:
+//
+//	"browser? No - let me run the actual diagnostics tools: performance
+//	 snapshot, disk health, security status, windows update, event log,
+//	 services, network."
+//
+// Acrescentadas as formas de auto-instrução mais comuns ("let me", "i need to",
+// "let me check"), que são o denominador comum da prosa de planejamento.
+//
+// GAP FECHADO em task-8 (2026-11-28): detectDegenerateResponse exige plan >= 3
+// frases, mas a string REAL do id #167 contém só "let me" (plan == 1) — e, além
+// disso, esta função só roda no caminho de retry, que exige totalToolCalls == 0.
+// O turno do id #167 tinha 10 tool calls, logo ela NUNCA rodava no cenário real.
+// A defesa efetiva desse caso agora é detectLeakedEnglishPlanning(), chamada no
+// ENCERRAMENTO do turno (ver o bloco de montagem da resposta final). As frases
+// desta lista continuam valendo para o caminho de retry; o detector novo é quem
+// cobre a resposta final.
 var degeneratePlanPhrases = []string{
 	"we need to", "the user wants", "the user asked", "let's do that",
 	"we should", "i'll need to", "we can run", "we have already",
 	"we need to call", "properly respond",
+	"let me", "i need to", "let me check",
+}
+
+// ── C2-COMPLEMENTO (task-8): prosa de planejamento em inglês ───────────────
+//
+// EVIDÊNCIA REAL (chat.db id #167): a resposta final entregue ao usuário foi
+//
+//	"browser? No - let me run the actual diagnostics tools: performance
+//	 snapshot, disk health, security status, windows update, event log,
+//	 services, network."
+//
+// Isso é raciocínio/planejamento interno do modelo em inglês vazado como
+// conteúdo, num turno em que o usuário escreveu em PORTUGUÊS. Não era pego por:
+//   - detectDegenerateResponse: exige plan >= 3 frases; aqui só há "let me"
+//     (plan == 1). E ela só roda no retry, que exige totalToolCalls == 0 — o
+//     turno real tinha 10 tool calls, então nunca rodava;
+//   - sanitizeAssistantText: preserva de propósito, porque é prosa legítima em
+//     inglês (tem palavras reais) — o sanitizador não julga IDIOMA.
+//
+// REGRA (documentada, é o coração da correção): o idioma do USUÁRIO é a
+// referência.
+//   - usuário escreveu em PT-BR  +  resposta predominantemente em inglês
+//     => VAZAMENTO (o system prompt manda responder em português; ver
+//     defaultSystemPrompt: "Responda sempre em portugues brasileiro");
+//   - usuário escreveu em INGLÊS +  resposta em inglês
+//     => LEGÍTIMA, PRESERVADA (não podemos destruir a resposta de quem fala
+//     inglês só porque o default do produto é pt-BR).
+//
+// Heurística: densidade de stopwords. Medições reais sobre as strings de
+// produção e os casos de teste (tokens = palavras alfabéticas):
+//
+//	id #167 (vazamento)      : EN=0.190  PT=0.000   -> DETECTA
+//	PT legítimo (diagnóstico): EN=0.000  PT=0.360   -> preserva
+//	EN legítimo (usuário EN) : EN=0.391  PT=0.000   -> preserva
+//	PT citando trecho em EN  : EN=0.129  PT=0.355   -> preserva
+//
+// Limiares escolhidos com folga entre as classes: EN >= 0.15, PT <= 0.05 e ao
+// menos 3 stopwords inglesas distintas (o contador de DENSIDADE sozinho marcaria
+// textos curtíssimos com uma única palavra inglesa).
+const (
+	// enPlanningMinDensity é a densidade mínima de stopwords inglesas na resposta.
+	enPlanningMinDensity = 0.15
+	// enPlanningMaxPtDensity é a densidade máxima de stopwords portuguesas: acima
+	// disto a resposta é considerada portuguesa e NUNCA é tratada como vazamento.
+	enPlanningMaxPtDensity = 0.05
+	// enPlanningMinStopwords exige uma massa mínima de evidência — evita que um
+	// texto curtíssimo com um único "the" seja classificado como inglês.
+	enPlanningMinStopwords = 3
+)
+
+// englishStopwords são as stopwords usadas para MEDIR a densidade de inglês.
+// Lista curta e de alta frequência: o objetivo é separar idioma, não fazer NLP.
+var englishStopwords = []string{
+	"the", "let", "me", "we", "i", "to", "of", "and", "is", "are",
+	"will", "run", "need", "check", "should", "this", "that", "it",
+	"a", "in", "on", "for", "with", "you", "your", "my", "now",
+}
+
+// portugueseStopwords são as stopwords usadas para MEDIR a densidade de
+// português. A presença delas ANULA a detecção: uma resposta que fala português
+// não é vazamento de planejamento, mesmo citando termos técnicos em inglês.
+var portugueseStopwords = []string{
+	"que", "para", "com", "uma", "nao", "não", "esta", "está", "vou",
+	"voce", "você", "por", "isso", "vamos", "de", "do", "da", "os",
+	"as", "um", "e", "em", "seu", "sua", "foi", "ser", "tem", "mais",
+	"como", "mas", "na", "no", "se", "ao", "dos", "das", "pelo", "pela",
+}
+
+// wordTokens extrai as palavras alfabéticas (com acentos) do texto, em
+// minúsculas. Números, pontuação e marcadores são descartados.
+func wordTokens(s string) []string {
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		out = append(out, cur.String())
+		cur.Reset()
+	}
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			cur.WriteRune(unicode.ToLower(r))
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+// stopwordStats devolve (densidade, quantidade absoluta) de stopwords de uma
+// lista sobre a fatia de tokens.
+func stopwordStats(tokens []string, stopwords []string) (float64, int) {
+	if len(tokens) == 0 {
+		return 0, 0
+	}
+	set := make(map[string]bool, len(stopwords))
+	for _, w := range stopwords {
+		set[w] = true
+	}
+	hits := 0
+	for _, t := range tokens {
+		if set[t] {
+			hits++
+		}
+	}
+	return float64(hits) / float64(len(tokens)), hits
+}
+
+// looksLikeEnglish mede se o texto é predominantemente INGLÊS: densidade de
+// stopwords inglesas no limiar e nenhuma presença relevante de português.
+//
+// ATENÇÃO: esta é a medição do texto INTEIRO. Para a resposta final use
+// englishLeakAtPrefix — o vazamento do id #167 vem no INÍCIO e a cauda em
+// português dilui a média (ver prefixScanSizes).
+func looksLikeEnglish(s string) bool {
+	tokens := wordTokens(s)
+	enDensity, enHits := stopwordStats(tokens, englishStopwords)
+	if enHits < enPlanningMinStopwords || enDensity < enPlanningMinDensity {
+		return false
+	}
+	ptDensity, _ := stopwordStats(tokens, portugueseStopwords)
+	return ptDensity <= enPlanningMaxPtDensity
+}
+
+// looksLikePortuguese mede se o texto é predominantemente PORTUGUÊS. Usado para
+// decidir o idioma do turno a partir de uma mensagem do usuário.
+//
+// Exige ao menos UMA stopword portuguesa: uma mensagem curta sem stopword
+// ("Continuar", "Parar", "Sim") NÃO é classificada aqui — ela não carrega
+// evidência de idioma suficiente. Quem resolve esses casos é a referência de
+// HISTÓRICO (turnLanguageIsPortuguese).
+func looksLikePortuguese(s string) bool {
+	tokens := wordTokens(s)
+	ptDensity, ptHits := stopwordStats(tokens, portugueseStopwords)
+	if ptHits == 0 {
+		return false
+	}
+	enDensity, _ := stopwordStats(tokens, englishStopwords)
+	// Português vence quando tem densidade comparável ou maior que a do inglês.
+	return ptDensity >= enPlanningMaxPtDensity || ptDensity >= enDensity
+}
+
+// stripQuotedSpans remove trechos entre aspas ("...", '...', “...”, «...») antes
+// da medição de idioma.
+//
+// MOTIVO (falso positivo REAL observado em teste): uma resposta em PORTUGUÊS que
+// CITA uma frase em inglês — "O log traz a mensagem \"let me run the actual
+// diagnostics tools\" em inglês, mas..." — tem, nas primeiras palavras, densidade
+// de inglês altíssima, porque o trecho citado É inglês. Sem esta exclusão o
+// prefixo marcaria uma resposta legítima como vazamento. Citação não é prosa de
+// planejamento: é conteúdo reportado.
+//
+// Remove também o CONTEÚDO das aspas, não só as aspas.
+func stripQuotedSpans(s string) string {
+	var b strings.Builder
+	inQuote := false
+	var closer rune
+	for _, r := range s {
+		if inQuote {
+			if r == closer {
+				inQuote = false
+			}
+			continue
+		}
+		switch r {
+		case '"', '\'', '“', '«':
+			inQuote = true
+			switch r {
+			case '“':
+				closer = '”'
+			case '«':
+				closer = '»'
+			default:
+				closer = r
+			}
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// prefixScanSizes são os tamanhos de janela (em palavras) varridos no INÍCIO da
+// resposta. O vazamento de planejamento aparece nas primeiras frases; medir só o
+// texto inteiro dilui a densidade por causa da cauda em português.
+//
+// MEDIÇÕES REAIS (texto do id #167, densidades de stopwords):
+//
+//	texto INTEIRO (71 tokens) : EN=0.070  PT=0.169  -> NÃO detecta (média diluída)
+//	primeiras 20 palavras     : EN=0.200  PT=0.050  -> DETECTA
+//	primeiras 25 palavras     : EN=0.160  PT=0.040  -> DETECTA
+//	primeiras 60 palavras     : EN=0.065  PT=0.177  -> NÃO detecta
+//
+// A varredura pega o MELHOR prefixo com evidência suficiente (>= 3 stopwords
+// inglesas), o que é robusto à posição exata em que o modelo troca de idioma.
+var prefixScanSizes = []int{12, 16, 20, 25, 30, 40, 50}
+
+// englishLeakAtPrefix procura prosa inglesa no INÍCIO do texto, varrendo os
+// prefixos de prefixScanSizes e aceitando o primeiro que satisfaça os limiares.
+// Devolve true assim que um prefixo qualifica.
+func englishLeakAtPrefix(text string) bool {
+	// Citações saem da medição: uma resposta em português que CITA uma frase em
+	// inglês tem densidade de inglês altíssima no início sem ser vazamento.
+	tokens := wordTokens(stripQuotedSpans(text))
+	if len(tokens) < enPlanningMinStopwords+2 {
+		return false
+	}
+	for _, size := range prefixScanSizes {
+		if size > len(tokens) {
+			continue
+		}
+		window := tokens[:size]
+		enDensity, enHits := stopwordStats(window, englishStopwords)
+		if enHits < enPlanningMinStopwords || enDensity < enPlanningMinDensity {
+			continue
+		}
+		ptDensity, _ := stopwordStats(window, portugueseStopwords)
+		if ptDensity <= enPlanningMaxPtDensity {
+			return true
+		}
+	}
+	return false
+}
+
+// turnLanguageIsPortuguese decide, para EFEITO DE DETECÇÃO, se o turno é
+// português. Fontes, em ordem:
+//
+//  1. a mensagem ATUAL do usuário, quando ela tem evidência suficiente
+//     (looksLikePortuguese) — é a evidência mais forte;
+//  2. o HISTÓRICO recente do usuário (historyUsers), quando a mensagem atual é
+//     curta/ambígua ("Continuar", "Parar", cliques de botão) ou quando o turno
+//     é sintético (A2UI). É o caso REAL do id #167: a mensagem do turno é
+//     "Continuar" (sem stopword alguma), mas as 5 mensagens anteriores são PT.
+//
+// Se NENHUMA das duas fontes der evidência de português, devolve false — e o
+// chamador PRESERVA a resposta (na dúvida, não destruir).
+func turnLanguageIsPortuguese(userMessage string, historyUsers []string) bool {
+	if looksLikePortuguese(userMessage) {
+		return true
+	}
+	// Agrega o histórico recente do usuário: várias mensagens curtas somadas dão
+	// evidência de idioma que cada uma sozinha não daria.
+	var b strings.Builder
+	for _, h := range historyUsers {
+		b.WriteString(h)
+		b.WriteString("\n")
+	}
+	aggregated := b.String()
+	if strings.TrimSpace(aggregated) == "" {
+		return false
+	}
+	return looksLikePortuguese(aggregated)
+}
+
+// detectLeakedEnglishPlanning detecta PROSA DE PLANEJAMENTO EM INGLÊS entregue
+// como resposta final num turno cujo usuário conversa em PORTUGUÊS (ver a REGRA
+// acima). Devolve true somente quando as DUAS condições valem:
+//
+//  1. o turno é português — mensagem atual OU histórico recente do usuário
+//     (turnLanguageIsPortuguese);
+//  2. a resposta ABRE com prosa inglesa (englishLeakAtPrefix).
+//
+// Se o usuário escreveu em inglês, retorna false sempre — a resposta dele é
+// legítima e não pode ser destruída. Se não há referência de idioma nenhuma
+// (turno sintético sem histórico), NÃO detecta: na dúvida, preserva.
+//
+// HISTÓRICO DO BUG (task-9): a primeira versão media a resposta INTEIRA e exigia
+// looksLikePortuguese na mensagem ATUAL. Com o texto REAL do id #167 (que começa
+// em inglês e continua em português) a média dava EN=0.070/PT=0.169 e não
+// detectava; e com a mensagem REAL "Continuar" o detector saía antes de olhar a
+// resposta. As duas causas estão corrigidas acima (prefixo + histórico).
+func detectLeakedEnglishPlanning(userMessage string, historyUsers []string, assistant string) bool {
+	if strings.TrimSpace(assistant) == "" {
+		return false
+	}
+	// Respostas muito curtas não são prosa de planejamento ("OK", "Done.").
+	if len(wordTokens(assistant)) < 8 {
+		return false
+	}
+	if !turnLanguageIsPortuguese(userMessage, historyUsers) {
+		return false
+	}
+	return englishLeakAtPrefix(assistant)
+}
+
+// cleanResponseFallback é a mensagem usada quando a resposta final é descartada
+// por vazamento (prosa de planejamento em inglês). É o MESMO texto do fallback
+// já existente no encerramento do turno — reutilizá-lo mantém o comportamento
+// previsível para o usuário e para os testes.
+const cleanResponseFallback = "Não consegui processar sua solicitação. Pode reformular a pergunta?"
+
+// successfulToolNames extrai, da lista de resultados do round
+// ("<nome>=ok", "<nome>=err", "<nome>=timeout"), os nomes das tools que
+// concluíram com SUCESSO. Usado pelo dedup do retry forçado (C4): só tools bem
+// sucedidas entram no aviso anti-repetição — as que falharam PODEM (e devem)
+// ser tentadas de novo. Deduplica preservando a ordem de execução.
+func successfulToolNames(resultNames []string) []string {
+	if len(resultNames) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(resultNames))
+	out := make([]string, 0, len(resultNames))
+	for _, entry := range resultNames {
+		if !strings.HasSuffix(entry, "=ok") {
+			continue
+		}
+		name := strings.TrimSpace(strings.TrimSuffix(entry, "=ok"))
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 // detectDegenerateResponse retorna true quando a resposta final apresenta

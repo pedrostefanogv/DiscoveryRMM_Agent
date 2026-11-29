@@ -73,14 +73,31 @@ var DSML_OUTER_SECTIONS = { function_calls: true, tool_calls: true, calls: true,
 // sanitização final).
 var INVOKE_ARRAY_RE = /^\s*\[\s*\{\s*"name"\s*:/;
 var A2UI_ACTION_RE = /^\s*\{\s*"version"\s*:\s*"a2ui"/;
-// 5. Blocos de raciocínio (<think>/<thinking>/<thought>/<reasoning>) que
-//    alguns modelos emitem no MEIO do conteúdo — planejamento interno que
-//    nunca deve aparecer na conversa (vazamento visto em produção em 20/09:
-//    planejamento em inglês misturado à resposta, fragmentado por rounds).
-var THINK_OPEN_RE = /<(?:think|thinking|thought|reasoning)>/i;
-var THINK_CLOSE_RE = /<\/(?:think|thinking|thought|reasoning)>/i;
-var THINK_PAIR_RE = /<(?:think|thinking|thought|reasoning)>[\s\S]*?<\/(?:think|thinking|thought|reasoning)>/gi;
-var THINK_TAG_RE = /<\/?(?:think|thinking|thought|reasoning)>/gi;
+// 5. Blocos de raciocínio (chain-of-thought) que alguns modelos emitem no MEIO
+//    do conteúdo — planejamento interno que NUNCA deve aparecer na conversa.
+//
+//    EVIDÊNCIA REAL (chat.db id #184): o bloco
+//      "<analysis> Let me analyze this conversation chronologically... </analysis>"
+//    foi entregue ao usuário como RESPOSTA FINAL. A lista era FECHADA em
+//    think|thinking|thought|reasoning e NÃO continha "analysis" — nenhuma
+//    camada (Go ou JS) o removia.
+//
+//    A lista COT_TAGS abaixo é a MESMA do backend (ver cotTagNames em
+//    app/core/ai/chat_sanitize.go) e precisa continuar espelhada: o frontend
+//    filtra durante o STREAMING (a máquina a2uiTokenFilter entra em
+//    state='think' por THINK_OPEN_RE) e o backend sanitiza o texto final.
+//    Uma tag presente só de um lado vaza pelo outro caminho.
+var COT_TAGS = "(?:analysis|think|thinking|thought|reasoning|scratchpad|plan|reflection|cot|chain_of_thought)";
+var THINK_OPEN_RE = new RegExp("<" + COT_TAGS + "(?:\\s[^>]*)?>", "i");
+var THINK_CLOSE_RE = new RegExp("</" + COT_TAGS + "\\s*>", "i");
+var THINK_PAIR_RE = new RegExp("<" + COT_TAGS + "(?:\\s[^>]*)?>[\\s\\S]*?</" + COT_TAGS + "\\s*>", "gi");
+var THINK_TAG_RE = new RegExp("</?" + COT_TAGS + "(?:\\s[^>]*)?>", "gi");
+// THINK_CLOSE_KEEP é quantos chars do buffer o estado "think" retém enquanto
+// espera o fechamento: precisa cobrir o MAIOR fechamento da lista
+// ("</chain_of_thought>" = 19 chars), senão um fechamento partido entre dois
+// tokens perde o começo e o resto vira texto visível. Com o teto antigo de 16
+// esse cenário era possível (C1).
+var THINK_CLOSE_KEEP = 32;
 
 // Filtra um fragmento de token, removendo blocos ```a2ui ... ```, blocos
 // ```json que contenham invokes/A2UI (vazamentos de tool call) e marcação
@@ -182,8 +199,10 @@ function filterA2uiTokens(token) {
       var closeT = f.buffer.search(THINK_CLOSE_RE);
       if (closeT === -1) {
         // Sem fechamento ainda: descarta, mantendo o sufixo potencial do
-        // fechamento ("</reasoning>" tem 12 chars).
-        var keepT = Math.min(16, f.buffer.length);
+        // fechamento. O maior fechamento da lista é "</chain_of_thought>" (19
+        // chars); o antigo teto de 16 era curto e podia deixar um fechamento
+        // quebrado entre tokens passar como texto visível (C1).
+        var keepT = Math.min(THINK_CLOSE_KEEP, f.buffer.length);
         f.buffer = f.buffer.slice(f.buffer.length - keepT);
         break;
       }
@@ -238,12 +257,104 @@ var INVOKE_TAG_RE = /<\/?[｜|]?(?:invoke|parameter|tool_invokes)[｜|]?(?:\s[^>
 // 3. Bloco ```json cujo corpo é array de invokes ou ação A2UI.
 var JSON_FENCE_RE = /```(?:json)?\s*([\s\S]*?)```/g;
 
+// ── C2 no frontend (task-10): resíduo degenerado ──────────────────────
+//
+// EVIDÊNCIA REAL (chat.db id #34): o texto entregue ao usuário foi literalmente
+//   ="get_agent_sensors">
+// (21 chars) — a cauda de um envelope DSML cortado no meio do stream. As camadas
+// C# (AiChatLeakSanitizer.IsDegenerateResidue) e Go (chat_sanitize.go,
+// stripOrphanTagTails/hasUsefulAssistantText) já descartavam esse resíduo, mas o
+// JS não: o filtro só removia MARCADORES completos, nunca a cauda órfã. Este
+// bloco porta a mesma defesa para o webview.
+//
+// Mesma regra do Go: só remove a cauda quando ela é ÓRFÃ (não há '<' de tag
+// aberta antes dela) — assim HTML legítimo como <div class="card"> e
+// <img src="foto.png"> continua intacto.
+var ORPHAN_TAG_TAIL_RE = /=\s*["'][^"'\n<>]{0,80}["']\s*>/gi;
+// Contexto LEGÍTIMO: o candidato está DENTRO de uma tag ainda aberta e colado a
+// um nome de atributo (ex.: <div class|="card">). O '<' inicial é obrigatório;
+// sem ele, prosa terminando em palavra seria confundida com HTML.
+var ATTR_NAME_BEFORE_RE = /<[^>]*[A-Za-z_][A-Za-z0-9_.:-]*$/;
+
+// stripOrphanTagTailsJS remove caudas de atributo órfãs, preservando HTML.
+// Espelha stripOrphanTagTails() do Go: percorre os candidatos e só descarta os
+// que NÃO têm um '<' de tag aberta com nome de atributo imediatamente antes.
+function stripOrphanTagTailsJS(s) {
+  if (!s || !ORPHAN_TAG_TAIL_RE.test(s)) return s;
+  ORPHAN_TAG_TAIL_RE.lastIndex = 0;
+  var out = "";
+  var last = 0;
+  var m;
+  while ((m = ORPHAN_TAG_TAIL_RE.exec(s)) !== null) {
+    var prefix = s.slice(last, m.index);
+    if (ATTR_NAME_BEFORE_RE.test(prefix)) continue;
+    out += prefix;
+    last = m.index + m[0].length;
+  }
+  ORPHAN_TAG_TAIL_RE.lastIndex = 0;
+  if (last === 0) return s;
+  return out + s.slice(last);
+}
+
+// MIN_USEFUL_ASSISTANT_CHARS é o piso de "conteúdo significativo", igual ao
+// minUsefulAssistantChars do Go (chat_sanitize.go). Acima dele o texto é prosa
+// suficiente; abaixo, exigimos uma palavra de prosa real.
+var MIN_USEFUL_ASSISTANT_CHARS = 40;
+
+// hasProseWordJS reporta se o texto tem ao menos uma palavra que pareça PROSA e
+// não um identificador técnico. Um TOKEN é o maior trecho de letras, dígitos ou
+// separadores técnicos (_ : =); qualifica quando tem >= 2 letras e NENHUM
+// separador. Espelha hasProseWord() do Go:
+//   "get_agent_sensors" -> token com "_"  -> NÃO qualifica (resíduo id #34)
+//   "Sim.", "Feito!", "OK" -> qualificam (respostas curtas legítimas)
+// Fatiar no underscore produziria "get"/"agent"/"sensors", todos com >= 2
+// letras, e o resíduo passaria como prosa — era o falso positivo a evitar.
+function hasProseWordJS(s) {
+  var found = false;
+  var cur = "";
+  var flush = function () {
+    if (found || !cur) { cur = ""; return; }
+    var w = cur;
+    cur = "";
+    if (w.length < 2) return;
+    if (/[_:=]/.test(w)) return;
+    found = true;
+  };
+  for (var i = 0; i < s.length; i++) {
+    var ch = s.charAt(i);
+    if (/[A-Za-zÀ-ÿ0-9_:=]/.test(ch)) {
+      cur += ch;
+    } else {
+      flush();
+    }
+  }
+  flush();
+  return found;
+}
+
+// hasUsefulAssistantTextJS diz se o texto sanitizado ainda é uma RESPOSTA
+// exibível. Espelha hasUsefulAssistantText() do Go: >= 40 chars passa; abaixo
+// disso exige uma palavra de prosa real.
+function hasUsefulAssistantTextJS(s) {
+  var t = (s || "").replace(/^\s+|\s+$/g, "");
+  if (!t) return false;
+  if (t.length >= MIN_USEFUL_ASSISTANT_CHARS) return true;
+  return hasProseWordJS(t);
+}
+
 // sanitizeLeakedToolCalls remove vazamentos de tool calls/marcações internas
 // de um texto COMPLETO (não-streaming). Usado na finalização da bolha e em
 // respostas que chegam de uma vez (fallback sync, etc.).
 function sanitizeLeakedToolCalls(text) {
   if (!text) return text;
   var clean = text;
+  // Guarda de PARIDADE com o Go/C# (correção 2026-11-28): o piso de "conteúdo
+  // útil" só pode ser aplicado quando ALGO foi removido. Sem esta guarda, uma
+  // resposta curta legítima que NUNCA teve vazamento era destruída — a auditoria
+  // do lead pegou "---" (separador markdown / resposta curta) virando "" no JS,
+  // enquanto Go e C# o preservavam. Um texto que nunca teve vazamento é, por
+  // definição, o que o modelo quis responder.
+  var beforeStrip = clean;
   // Remove blocos DSML, caudas abertas e tags/fragmentos restantes.
   clean = clean
     .replace(DSML_OUTER_BLOCK_RE, "")
@@ -262,9 +373,22 @@ function sanitizeLeakedToolCalls(text) {
     if (INVOKE_ARRAY_RE.test(body) || A2UI_ACTION_RE.test(body)) return "";
     return m;
   });
+  // C2 (task-10): remove CAUDAS DE TAG ÓRFÃS deixadas por um envelope cortado
+  // no meio (chat.db id #34: a resposta foi literalmente "=\"get_agent_sensors\">").
+  // A remoção de marcadores acima não cobre esse resíduo porque não há tag
+  // completa — só o rabo do atributo. HTML legítimo é preservado.
+  clean = stripOrphanTagTailsJS(clean);
   // Remove linhas de parâmetro soltas tipo <parameter name="agentId">...</parameter>
   // já cobertas acima; colapsa linhas vazias em excesso.
   clean = clean.replace(/\n{3,}/g, "\n\n").trim();
+  // C2 (task-10): se depois de toda a limpeza NÃO sobrou conteúdo útil, devolve
+  // string vazia — o webview cai no aviso de resposta vazia em vez de exibir
+  // lixo (mesma decisão do Go em hasUsefulAssistantText).
+  // A checagem exige que algo tenha sido REMOVIDO (paridade com o Go, que faz
+  // `if !removed { return text, false }` antes de hasUsefulAssistantText):
+  // sem isso, "---" e outras respostas curtas legítimas eram apagadas.
+  var somethingRemoved = clean !== beforeStrip;
+  if (somethingRemoved && !hasUsefulAssistantTextJS(clean)) return "";
   return clean;
 }
 
