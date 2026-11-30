@@ -20,6 +20,8 @@ import (
 //   - remote session           → agent_commands_remotesession.go
 //   - remote debug             → core/remotedebug
 //   - nats.reconnect           → agent_commands_natsreconnect.go (transferência de site)
+//   - decommissionagent        → agent_commands_decommission.go (desinstalação NSIS)
+//   - recovery                 → agent_commands_recovery.go (limpeza + restart)
 //   - servicecontrol           → service_commands.go (guard fail-closed em core/sysctrl)
 //
 // Retorna (handled, exitCode, output, errText) no contrato do agentconn.
@@ -280,6 +282,14 @@ func (a *App) handleAgentRuntimeCommand(parent context.Context, cmdType string, 
 	// pode cair no fallback de "tipo de comando desconhecido".
 	if isAgentDecommissionCommandType(cmdType) {
 		return a.handleAgentDecommissionCommand(parent, payload)
+	}
+
+	// Recuperação de fábrica: apaga a configuração local (preservando token e
+	// endereço do servidor), limpa o cache P2P e reinicia o serviço. Fica
+	// também ANTES do guard de RemoteDebug — depende de elevação, não de
+	// debug remoto, e não pode cair no fallback de "tipo desconhecido".
+	if isAgentRecoveryCommandType(cmdType) {
+		return a.handleAgentRecoveryCommand(parent, payload)
 	}
 
 	if a == nil || a.RemoteDebug == nil {

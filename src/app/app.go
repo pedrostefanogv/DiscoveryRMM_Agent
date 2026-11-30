@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,7 +41,17 @@ const (
 	WindowMinHeight = 700
 )
 
+// agentDataDirOverride permite que os testes isolem o diretório de dados do
+// agente. Em produção é sempre vazio e GetDataDir devolve platform.DataDir().
+//
+// Sem esta costura, um teste que exercite a limpeza de configuração leria (e
+// apagaria!) o %ProgramData%\Discovery REAL da máquina que roda a suíte.
+var agentDataDirOverride string
+
 func GetDataDir() string {
+	if override := strings.TrimSpace(agentDataDirOverride); override != "" {
+		return override
+	}
 	return platform.DataDir()
 }
 

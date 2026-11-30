@@ -666,6 +666,13 @@ const agentCommandDedupePrefix = "agent-cmd:"
 // tentativa quando o motivo da falha desaparecer (ver executeAndPublishNATSCommand).
 const agentDecommissionWireType = "decommissionagent"
 
+// agentRecoveryWireType é o valor wire do comando de recuperação de fábrica.
+// Mesma razão do descomissionamento para NÃO virar resultado terminal no
+// dedupe: o handler responde exitCode=0 ANTES de o serviço reiniciar, então um
+// sucesso cacheado impediria uma nova tentativa caso o reinício falhasse.
+// Espelha app.recoveryWireType (o pacote core não depende da camada app).
+const agentRecoveryWireType = "recovery"
+
 // agentCommandDedupeKey identifica um comando endereçado a um único agente.
 // Retorna "" quando o envelope não traz CommandId (nada a deduplicar).
 func agentCommandDedupeKey(env natsCommandEnvelope) string {
@@ -806,7 +813,10 @@ func (r *Runtime) releaseCommandDedupe(dedupeKey string) {
 // shouldCacheCommandResult decide se o resultado de um comando vira terminal no
 // dedupe (reentrega passa a apenas republicar, sem reexecutar).
 //
-// Exceção deliberada: DecommissionAgent NUNCA é terminal, nem no sucesso.
+// Exceções deliberadas: DecommissionAgent e Recovery NUNCA são terminais, nem
+// no sucesso. Em ambos o handler responde ANTES de o efeito destrutivo
+// acontecer (lançamento do uninstaller / reinício do serviço), então um
+// resultado terminal cacheado impediria a nova tentativa que corrige a falha.
 //
 // No FALHA: o servidor reentrega o comando enquanto não houver confirmação e a
 // máquina continua instalada, então a próxima entrega precisa TENTAR DE NOVO (o
@@ -826,7 +836,7 @@ func (r *Runtime) releaseCommandDedupe(dedupeKey string) {
 // uninstaller já tiver concluído, não existe mais agente na máquina para receber
 // a reentrega.
 func shouldCacheCommandResult(cmdType string, exitCode int) bool {
-	if cmdType == agentDecommissionWireType {
+	if cmdType == agentDecommissionWireType || cmdType == agentRecoveryWireType {
 		return false
 	}
 	return true

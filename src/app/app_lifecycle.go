@@ -210,6 +210,13 @@ func (a *App) runCoreStartup(ctx context.Context) {
 		a.ConsolEngine = consolidation.New(db, agentIDForEngine)
 	}
 
+	// Retoma uma recuperação interrompida ANTES do descomissionamento: se o
+	// serviço caiu entre a limpeza e o reinício, o marcador ainda existe e o
+	// serviço precisa subir de novo (a limpeza em si não é repetida — o
+	// config.json já foi restaurado e revalidá-lo exigiria o arquivo que a
+	// própria limpeza removeu).
+	a.resumeAgentRecoveryIfPending()
+
 	// Retoma um descomissionamento interrompido (pedido gravado no SQLite mas
 	// uninstaller ainda não lançado — ex.: serviço caiu durante o atraso de
 	// resposta ao comando) antes de religar o core.
