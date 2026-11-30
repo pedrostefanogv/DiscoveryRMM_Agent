@@ -49,6 +49,14 @@
       <option value="size_desc">Maior tamanho</option>
       <option value="size_asc">Menor tamanho</option>
     </select>
+
+    <!-- Modo de exibição: o JS aplica "is-list" ou "is-grid" em #filesListContainer.
+         Ordem lógica da barra: busca, escopo, ordenação, modo. -->
+    <label class="visually-hidden" for="filesViewMode">Modo de exibição</label>
+    <select id="filesViewMode" class="input files-filter-select">
+      <option value="list">Lista</option>
+      <option value="grid">Miniaturas</option>
+    </select>
   </div>
 
   <div id="filesStatusBanner" class="files-status-bar" role="status" aria-live="polite"></div>

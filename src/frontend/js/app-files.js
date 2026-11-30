@@ -18,6 +18,15 @@
     "Site": { label: "Site", cls: "file-scope-site" }
   };
 
+  // Tamanho confiavel = numero finito >= 0. null/undefined/""/NaN/negativo = desconhecido.
+  // Serve para NAO afirmar "0 B" quando a API simplesmente nao mandou o tamanho
+  // (o que pareceria arquivo vazio/corrompido); o "0 B" continua valendo para 0 real.
+  function hasKnownSize(bytes) {
+    if (bytes === null || bytes === undefined || bytes === "") return false;
+    var n = Number(bytes);
+    return isFinite(n) && n >= 0;
+  }
+
   function formatFileSize(bytes) {
     if (!bytes || bytes <= 0) return "0 B";
     var units = ["B", "KB", "MB", "GB"];
@@ -30,23 +39,116 @@
     return v.toFixed(i === 0 ? 0 : 1) + " " + units[i];
   }
 
-  function fileTypeIconSvg(fileName) {
-    var ext = "";
-    if (fileName && fileName.lastIndexOf(".") !== -1) {
-      ext = fileName.slice(fileName.lastIndexOf(".") + 1).toLowerCase();
-    }
-    if (ext === "exe" || ext === "msi" || ext === "msix") {
-      return '<svg viewBox="0 -960 960 960" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M440-183v-274L200-596v274l240 139Zm80 0 240-139v-274L520-457v274Zm-40-343 237-137-237-137-237 137 237 137ZM160-252q-19-11-29.5-29T120-321v-318q0-22 10.5-40t29.5-29l280-161q19-11 40-11t40 11l280 161q19 11 29.5 29t10.5 40v318q0 22-10.5 40T800-252L520-91q-19 11-40 11t-40-11L160-252Z"/></svg>';
-    }
-    if (ext === "zip" || ext === "7z" || ext === "rar" || ext === "tar" || ext === "gz") {
-      return '<svg viewBox="0 -960 960 960" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h240l80 80h320q33 0 56.5 23.5T880-640v400q0 33-23.5 56.5T800-160H160Zm0-80h640v-400H447l-80-80H160v480Zm280-120h80v-80h-80v80Zm0-120h80v-80h-80v80Zm0-120h80v-80h-80v80Z"/></svg>';
-    }
-    if (ext === "ps1" || ext === "bat" || ext === "cmd" || ext === "sh") {
-      return '<svg viewBox="0 -960 960 960" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-400H160v400Zm140-40-56-56 103-104-104-104 57-56 160 160-160 160Zm180 0v-80h240v80H480Z"/></svg>';
-    }
-    return '<svg viewBox="0 -960 960 960" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h320l240 240v480q0 33-23.5 56.5T720-80H240Zm280-520v-200H240v640h480v-440H520Z"/></svg>';
+  // ---------------------------------------------------------------------------
+  // Icones por TIPO de arquivo
+  // Mesmo padrao de app-screenshot.js:95-110 (dicionario { vb, body } + builder).
+  // A categoria vem da EXTENSAO do fileName e sai tambem como data-file-kind no
+  // .file-card-icon, para o CSS colorir por tipo.
+  // ---------------------------------------------------------------------------
+
+  // EXTENSAO (sem ponto, minuscula) -> CATEGORIA.
+  var FILE_EXT_KIND = {
+    pdf: "pdf",
+
+    doc: "documento", docx: "documento", odt: "documento", rtf: "documento",
+    txt: "documento", md: "documento", log: "documento", tex: "documento",
+
+    xls: "planilha", xlsx: "planilha", ods: "planilha", csv: "planilha",
+    tsv: "planilha", xlsm: "planilha",
+
+    ppt: "apresentacao", pptx: "apresentacao", odp: "apresentacao",
+
+    png: "imagem", jpg: "imagem", jpeg: "imagem", gif: "imagem", bmp: "imagem",
+    webp: "imagem", svg: "imagem", ico: "imagem", tif: "imagem", tiff: "imagem",
+    heic: "imagem", avif: "imagem", raw: "imagem",
+
+    mp4: "video", avi: "video", mkv: "video", mov: "video", wmv: "video",
+    webm: "video", m4v: "video", mpg: "video", mpeg: "video", flv: "video",
+
+    mp3: "audio", wav: "audio", flac: "audio", ogg: "audio", m4a: "audio",
+    aac: "audio", wma: "audio", opus: "audio", mid: "audio", midi: "audio",
+
+    zip: "compactado", "7z": "compactado", rar: "compactado", tar: "compactado",
+    gz: "compactado", tgz: "compactado", bz2: "compactado", xz: "compactado",
+    iso: "compactado", cab: "compactado", lz: "compactado", zst: "compactado",
+
+    exe: "instalador", msi: "instalador", msix: "instalador", appx: "instalador",
+    msixbundle: "instalador", appxbundle: "instalador",
+
+    ps1: "script", psm1: "script", bat: "script", cmd: "script", sh: "script",
+    py: "script", js: "script", mjs: "script", cjs: "script", ts: "script",
+    json: "script", xml: "script", yml: "script", yaml: "script", sql: "script",
+    html: "script", htm: "script", css: "script", vbs: "script", reg: "script",
+    c: "script", h: "script", cpp: "script", cs: "script", java: "script",
+    go: "script", rb: "script", php: "script", pl: "script", lua: "script",
+
+    ttf: "fonte", otf: "fonte", woff: "fonte", woff2: "fonte", eot: "fonte",
+
+    db: "banco", sqlite: "banco", sqlite3: "banco",
+    mdf: "banco", ldf: "banco", bak: "banco",
+    accdb: "banco", mdb: "banco",
+
+    sys: "sistema", dll: "sistema", ocx: "sistema", inf: "sistema",
+    drv: "sistema", vxd: "sistema", cpl: "sistema"
+  };
+
+  // Dicionario de icones por categoria (mesmo formato de SCREENSHOT_ICONS).
+  var FILE_ICONS = {
+    pdf: { vb: "0 -960 960 960", body: '<path d="M360-320h60v-80h40q25 0 42.5-17.5T520-460v-40q0-25-17.5-42.5T460-560H360v240Zm60-140v-40h40v40h-40Zm140 140h60v-80h40v-60h-40v-40h40v-60h-100v240Zm-360 0h60v-80h40v-60h-40v-40h40v-60H200v240ZM240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h320l240 240v480q0 33-23.5 56.5T720-80H240Zm280-520v-200H240v640h480v-440H520ZM240-800v200-200 640-640Z" fill="currentColor" />' },
+    documento: { vb: "0 -960 960 960", body: '<path d="M240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h320l240 240v480q0 33-23.5 56.5T720-80H240Zm280-520v-200H240v640h480v-440H520ZM280-240h400v-80H280v80Zm0-160h400v-80H280v80Zm0-160h240v-80H280v80Z" fill="currentColor" />' },
+    planilha: { vb: "0 -960 960 960", body: '<path d="M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h560q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-120H640v120h-80v-120H440v120h-80v-120H200v120Zm0-200h160v-120H200v120Zm240 0h80v-120h-80v120Zm160 0h160v-120H600v120ZM200-600h160v-160H200v160Zm240 0h80v-160h-80v160Zm160 0h160v-160H600v160Z" fill="currentColor" />' },
+    apresentacao: { vb: "0 -960 960 960", body: '<path d="M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h560q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H520v40h-80v-40H200Zm0-80h560v-360H200v360Zm120-80h120v-80H320v80Zm0-120h320v-80H320v80Zm0-120h320v-80H320v80Z" fill="currentColor" />' },
+    imagem: { vb: "0 -960 960 960", body: '<path d="M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h560q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560H200v560Zm40-80h480L570-480 450-320l-90-120-120 160Zm120-360q25 0 42.5-17.5T380-620q0-25-17.5-42.5T320-680q-25 0-42.5 17.5T260-620q0 25 17.5 42.5T320-560Z" fill="currentColor" />' },
+    video: { vb: "0 -960 960 960", body: '<path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h480q33 0 56.5 23.5T720-720v180l160-160v440L720-420v180q0 33-23.5 56.5T640-160H160Zm0-80h480v-480H160v480Zm200 40 200-120-200-120v240Z" fill="currentColor" />' },
+    audio: { vb: "0 -960 960 960", body: '<path d="M400-120q-66 0-113-47t-47-113q0-66 47-113t113-47q23 0 42.5 5.5T480-418v-422h280v160H560v400q0 66-47 113t-113 47Zm0-80q33 0 56.5-23.5T480-280q0-33-23.5-56.5T400-360q-33 0-56.5 23.5T320-280q0 33 23.5 56.5T400-200Z" fill="currentColor" />' },
+    compactado: { vb: "0 -960 960 960", body: '<path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h240l80 80h320q33 0 56.5 23.5T880-640v400q0 33-23.5 56.5T800-160H160Zm0-80h640v-400H447l-80-80H160v480Zm280-120h80v-80h-80v80Zm0-120h80v-80h-80v80Zm0-120h80v-80h-80v80Z" fill="currentColor" />' },
+    instalador: { vb: "0 -960 960 960", body: '<path d="M440-183v-274L200-596v274l240 139Zm80 0 240-139v-274L520-457v274Zm-40-343 237-137-237-137-237 137 237 137ZM160-252q-19-11-29.5-29T120-321v-318q0-22 10.5-40t29.5-29l280-161q19-11 40-11t40 11l280 161q19 11 29.5 29t10.5 40v318q0 22-10.5 40T800-252L520-91q-19 11-40 11t-40-11L160-252Z" fill="currentColor" />' },
+    script: { vb: "0 -960 960 960", body: '<path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-400H160v400Zm140-40-56-56 103-104-104-104 57-56 160 160-160 160Zm180 0v-80h240v80H480Z" fill="currentColor" />' },
+    fonte: { vb: "0 -960 960 960", body: '<path d="M120-160v-130l277-510h166l277 510v130H680v-130H280v130H120Zm200-210h320L480-730 320-370Z" fill="currentColor" />' },
+    banco: { vb: "0 -960 960 960", body: '<path d="M480-800q-121 0-200.5 26T200-720q0 28 79.5 54T480-640q121 0 200.5-26T760-720q0-28-79.5-54T480-800Zm0 200q-121 0-200.5-26T200-680v120q0 28 79.5 54T480-480q121 0 200.5-26T760-560v-120q-79.5 26-200.5 26t-200.5-26T200-680Zm0 200q-121 0-200.5-26T200-480v120q0 28 79.5 54T480-280q121 0 200.5-26T760-360v-120q-79.5 26-200.5 26t-200.5-26T200-480Zm0 200q-121 0-200.5-26T200-280v40q0 28 79.5 54T480-160q121 0 200.5-26T760-240v-40q-79.5 26-200.5 26t-200.5-26T200-280Z" fill="currentColor" />' },
+    sistema: { vb: "0 -960 960 960", body: '<path d="m370-80-16-128q-13-5-24.5-12T307-235l-119 50L78-375l103-78q-1-7-1-13.5v-27q0-6.5 1-13.5L78-585l110-190 119 50q11-8 23-15t24-12l16-128h220l16 128q13 5 24.5 12t22.5 15l119-50 110 190-103 78q1 7 1 13.5v27q0 6.5-1 13.5l103 78-110 190-119-50q-11 8-23 15t-24 12L590-80H370Zm110-80h101l15-118q23-6 43-19t37-30l110 46 51-88-97-73q4-14 4-28t-4-28l97-73-51-88-110 46q-17-17-37-30t-43-19l-15-118H480l-15 118q-23 6-43 19t-37 30l-110-46-51 88 97 73q-4 14-4 28t4 28l-97 73 51 88 110-46q17 17 37 30t43 19l15 118Zm50-200q42 0 71-29t29-71q0-42-29-71t-71-29q-42 0-71 29t-29 71q0 42 29 71t71 29Z" fill="currentColor" />' },
+    generico: { vb: "0 -960 960 960", body: '<path d="M240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h320l240 240v480q0 33-23.5 56.5T720-80H240Zm280-520v-200H240v640h480v-440H520Z" fill="currentColor" />' }
+  };
+
+  // Ultima extensao do nome (case-insensitive). "foo.tar.gz" -> "gz".
+  function fileExtension(fileName) {
+    if (!fileName) return "";
+    // O fileName vem da API e pode trazer espaco/TAB sobrando no fim ("nome.exe "),
+    // que faria a ultima extensao nao ser encontrada e o icone cair no generico.
+    var name = String(fileName).replace(/^\s+|\s+$/g, "");
+    var slash = Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\"));
+    if (slash !== -1) name = name.slice(slash + 1);
+    var dot = name.lastIndexOf(".");
+    if (dot <= 0 || dot === name.length - 1) return "";
+    return name.slice(dot + 1).toLowerCase();
   }
 
+  // Categoria de icone do arquivo. Sempre devolve uma categoria conhecida.
+  function fileIconCategory(fileName) {
+    var kind = FILE_EXT_KIND[fileExtension(fileName)];
+    return kind || "generico";
+  }
+
+  function fileIconKinds() {
+    var out = [];
+    for (var key in FILE_ICONS) {
+      if (Object.prototype.hasOwnProperty.call(FILE_ICONS, key)) out.push(key);
+    }
+    return out;
+  }
+
+  // Mesmo contrato do builder de app-screenshot.js: viewBox do dicionario,
+  // width/height fixos (o CSS dimensiona) e currentColor nos paths.
+  function fileIconSvg(kind, size) {
+    var icon = FILE_ICONS[kind] || FILE_ICONS.generico;
+    var px = Number(size) || 20;
+    return '<svg viewBox="' + icon.vb + '" width="' + px + '" height="' + px + '" fill="none" aria-hidden="true" focusable="false">' + icon.body + "</svg>";
+  }
+
+  // Mantem a assinatura antiga: usada no card e devolve string SVG.
+  function fileTypeIconSvg(fileName) {
+    return fileIconSvg(fileIconCategory(fileName), 20);
+  }
   // ---------------------------------------------------------------------------
   // Busca: normalizacao, tokenizacao e correspondencia (funcoes puras)
   // ---------------------------------------------------------------------------
@@ -268,6 +370,72 @@
   var currentFolder = "";
   var folderIndex = null;
 
+  // Modo de exibicao: "list" (padrao) ou "grid". So muda uma CLASSE no container
+  // (#filesListContainer.is-list / .is-grid); o CSS do outro agente cuida do layout
+  // e a marcacao dos itens e a MESMA nos dois modos.
+  var VIEW_MODE_KEY = "discovery.files.viewMode";
+  var viewMode = "list";
+
+  function normalizeViewMode(value) {
+    return value === "grid" ? "grid" : "list";
+  }
+
+  // localStorage pode nao existir (ou lancar em modo restrito): nunca quebrar o render.
+  function readStoredViewMode() {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return "";
+      var raw = localStorage.getItem(VIEW_MODE_KEY);
+      return raw === "grid" || raw === "list" ? raw : "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function storeViewMode(mode) {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return;
+      localStorage.setItem(VIEW_MODE_KEY, mode);
+    } catch (e) { /* preferencia nao persistida: segue sem quebrar */ }
+  }
+
+  // Le o modo do <select id="filesViewMode"> (pode ainda nao existir).
+  function readViewModeFromDom() {
+    var el = document.getElementById("filesViewMode");
+    if (!el || typeof el.value !== "string" || !el.value) return "";
+    return el.value === "grid" ? "grid" : (el.value === "list" ? "list" : "");
+  }
+
+  function setClassFlag(el, name, on) {
+    if (!el || !el.classList) return;
+    if (typeof el.classList.toggle === "function") {
+      el.classList.toggle(name, !!on);
+      return;
+    }
+    // Fallback defensivo para ambientes sem classList.toggle.
+    if (on) el.classList.add(name);
+    else el.classList.remove(name);
+  }
+
+  function applyViewModeClass(container) {
+    if (!container || !container.classList) return;
+    setClassFlag(container, "is-list", viewMode === "list");
+    setClassFlag(container, "is-grid", viewMode === "grid");
+  }
+
+  function setViewMode(mode, opts) {
+    var next = normalizeViewMode(mode);
+    var el = document.getElementById("filesViewMode");
+    if (el) el.value = next;
+    if (next === viewMode && !(opts && opts.force)) {
+      // Ainda assim garante a classe, caso o container tenha sido recriado.
+      applyViewModeClass(document.getElementById("filesListContainer"));
+      return;
+    }
+    viewMode = next;
+    storeViewMode(next);
+    renderFiles();
+  }
+
   function normalizeFolderPath(value) {
     var p = (value === null || value === undefined ? "" : String(value)).replace(/\\/g, "/").replace(/^\s+|\s+$/g, "");
     if (!p || p === "/") return "";
@@ -293,15 +461,6 @@
   function folderLabel(path) {
     var segs = folderSegments(path);
     return segs.length ? segs[segs.length - 1] : "";
-  }
-
-  // Verdadeiro quando "path" e a pasta ou uma subpasta dela.
-  function isInFolder(fileFolder, path) {
-    var ff = normalizeFolderPath(fileFolder);
-    var p = normalizeFolderPath(path);
-    if (!p) return true;
-    if (ff === p) return true;
-    return ff.indexOf(p + "/") === 0;
   }
 
   // Arvore de pastas (Map nativo): filhos diretos + contagem recursiva de arquivos.
@@ -514,6 +673,9 @@
     var container = document.getElementById("filesListContainer");
     if (!container) return;
 
+    // O modo vive como CLASSE no container; a marcacao dos itens nao muda.
+    applyViewModeClass(container);
+
     var searchEl = document.getElementById("filesSearchInput");
     var scopeEl = document.getElementById("filesScopeFilter");
     var sortEl = document.getElementById("filesSortSelect");
@@ -600,13 +762,6 @@
     // total recursivo daquela pasta (casando com a contagem da linha de pasta) e,
     // se houver filtro de escopo, mostramos "filtrados / total". Com busca ativa
     // mantemos "achados / total".
-    var scopedTotal = 0;
-    if (!globalSearch && scopeVal !== "") {
-      var nodeFiles = collectFolderFiles(baseNode);
-      for (var ci = 0; ci < nodeFiles.length; ci++) {
-        if (String(nodeFiles[ci].scope) === scopeVal) scopedTotal++;
-      }
-    }
     // Sem filtro, "visiveis" e o numero que a tela representa:
     //  - na raiz, as PASTAS sao exibidas como linhas em vez dos arquivos, entao
     //    nao ha arquivos diretos, mas a tela representa o CATALOGO INTEIRO — o
@@ -695,7 +850,7 @@
         return (
           '<li class="file-card" data-file-id="' + escapeHtmlAttr(f.id) + '">' +
             '<div class="file-card-main">' +
-              '<div class="file-card-icon">' + fileTypeIconSvg(f.fileName) + "</div>" +
+              '<div class="file-card-icon" data-file-kind="' + escapeHtmlAttr(fileIconCategory(f.fileName)) + '">' + fileTypeIconSvg(f.fileName) + "</div>" +
               '<div class="file-card-body">' +
                 '<div class="file-card-title-row">' +
                   '<strong class="file-card-title">' + highlightHtml(displayName, terms) + "</strong>" +
@@ -705,8 +860,12 @@
                 "</div>" +
                 '<div class="file-card-meta">' +
                   '<span class="file-card-filename">' + highlightHtml(f.fileName, terms) + "</span>" +
-                  '<span aria-hidden="true">•</span>' +
-                  "<span>" + formatFileSize(f.sizeBytes) + "</span>" +
+                  // Sem tamanho confiavel nao sai nem o separador nem o valor:
+                  // um "• 0 B" faria o usuario crer que o arquivo esta vazio.
+                  (hasKnownSize(f.sizeBytes)
+                    ? '<span aria-hidden="true">•</span>' +
+                      "<span>" + escapeHtml(formatFileSize(f.sizeBytes)) + "</span>"
+                    : "") +
                   (f.sha256
                     ? '<button type="button" class="file-hash-btn" data-copy-sha="' + escapeHtmlAttr(f.sha256) + '" aria-label="Copiar SHA-256 de ' + escapeHtmlAttr(displayName) + '">SHA-256: ' + escapeHtml(f.sha256.slice(0, 10)) + "…</button>"
                     : "") +
@@ -740,6 +899,24 @@
     prog.innerHTML = buildProgressMarkup(fileObj || { id: fileID, name: fileID });
   }
 
+  // Poda conservadora: apos um refresh, estados TERMINAIS ("done") de ids que nao
+  // existem mais na lista nova viram orfaos e ficariam para sempre no objeto.
+  // Nao removemos "loading" (download pode estar em andamento) nem "error"
+  // (a mensagem de falha ainda e util) e NUNCA tocamos em downloadingIds, que
+  // controla a concorrencia de downloads ativos.
+  function pruneProgressStates() {
+    var alive = {};
+    for (var i = 0; i < allFiles.length; i++) {
+      if (allFiles[i] && allFiles[i].id !== undefined) alive[allFiles[i].id] = true;
+    }
+    for (var id in progressStates) {
+      if (!Object.prototype.hasOwnProperty.call(progressStates, id)) continue;
+      var st = progressStates[id];
+      if (alive[id]) continue;
+      if (st && st.kind === "done") delete progressStates[id];
+    }
+  }
+
   function navigateToFolder(path) {
     currentFolder = normalizeFolderPath(path);
     renderFiles();
@@ -766,6 +943,7 @@
       loadedOnce = true;
       folderIndex = buildFolderTree();
       if (currentFolder && !findFolderNode(folderIndex, currentFolder)) currentFolder = "";
+      pruneProgressStates();
       if (banner) {
         banner.textContent = allFiles.length === 1
           ? "1 arquivo disponível."
@@ -853,7 +1031,28 @@
 
   window.loadAgentFiles = loadAgentFiles;
 
-  document.addEventListener("DOMContentLoaded", function () {
+  // Este arquivo NAO e um <script> do index.html: o bootstrap-partials.js o injeta
+  // dinamicamente (loadScript -> createElement + appendChild) DENTRO do proprio
+  // handler de DOMContentLoaded dele (bootstrap-partials.js:154). Quando este script
+  // executa, o DOMContentLoaded JA DISPAROU, entao registrar o handler direto no
+  // evento nunca o executaria — foi por isso que a lista aparecia mas o clique em
+  // pasta ficava morto. Mesmo padrao de app-chat.js:3329, app-store-updates.js:76,
+  // app-screenshot-overlay.js:157 e app-support-chat.js:2555.
+  //
+  // Ordem garantida pelo bootstrap: ele monta TODAS as partials (linhas 130-137)
+  // antes de carregar os APP_SCRIPTS (linha 139), logo os elementos abaixo
+  // (#filesListContainer, #filesSearchInput, #filesBreadcrumb, #filesScopeFilter)
+  // ja existem no DOM quando o registro roda — inclusive no caminho sincrono
+  // (readyState !== "loading"), que e o caso real.
+  function runWhenReady(fn) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", fn);
+    } else {
+      fn();
+    }
+  }
+
+  runWhenReady(function () {
     var refreshBtn = document.getElementById("filesRefreshBtn");
     var searchEl = document.getElementById("filesSearchInput");
     var scopeEl = document.getElementById("filesScopeFilter");
@@ -864,6 +1063,21 @@
     if (searchEl) searchEl.addEventListener("input", renderFiles);
     if (scopeEl) scopeEl.addEventListener("change", renderFiles);
     if (sortEl) sortEl.addEventListener("change", renderFiles);
+
+    // Modo de exibicao: o <select id="filesViewMode"> pode ainda nao existir
+    // (outro agente o adiciona ao HTML), entao tudo aqui e sob guarda.
+    var modeEl = document.getElementById("filesViewMode");
+    var stored = readStoredViewMode();
+    var fromDom = readViewModeFromDom();
+    viewMode = normalizeViewMode(stored || fromDom || viewMode);
+    if (modeEl) {
+      modeEl.value = viewMode;
+      modeEl.addEventListener("change", function () {
+        setViewMode(modeEl.value);
+      });
+    }
+    applyViewModeClass(container);
+    if (viewMode !== "list") renderFiles();
 
     // O breadcrumb vive em <nav id="filesBreadcrumb">, IRMAO da <ul> da lista,
     // entao a delegacao precisa ser registrada nos DOIS elementos — senao clicar
@@ -919,7 +1133,7 @@
   });
 
   // Acessibilidade: linhas de pasta tambem abrem com Enter/Espaco.
-  document.addEventListener("DOMContentLoaded", function () {
+  runWhenReady(function () {
     var handleFolderNavKey = function (ev) {
       if (!ev || (ev.key !== "Enter" && ev.key !== " ")) return;
       var el = ev.target && ev.target.closest ? ev.target.closest("[data-folder-nav]") : null;
@@ -947,11 +1161,42 @@
     buildFolderTree: buildFolderTree,
     findFolderNode: findFolderNode,
     normalizeFolderPath: normalizeFolderPath,
+    fileIconCategory: fileIconCategory,
+    fileIconKinds: fileIconKinds,
+    fileExtension: fileExtension,
+    fileIconSvg: fileIconSvg,
     getCurrentFolder: function () { return currentFolder; },
+    getViewMode: function () { return viewMode; },
+    setViewMode: setViewMode,
+    normalizeViewMode: normalizeViewMode,
+    readStoredViewMode: readStoredViewMode,
     getFolderIndex: function () { return folderIndex; },
     setFiles: function (list) { allFiles = Array.isArray(list) ? list : []; folderIndex = buildFolderTree(); currentFolder = ""; },
     // Simula um carregamento completo (usado pelos testes do pill/contadores).
-    loadIntoUi: function (list) { allFiles = Array.isArray(list) ? list : []; loadedOnce = true; folderIndex = buildFolderTree(); currentFolder = ""; renderFiles(); },
-    renderFiles: renderFiles
+    loadIntoUi: function (list) {
+      allFiles = Array.isArray(list) ? list : [];
+      loadedOnce = true;
+      folderIndex = buildFolderTree();
+      // Espelha o caminho real de loadAgentFiles, inclusive a poda de progresso.
+      pruneProgressStates();
+      currentFolder = "";
+      renderFiles();
+    },
+    renderFiles: renderFiles,
+    // Snapshot somente-leitura do estado de progresso (para teste da poda).
+    getProgressStates: function () {
+      var copy = {};
+      for (var id in progressStates) {
+        if (Object.prototype.hasOwnProperty.call(progressStates, id)) copy[id] = progressStates[id];
+      }
+      return copy;
+    },
+    getDownloadingIds: function () {
+      var copy = {};
+      for (var id in downloadingIds) {
+        if (Object.prototype.hasOwnProperty.call(downloadingIds, id)) copy[id] = downloadingIds[id];
+      }
+      return copy;
+    }
   };
 })();

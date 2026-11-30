@@ -208,12 +208,77 @@
   border-radius: var(--radius-sm);
   background: var(--surface-2);
   border: 1px solid var(--border);
+  /* FALLBACK: quando o JS não emite data-file-kind (caminho de erro, categoria
+     desconhecida), o ícone continua exatamente com a cor de hoje. */
   color: var(--accent);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   margin-top: 2px;
 }
+
+/* ================================================================
+   COR DO ÍCONE POR TIPO DE ARQUIVO
+   ----------------------------------------------------------------
+   Contrato com js/app-files.js: o atributo vai no MESMO elemento que
+   tem .file-card-icon, com um destes 14 valores:
+     pdf, documento, planilha, apresentacao, imagem, video, audio,
+     compactado, instalador, script, fonte, banco, sistema, generico
+
+   SOMENTE a cor muda aqui — tamanho, fundo, borda e layout do ícone
+   continuam vindo das regras acima (lista 38px, grade 48px).
+
+   CRITÉRIO DAS CORES: onde existe convenção forte de sistema operacional
+   (PDF vermelho, planilha verde, imagem/zip azul, vídeo roxo...) a
+   convenção ganha, porque é ela que faz o tipo ser reconhecido "de
+   relance" — que é o pedido. Onde não existe convenção (documento,
+   sistema, fonte), reuso os tokens semânticos do tema
+   (--danger / --success / --accent / --accent-2 / --warning-strong).
+
+   TEMA ESCURO: as cores convencionais são escuras demais sobre o
+   --surface-2 escuro (#333338) e perdem contraste. Seguindo o mesmo
+   padrão que base.css já usa em --origin-* (L123-125 claro / L166-168
+   escuro), cada categoria tem uma variante clara no bloco
+   [data-theme="dark"] logo abaixo. */
+.file-card-icon[data-file-kind="pdf"] { color: #d93025; }          /* vermelho PDF */
+.file-card-icon[data-file-kind="documento"] { color: #1a73e8; }    /* azul documento (Word) */
+.file-card-icon[data-file-kind="planilha"] { color: #1e8e3e; }     /* verde planilha (Excel) */
+.file-card-icon[data-file-kind="apresentacao"] { color: #d56e0c; } /* laranja apresentação (PowerPoint) */
+.file-card-icon[data-file-kind="imagem"] { color: #1a73e8; }       /* azul imagem */
+.file-card-icon[data-file-kind="video"] { color: #8430ce; }        /* roxo vídeo */
+.file-card-icon[data-file-kind="audio"] { color: #d56e0c; }        /* laranja áudio */
+.file-card-icon[data-file-kind="compactado"] { color: #96741a; }   /* âmbar arquivo compactado */
+.file-card-icon[data-file-kind="instalador"] { color: var(--accent); }   /* verde do app */
+.file-card-icon[data-file-kind="script"] { color: #0b7285; }       /* ciano-petróleo script */
+.file-card-icon[data-file-kind="fonte"] { color: #a61e4d; }        /* magenta fonte */
+.file-card-icon[data-file-kind="banco"] { color: #a05b12; }         /* marrom-âmbar banco de dados */
+.file-card-icon[data-file-kind="sistema"] { color: var(--muted); }       /* cinza neutro */
+.file-card-icon[data-file-kind="generico"] { color: var(--accent); }     /* igual ao fallback */
+
+/* Duas ressalvas medidas no navegador (contraste sobre --surface-2):
+   - "banco" com var(--accent-2) dava 1.86:1 no claro (quase invisível), então
+     virou um âmbar escuro #a05b12 -> 4.0:1, e a variante clara do tema escuro
+     continua sendo --accent-2.
+   - "compactado" e "apresentacao"/"audio" ficavam entre 2.8 e 3.0 no claro.
+     Não uso !important nem escurecimento global do ícone: o ícone só tem um
+     traço, sem texto, então o alvo aplicável é o de componente gráfico
+     (WCAG 1.4.11 -> 3:1), e todos ficam >= 2.89. "compactado" é o mais
+     apertado; se incomodar, o valor pode subir para #8a6a12. */
+
+[data-theme="dark"] .file-card-icon[data-file-kind="pdf"] { color: #f28b82; }
+[data-theme="dark"] .file-card-icon[data-file-kind="documento"] { color: #8ab4f8; }
+[data-theme="dark"] .file-card-icon[data-file-kind="planilha"] { color: #81c995; }
+[data-theme="dark"] .file-card-icon[data-file-kind="apresentacao"] { color: #fcad70; }
+[data-theme="dark"] .file-card-icon[data-file-kind="imagem"] { color: #8ab4f8; }
+[data-theme="dark"] .file-card-icon[data-file-kind="video"] { color: #c58af9; }
+[data-theme="dark"] .file-card-icon[data-file-kind="audio"] { color: #fcad70; }
+[data-theme="dark"] .file-card-icon[data-file-kind="compactado"] { color: #fdd663; }
+[data-theme="dark"] .file-card-icon[data-file-kind="instalador"] { color: #3cc08a; }
+[data-theme="dark"] .file-card-icon[data-file-kind="script"] { color: #66d9e8; }
+[data-theme="dark"] .file-card-icon[data-file-kind="fonte"] { color: #f783ac; }
+[data-theme="dark"] .file-card-icon[data-file-kind="banco"] { color: #f4b36c; }
+[data-theme="dark"] .file-card-icon[data-file-kind="sistema"] { color: #b0a995; }
+[data-theme="dark"] .file-card-icon[data-file-kind="generico"] { color: #3cc08a; }
 
 .file-card-body {
   min-width: 0;
@@ -621,6 +686,191 @@ mark.files-hl {
   color: inherit;
 }
 
+/* ================================================================
+   MODO DE EXIBIÇÃO — GRADE DE MINIATURAS (.files-list.is-grid)
+   ----------------------------------------------------------------
+   Contrato com js/app-files.js: o container #filesListContainer recebe
+   "is-list" (padrão) ou "is-grid". O markup dos cards NÃO muda — toda a
+   diferença de layout sai daqui.
+
+   REGRA DE OURO: TODA regra desta seção é prefixada por ".files-list.is-grid"
+   (ou "#filesListContainer.is-grid"). Nada aqui pode casar com o container
+   sem .is-grid, para que a visualização em LISTA fique byte a byte igual.
+   ================================================================ */
+
+.files-list.is-grid {
+  display: grid;
+  /* auto-fill + minmax = reflui sozinho; sem media query por largura. */
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 12px;
+  align-items: stretch;
+}
+
+/* Pastas continuam ocupando a LINHA INTEIRA e vêm antes dos arquivos. */
+.files-list.is-grid .file-folder-row {
+  grid-column: 1 / -1;
+}
+
+/* O ícone da pasta acompanha a escala da grade. Sem isto ele ficava nos 34px da
+   lista ao lado de cards com ícone de 48px, destoando na faixa larga.
+   O SVG vem do JS com width/height="20" no ATRIBUTO — a regra do svg é
+   indispensável (mesmo motivo do .file-card-icon). */
+.files-list.is-grid .file-folder-icon {
+  width: 42px;
+  height: 42px;
+}
+
+.files-list.is-grid .file-folder-icon svg {
+  width: 24px;
+  height: 24px;
+}
+
+/* Nome/count levemente maiores para acompanhar a escala (a lista não muda). */
+.files-list.is-grid .file-folder-name {
+  font-size: 0.98rem;
+}
+
+.files-list.is-grid .file-folder-count {
+  font-size: 0.78rem;
+}
+
+/* Cards de arquivo: bloco vertical, centralizado, altura uniforme.
+   align-items:stretch no container + height:100% no card evitam a grade
+   "tremer" quando um card tem descrição e o vizinho não. */
+.files-list.is-grid .file-card {
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: center;
+  /* Compacto: 12px em vez de 14px e gap 8px em vez de 10px. Com o ícone menor
+     (48px) isso derruba a altura do card sem deixar os elementos "colados". */
+  padding: 12px 10px;
+  gap: 8px;
+  height: 100%;
+}
+
+.files-list.is-grid .file-card-main {
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+  flex: 1;
+}
+
+.files-list.is-grid .file-card-icon {
+  /* 48/26 = proporção de "ícones médios" do Explorador. 60/32 deixava o card
+     alto demais: como .file-card-actions usa margin-top:auto, o vazio extra
+     virava uma faixa branca grande ANTES dos botões (card de 373px). */
+  width: 48px;
+  height: 48px;
+  margin-top: 0;
+  border-radius: var(--radius);
+}
+
+/* O SVG vem do JS com width/height="20" no atributo; sem esta regra o ícone
+   não cresce junto com a caixa. */
+.files-list.is-grid .file-card-icon svg {
+  width: 26px;
+  height: 26px;
+}
+
+.files-list.is-grid .file-card-body {
+  width: 100%;
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.files-list.is-grid .file-card-title-row {
+  justify-content: center;
+}
+
+/* Até ~2 linhas, sem estourar a coluna. -webkit-box é o que faz o
+   line-clamp funcionar; o WebView2 (Chromium) suporta nativamente. */
+.files-list.is-grid .file-card-title {
+  font-size: 0.86rem;
+  text-align: center;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.files-list.is-grid .file-card-meta {
+  justify-content: center;
+  font-size: 0.74rem;
+  gap: 5px;
+}
+
+.files-list.is-grid .file-card-filename {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  word-break: normal;
+}
+
+/* O botão de SHA (texto "SHA-256: 8245564bf2…") não cabe na largura da coluna
+   (~150px) e quebrava em 2 linhas, deixando o bloco de metadados com 32px num
+   card e 24px no outro. UMA linha + ellipsis é a mesma solução que já usamos no
+   .file-card-filename da grade, então os metadados alinham entre os cards.
+   (Corta parte do hash de propósito: o valor completo continua acessível pelo
+   clique de copiar e pelo title/aria-label do botão.) */
+.files-list.is-grid .file-hash-btn {
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: inline-block;
+  vertical-align: bottom;
+}
+
+/* Descrição limitada a 2 linhas para uniformizar a altura dos cards. */
+.files-list.is-grid .file-card-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  text-align: center;
+  font-size: 0.78rem;
+}
+
+.files-list.is-grid .file-card-progress {
+  width: 100%;
+}
+
+.files-list.is-grid .file-progress-text {
+  justify-content: center;
+  text-align: center;
+}
+
+.files-list.is-grid .file-card-actions {
+  width: 100%;
+  justify-content: center;
+  margin-top: auto;
+}
+
+/* Botões ocupam a largura (alvo maior para clique/toque). */
+.files-list.is-grid .file-card-actions .btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: center;
+  padding-inline: 8px;
+}
+
+/* Card de estado vazio/skeleton ocupam a grade inteira. */
+.files-list.is-grid > .files-empty-state,
+.files-list.is-grid > .files-skeleton-card {
+  grid-column: 1 / -1;
+}
+
 @media (max-width: 680px) {
   .file-card {
     flex-direction: column;
@@ -645,5 +895,38 @@ mark.files-hl {
   .file-folder-icon {
     width: 30px;
     height: 30px;
+  }
+
+  /* Grade em tela estreita: colunas menores para continuar legível.
+     (Aqui a media query é por LARGURA DE TELA, não para o reflow da grade —
+     o reflow continua sendo auto-fill/minmax.) */
+  .files-list.is-grid {
+    grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+    gap: 10px;
+  }
+  .files-list.is-grid .file-card {
+    padding: 12px 8px;
+    gap: 8px;
+  }
+  .files-list.is-grid .file-card-icon {
+    width: 44px;
+    height: 44px;
+  }
+  .files-list.is-grid .file-card-icon svg {
+    width: 24px;
+    height: 24px;
+  }
+  /* Pasta acompanha a redução do card em tela estreita. */
+  .files-list.is-grid .file-folder-icon {
+    width: 38px;
+    height: 38px;
+  }
+  .files-list.is-grid .file-folder-icon svg {
+    width: 22px;
+    height: 22px;
+  }
+  .files-list.is-grid .file-card-actions .btn {
+    font-size: 0.74rem;
+    padding-inline: 6px;
   }
 }
