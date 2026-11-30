@@ -43,11 +43,6 @@
       <option value="2" data-i18n="files.scopeSite">Site</option>
     </select>
 
-    <label class="visually-hidden" for="filesFolderFilter">Filtrar por pasta</label>
-    <select id="filesFolderFilter" class="input files-filter-select hidden">
-      <option value="">Todas as pastas</option>
-    </select>
-
     <label class="visually-hidden" for="filesSortSelect">Ordenar arquivos</label>
     <select id="filesSortSelect" class="input files-filter-select">
       <option value="name_asc">Nome (A–Z)</option>
@@ -58,5 +53,10 @@
 
   <div id="filesStatusBanner" class="files-status-bar" role="status" aria-live="polite"></div>
   <div id="filesErrorBanner" class="files-error-banner hidden" role="alert"></div>
+
+  <!-- Breadcrumb preenchido pelo JS (js/app-files.js). Fica VAZIO e "hidden" aqui:
+       o JS remove o "hidden" quando existe caminho de pasta para exibir. -->
+  <nav id="filesBreadcrumb" class="files-breadcrumb hidden" aria-label="Navegação de pastas"></nav>
+
   <ul id="filesListContainer" class="files-list" role="list"></ul>
 </section>

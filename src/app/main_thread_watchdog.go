@@ -70,7 +70,15 @@ func (a *App) runMainThreadWatchdog(ctx context.Context) {
 				// processo INDEPENDENTE: sobrevive ao os.Exit e o serviço envia
 				// o arquivo na próxima sincronização de diagnóstico.
 				captureMainThreadFreezeDump(a)
-				// Tempo para o logstore descarregar a linha antes do exit.
+				// CICLO SUJO: matar o processo aqui deixava o msedgewebview2
+				// órfão segurando o perfil EBWebView — e a PRÓXIMA UI (que
+				// nasce só no tray, com a janela adiada) travava de novo ao
+				// abrir a janela, minutos depois. Encerrar os browsers do
+				// NOSSO perfil antes do exit é o que quebra o ciclo.
+				// Best-effort e fora da main thread presa (ver
+				// webview_dirty_cycle.go); nunca impede o encerramento.
+				a.closeWebView2OnShutdown("main-watchdog:thread-principal-presa")
+				// Tempo para o logstore descarregar as linhas antes do exit.
 				time.Sleep(500 * time.Millisecond)
 				os.Exit(2)
 			}

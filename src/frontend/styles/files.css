@@ -60,16 +60,84 @@
   align-items: center;
 }
 
-.files-search-icon {
-  position: absolute;
-  left: 10px;
-  color: var(--muted);
-  pointer-events: none;
+/* ------------------------------------------------------------------
+   CAMPO DE BUSCA — lupa sem sobrepor o texto digitado
+   ------------------------------------------------------------------
+   POR QUE O !important / A ESPECIFICIDADE EXTRA (não é preguiça):
+   a regra GLOBAL de input (base.css:584 e components.css:1036) declara
+   "padding: 8px 12px" / "padding: 9px 12px" — um SHORTHAND. O shorthand
+   zera o padding-left. Como a regra global vem DEPOIS de files.css na
+   ordem de @import (styles.css: base → components → files) e o seletor
+   global também tem especificidade (0,1,1) contra (0,1,0) de uma classe
+   pura, a declaração anterior ".files-search-input { padding-left: 32px }"
+   era descartada e o texto começava em 12px — exatamente embaixo da lupa
+   (position:absolute; left:12px; width:16px), deixando o ícone SOBRE o
+   texto. Para não depender NEM da ordem de import NEM da especificidade
+   da regra global, usamos o seletor qualificado com [type="search"]
+   (especificidade 0,3,0) + !important só no padding-left. */
+.files-search-wrap .files-search-input[type="search"] {
+  padding-left: 36px !important; /* 12px (lupa) + 16px (ícone) + 8px de respiro */
+  padding-right: 34px;           /* reserva o vão do botão de limpar, se existir */
 }
 
-.files-search-input {
-  width: 100%;
-  padding-left: 32px;
+.files-search-icon {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  translate: 0 -50%; /* centraliza o ícone mesmo se o input mudar de altura */
+  width: 16px;
+  height: 16px;
+  display: block;
+  color: var(--muted);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* O <input type="search"> do WebView (Chromium/WebView2) desenha o botão
+   NATIVO de limpar (o "X" do ::-webkit-search-cancel-button) colado na
+   borda direita — no Windows ele aparece SOBRE o texto. Escondemos o
+   nativo; se o JS quiser oferecer "limpar", usa o .files-search-clear
+   abaixo (ou o próprio Esc do campo). */
+.files-search-input::-webkit-search-cancel-button,
+.files-search-input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
+/* Botão de limpar OPCIONAL: só ESTILIZADO aqui (o JS de outro agente é quem
+   cria/controla o elemento #filesSearchClear.files-search-clear). Enquanto
+   não existir, nada é renderizado; se existir, usa o vão do padding-right. */
+.files-search-clear {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  translate: 0 -50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.95rem;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 1;
+  transition: background var(--transition), color var(--transition);
+}
+
+.files-search-clear:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.files-search-clear:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .files-filter-select {
@@ -376,6 +444,183 @@ progress.file-progress-bar::-moz-progress-bar {
   100% { background-position: -200% 0; }
 }
 
+/* ================================================================
+   NAVEGAÇÃO POR PASTAS (breadcrumb + linhas de pasta)
+   Markup gerado por js/app-files.js — classes e data-attrs são contrato:
+     <nav class="files-breadcrumb" aria-label="Navegação de pastas">
+       <button class="files-crumb" data-folder-nav="<path>">
+       <span class="files-crumb-sep">/</span>
+       <span class="files-crumb" aria-current="page">        (pasta atual)
+     <li class="file-folder-row" data-folder-nav="<path>" role="button" tabindex="0">
+       <span class="file-folder-icon">svg</span>
+       <span class="file-folder-name">
+       <span class="file-folder-count">
+   ================================================================ */
+
+.files-breadcrumb {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  margin: 0 0 10px;
+  font-size: 0.82rem;
+  line-height: 1.6;
+  min-width: 0;
+}
+
+.files-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 500;
+  line-height: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background var(--transition), color var(--transition);
+}
+
+.files-crumb:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.files-crumb:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.files-crumb:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* Item atual: não é clicável/focável e usa a cor de texto normal. */
+.files-crumb[aria-current="page"] {
+  color: var(--text);
+  font-weight: 600;
+  cursor: default;
+  pointer-events: none;
+}
+
+.files-crumb-sep {
+  color: var(--muted);
+  user-select: none;
+  pointer-events: none;
+}
+
+/* Linha de pasta: mesma "cara" do .file-card, mas é um alvo clicável. */
+.file-folder-row {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 11px 15px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color var(--transition), box-shadow var(--transition), background var(--transition);
+}
+
+.file-folder-row:hover {
+  border-color: var(--interactive-card-border-hover);
+  box-shadow: var(--shadow-sm);
+  background: var(--surface-2);
+}
+
+/* :focus-visible cobre <li tabindex="0"> e <button>; [disabled] cobre o <button>.
+   (O estilo de :disabled é escrito por NÓS porque as regras de botão de
+   base.css/components.css miram .btn, e .file-folder-row não é .btn.) */
+.file-folder-row:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.file-folder-row[disabled],
+.file-folder-row[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.file-folder-row[disabled]:hover,
+.file-folder-row[aria-disabled="true"]:hover {
+  border-color: var(--border);
+  box-shadow: none;
+  background: var(--surface);
+}
+
+.file-folder-icon {
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--accent-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.file-folder-icon svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
+.file-folder-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-folder-count {
+  flex-shrink: 0;
+  margin-left: auto;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+/* ================================================================
+   HIGHLIGHT DA BUSCA (<mark class="files-hl">)
+   ================================================================ */
+mark.files-hl {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+  font-weight: 600;
+}
+
+/* No escuro o accent é mais claro e o realce fica "lavado"; sobe um pouco a
+   mistura e mantém a cor do texto herdada para não perder contraste. */
+[data-theme="dark"] mark.files-hl {
+  background: color-mix(in srgb, var(--accent) 38%, transparent);
+  color: inherit;
+}
+
 @media (max-width: 680px) {
   .file-card {
     flex-direction: column;
@@ -383,5 +628,22 @@ progress.file-progress-bar::-moz-progress-bar {
   .file-card-actions {
     width: 100%;
     justify-content: flex-end;
+  }
+  .files-breadcrumb {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    padding-bottom: 2px;
+  }
+  .files-crumb {
+    max-width: 14ch;
+  }
+  .file-folder-row {
+    padding: 10px 12px;
+    gap: 10px;
+  }
+  .file-folder-icon {
+    width: 30px;
+    height: 30px;
   }
 }
