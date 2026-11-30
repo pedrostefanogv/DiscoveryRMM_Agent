@@ -145,6 +145,11 @@
     return '<svg viewBox="' + icon.vb + '" width="' + px + '" height="' + px + '" fill="none" aria-hidden="true" focusable="false">' + icon.body + "</svg>";
   }
 
+  // Icone inline do botao "Salvar como" (mesmo padrao dos demais SVGs do arquivo).
+  function saveAsIconSvg() {
+    return '<svg viewBox="0 -960 960 960" width="15" height="15" fill="currentColor" aria-hidden="true" focusable="false"><path d="M480-320 280-520l56-58 104 104v-326h80v326l104-104 56 58-200 200ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z"/></svg>';
+  }
+
   // Mantem a assinatura antiga: usada no card e devolve string SVG.
   function fileTypeIconSvg(fileName) {
     return fileIconSvg(fileIconCategory(fileName), 20);
@@ -398,11 +403,39 @@
     } catch (e) { /* preferencia nao persistida: segue sem quebrar */ }
   }
 
-  // Le o modo do <select id="filesViewMode"> (pode ainda nao existir).
+  // Os controles de modo/ordenacao podem estar em DOIS formatos (o HTML esta sendo
+  // migrado): radios agrupados por name OU o <select id="..."> antigo. Estes helpers
+  // toleram ambos, para o app funcionar com qualquer um dos HTMLs.
+  function readChoiceValue(name, fallback) {
+    // 1) grupo de radios (HTML novo).
+    var radio = null;
+    if (document.querySelector) {
+      radio = document.querySelector('input[name="' + name + '"]:checked');
+    }
+    if (radio && typeof radio.value === "string" && radio.value) return radio.value;
+    // 2) <select id="name"> (HTML antigo).
+    var el = document.getElementById(name);
+    if (el && typeof el.value === "string" && el.value) return el.value;
+    return fallback;
+  }
+
+  // Marca o radio do grupo E mantem o hidden/select em sincronia, para os dois
+  // nunca divergirem (estado duplicado divergente e origem classica de bug).
+  function writeChoiceValue(name, value) {
+    var radio = null;
+    if (document.querySelector) {
+      radio = document.querySelector('input[name="' + name + '"][value="' + value + '"]');
+    }
+    if (radio) radio.checked = true;
+    var el = document.getElementById(name);
+    if (el) el.value = value;
+    return !!radio;
+  }
+
+  // Le o modo direto do DOM (usado no boot, antes do primeiro render).
   function readViewModeFromDom() {
-    var el = document.getElementById("filesViewMode");
-    if (!el || typeof el.value !== "string" || !el.value) return "";
-    return el.value === "grid" ? "grid" : (el.value === "list" ? "list" : "");
+    var value = readChoiceValue("filesViewMode", "");
+    return value === "grid" ? "grid" : (value === "list" ? "list" : "");
   }
 
   function setClassFlag(el, name, on) {
@@ -424,8 +457,7 @@
 
   function setViewMode(mode, opts) {
     var next = normalizeViewMode(mode);
-    var el = document.getElementById("filesViewMode");
-    if (el) el.value = next;
+    writeChoiceValue("filesViewMode", next);
     if (next === viewMode && !(opts && opts.force)) {
       // Ainda assim garante a classe, caso o container tenha sido recriado.
       applyViewModeClass(document.getElementById("filesListContainer"));
@@ -678,11 +710,10 @@
 
     var searchEl = document.getElementById("filesSearchInput");
     var scopeEl = document.getElementById("filesScopeFilter");
-    var sortEl = document.getElementById("filesSortSelect");
-
     var terms = tokenize(searchEl ? searchEl.value : "");
     var scopeVal = scopeEl ? scopeEl.value : "";
-    var sortVal = sortEl ? sortEl.value : "name_asc";
+    // Tolera radios (HTML novo) e <select id="filesSortSelect"> (HTML antigo).
+    var sortVal = readChoiceValue("filesSortSelect", "name_asc");
     var termKey = terms.join(" ");
 
     // Busca com termo ativo = resultados achatados de TODAS as pastas (global).
@@ -866,17 +897,18 @@
                     ? '<span aria-hidden="true">•</span>' +
                       "<span>" + escapeHtml(formatFileSize(f.sizeBytes)) + "</span>"
                     : "") +
-                  (f.sha256
-                    ? '<button type="button" class="file-hash-btn" data-copy-sha="' + escapeHtmlAttr(f.sha256) + '" aria-label="Copiar SHA-256 de ' + escapeHtmlAttr(displayName) + '">SHA-256: ' + escapeHtml(f.sha256.slice(0, 10)) + "…</button>"
-                    : "") +
                 "</div>" +
                 (f.description ? '<div class="file-card-desc">' + highlightHtml(f.description, terms) + "</div>" : "") +
                 '<div class="file-card-progress" id="fileProgress-' + escapeHtmlAttr(f.id) + '">' + buildProgressMarkup(f) + "</div>" +
               "</div>" +
             "</div>" +
             '<div class="file-card-actions">' +
-              '<button type="button" class="btn primary btn-sm" data-file-dl="' + escapeHtmlAttr(f.id) + '" data-file-name="' + escapeHtmlAttr(f.fileName) + '" aria-label="Baixar ' + escapeHtmlAttr(displayName) + '"' + disAttr + ">Baixar</button>" +
-              '<button type="button" class="btn subtle btn-sm" data-file-saveas="' + escapeHtmlAttr(f.id) + '" data-file-name="' + escapeHtmlAttr(f.fileName) + '" aria-label="Salvar ' + escapeHtmlAttr(displayName) + ' como"' + disAttr + ">Salvar como</button>" +
+              // Somente "Salvar como" (o Baixar foi removido): mesmo fluxo,
+              // triggerDownload(id, fileName, true). Icone inline no padrao do arquivo.
+              '<button type="button" class="btn primary btn-sm file-saveas-btn" data-file-saveas="' + escapeHtmlAttr(f.id) + '" data-file-name="' + escapeHtmlAttr(f.fileName) + '" aria-label="Salvar ' + escapeHtmlAttr(displayName) + ' como"' + disAttr + ">" +
+                saveAsIconSvg() +
+                "<span>Salvar como</span>" +
+              "</button>" +
             "</div>" +
           "</li>"
         );
@@ -967,7 +999,9 @@
     var btns = container.querySelectorAll("button");
     for (var i = 0; i < btns.length; i++) {
       var b = btns[i];
-      if (b.dataset.fileDl === fileID || b.dataset.fileSaveas === fileID) {
+      // O botao "Baixar" nao existe mais; "Salvar como" continua sendo desabilitado
+      // durante o download e reabilitado no finally de triggerDownload.
+      if (b.dataset.fileSaveas === fileID) {
         b.disabled = disabled;
       }
     }
@@ -1056,26 +1090,42 @@
     var refreshBtn = document.getElementById("filesRefreshBtn");
     var searchEl = document.getElementById("filesSearchInput");
     var scopeEl = document.getElementById("filesScopeFilter");
-    var sortEl = document.getElementById("filesSortSelect");
     var container = document.getElementById("filesListContainer");
+
+    // Registra "change" no grupo de radios (HTML novo) E no <select> antigo, se
+    // existir. A delegacao e feita no <fieldset> que contem os radios, para
+    // sobreviver a uma eventual substituicao dos inputs.
+    function registerChoice(name, handler) {
+      var group = null;
+      if (document.querySelector) {
+        var anyRadio = document.querySelector('input[name="' + name + '"]');
+        if (anyRadio && anyRadio.parentNode) group = anyRadio.parentNode;
+      }
+      if (group && group.addEventListener) group.addEventListener("change", handler);
+      var legacy = document.getElementById(name);
+      // Só registra no elemento legado quando ele e de fato um controle de escolha
+      // (<select>); no HTML novo ele e um <input type="hidden">, que nunca dispara change.
+      if (legacy && legacy.tagName === "SELECT") legacy.addEventListener("change", handler);
+    }
 
     if (refreshBtn) refreshBtn.addEventListener("click", function () { loadAgentFiles(true); });
     if (searchEl) searchEl.addEventListener("input", renderFiles);
     if (scopeEl) scopeEl.addEventListener("change", renderFiles);
-    if (sortEl) sortEl.addEventListener("change", renderFiles);
+    registerChoice("filesSortSelect", renderFiles);
 
-    // Modo de exibicao: o <select id="filesViewMode"> pode ainda nao existir
-    // (outro agente o adiciona ao HTML), entao tudo aqui e sob guarda.
-    var modeEl = document.getElementById("filesViewMode");
+    // Modo de exibicao: le a preferencia salva, senao o que o DOM diz, senao "list".
     var stored = readStoredViewMode();
     var fromDom = readViewModeFromDom();
     viewMode = normalizeViewMode(stored || fromDom || viewMode);
-    if (modeEl) {
-      modeEl.value = viewMode;
-      modeEl.addEventListener("change", function () {
-        setViewMode(modeEl.value);
-      });
-    }
+    writeChoiceValue("filesViewMode", viewMode);
+    registerChoice("filesViewMode", function (ev) {
+      // Le o valor do proprio evento quando possivel (radio recem-marcado).
+      var target = ev && ev.target;
+      var value = (target && typeof target.value === "string" && target.value)
+        ? target.value
+        : readChoiceValue("filesViewMode", viewMode);
+      setViewMode(value);
+    });
     applyViewModeClass(container);
     if (viewMode !== "list") renderFiles();
 
@@ -1103,21 +1153,12 @@
         }
         var btn = ev.target.closest("button");
         if (!btn) return;
-        if (btn.dataset.fileDl) {
-          triggerDownload(btn.dataset.fileDl, btn.dataset.fileName || "arquivo", false);
-        } else if (btn.dataset.fileSaveas) {
+        if (btn.dataset.fileSaveas) {
           triggerDownload(btn.dataset.fileSaveas, btn.dataset.fileName || "arquivo", true);
         } else if (btn.dataset.openFolder) {
           var api = typeof appApi === "function" ? appApi() : null;
           if (api && typeof api.OpenDownloadedFileFolder === "function") {
             api.OpenDownloadedFileFolder(btn.dataset.openFolder);
-          }
-        } else if (btn.dataset.copySha) {
-          var sha = btn.dataset.copySha;
-          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-            navigator.clipboard.writeText(sha).then(function () {
-              if (typeof showToast === "function") showToast("SHA-256 copiado.", "info");
-            }).catch(function () {});
           }
         }
       });
