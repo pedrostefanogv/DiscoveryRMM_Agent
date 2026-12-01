@@ -936,7 +936,99 @@ func PatchFrameBannerIfNeededAt(c Capturer, frame *Frame, originX, originY int) 
 	if c != nil && capturerSupportsBannerPatching(c) {
 		return
 	}
+	if na, ok := c.(NativeAffinityExcluder); ok && na.RespectsWindowDisplayAffinity() && bannerAffinityExcluded() {
+		return
+	}
 	PatchFrameBannerAt(frame, originX, originY)
+}
+
+var bannerAffinityExcludedFlag atomic.Bool
+
+func setBannerAffinityExcluded(excluded bool) {
+	bannerAffinityExcludedFlag.Store(excluded)
+}
+
+func bannerAffinityExcluded() bool {
+	return bannerAffinityExcludedFlag.Load()
+}
+
+// BannerDirtyRectsOnly retorna true quando todos os dirty rects informados
+// estão contidos dentro da área do banner de sessão ativa (com margem de 2px),
+// permitindo suprimir frames ociosos causados apenas pelo relógio do banner.
+func BannerDirtyRectsOnly(rects []DirtyRect, originX, originY, width, height int) bool {
+	if len(rects) == 0 {
+		return false
+	}
+	hwnd := bannerCaptureTarget.Load()
+	if hwnd == 0 {
+		return false
+	}
+	br, ok := bannerRectScreen(hwnd, originX, originY, width, height)
+	if !ok {
+		return false
+	}
+	return rectsContainedInBanner(rects, br, width, height)
+}
+
+// BannerIntersectsRects retorna true quando algum dos rects informados
+// intersecta o banner ou janelas extras registradas do agente.
+func BannerIntersectsRects(rects []DirtyRect, originX, originY, width, height int) bool {
+	if len(rects) == 0 {
+		return true
+	}
+	var areas []winui.Rect
+	if hwnd := bannerCaptureTarget.Load(); hwnd != 0 {
+		if br, ok := bannerRectScreen(hwnd, originX, originY, width, height); ok {
+			areas = append(areas, br)
+		}
+	}
+	capturaExtrasMu.Lock()
+	extras := append([]uintptr(nil), janelasExtras...)
+	capturaExtrasMu.Unlock()
+	for _, h := range extras {
+		if er, ok := bannerRectScreen(h, originX, originY, width, height); ok {
+			areas = append(areas, er)
+		}
+	}
+	return rectsIntersectAny(rects, areas)
+}
+
+func rectsContainedInBanner(rects []DirtyRect, br winui.Rect, frameW, frameH int) bool {
+	if len(rects) == 0 || br.Empty() {
+		return false
+	}
+	padded := br.Inflate(2, 2).Intersect(winui.Rect{X: 0, Y: 0, W: frameW, H: frameH})
+	if padded.Empty() {
+		return false
+	}
+	for _, r := range rects {
+		if r.Width <= 0 || r.Height <= 0 {
+			continue
+		}
+		wr := winui.Rect{X: r.X, Y: r.Y, W: r.Width, H: r.Height}
+		if !padded.ContainsRect(wr) {
+			return false
+		}
+	}
+	return true
+}
+
+func rectsIntersectAny(rects []DirtyRect, areas []winui.Rect) bool {
+	if len(areas) == 0 || len(rects) == 0 {
+		return false
+	}
+	for _, r := range rects {
+		if r.Width <= 0 || r.Height <= 0 {
+			continue
+		}
+		wr := winui.Rect{X: r.X, Y: r.Y, W: r.Width, H: r.Height}
+		for _, a := range areas {
+			if !wr.Intersect(a).Empty() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // CaptureExclusionSupported informa se o caminho de captura ATUAL sabe manter o

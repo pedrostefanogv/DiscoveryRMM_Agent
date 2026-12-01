@@ -921,6 +921,20 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		// o job de encode como frame completo.
 		keyframePending := s.forceKeyFrame.Load()
 
+		// Otimização #1: se a única região alterada no hardware é o próprio
+		// relógio do banner local, suprime o frame como idle (0 FPS / 0 KB/s).
+		if s.hwDirtyRects && s.useDirtyRect && !keyframePending && len(rects) > 0 &&
+			screen.BannerDirtyRectsOnly(rects, inputOriginX, inputOriginY, frame.Width, frame.Height) {
+			if !ownsFrame {
+				cap.ReleaseFrame()
+			} else {
+				screen.PutPooledFrame(frame)
+			}
+			totalIdle++
+			consecutiveIdle++
+			continue
+		}
+
 		if frameIsIdle(s.hwDirtyRects, rects, s.useDirtyRect, keyframePending) {
 			// Idle: nada mudou (ver frameIsIdle — com hwDirtyRects isto NUNCA
 			// dispara: um frame RETORNADO pelo capturer já é uma mudança).
@@ -973,8 +987,10 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		copyMsTotal += copyMs
 
 		// Aplica a máscara do banner APÓS copiar para o frame do pool (nunca
-		// mutando o buffer interno do capturer DXGI) quando não houve ResizeBGRA.
-		if !(scaleFactor > 0 && scaleFactor < 1.0) {
+		// mutando o buffer interno do capturer DXGI) quando não houve ResizeBGRA
+		// e algum tile realmente cruza a área do banner.
+		if !(scaleFactor > 0 && scaleFactor < 1.0) &&
+			(fullFrame || len(jobRects) == 0 || screen.BannerIntersectsRects(jobRects, inputOriginX, inputOriginY, frame.Width, frame.Height)) {
 			maskStart := time.Now()
 			screen.PatchFrameBannerIfNeededAt(cap, frame, inputOriginX, inputOriginY)
 			maskMsTotal += float64(time.Since(maskStart).Microseconds()) / 1000.0

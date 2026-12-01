@@ -5,6 +5,8 @@ package screen
 import (
 	"errors"
 	"log"
+	"os"
+	"strings"
 )
 
 // ErrNoNewFrame indica que não há novo frame disponível no momento (ex.:
@@ -57,6 +59,14 @@ type Frame struct {
 // garantindo que pedidos de keyframe do viewer recebam a tela inteira íntegra.
 type FullFrameForcer interface {
 	ForceFullFrame()
+}
+
+// NativeAffinityExcluder indica que o capturer respeita nativamente
+// SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) no compositor DWM (ex.: WGC,
+// GDI), dispensando a máscara de pixels em software quando WDA_EXCLUDEFROMCAPTURE
+// está ativo.
+type NativeAffinityExcluder interface {
+	RespectsWindowDisplayAffinity() bool
 }
 
 // ChannelOrderReporter é implementado por capturers que normalizam a ordem dos
@@ -149,6 +159,14 @@ func NewCapturer(monitorIndex int) (Capturer, error) {
 // drawCursor=true: cursor desenhado no frame (compat).
 // drawCursor=false: cursor separado (enviado via subject .cursor pelo viewer).
 func NewCapturerMode(monitorIndex int, drawCursor bool) (Capturer, error) {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("DISCOVERY_CAPTURE_BACKEND")), "wgc") {
+		if c, err := NewWGCCapturer(monitorIndex, drawCursor); err == nil {
+			return registraCapturer(c), nil
+		} else {
+			log.Printf("[screen] NewWGCCapturer(monitor=%d, drawCursor=%v) forçado falhou: %v; tentando DXGI", monitorIndex, drawCursor, err)
+		}
+	}
+
 	// Em monitor HDR/Advanced Color ou quando o cursor é separado (!drawCursor,
 	// padrão da sessão remota), priorizamos o capturador DXGI manual:
 	//   - suporta scRGB/HDR com tone mapping;
@@ -183,6 +201,12 @@ func NewCapturerMode(monitorIndex int, drawCursor bool) (Capturer, error) {
 			return registraCapturer(c), nil
 		}
 		log.Printf("[screen] NewDXGICapturer(monitor=%d, drawCursor=true) fallback falhou: %v", monitorIndex, err)
+	}
+	// Fallback: WGC (Windows Graphics Capture GPU, respeita WDA_EXCLUDEFROMCAPTURE)
+	if c, werr := NewWGCCapturer(monitorIndex, drawCursor); werr == nil {
+		return registraCapturer(c), nil
+	} else {
+		log.Printf("[screen] NewWGCCapturer(monitor=%d, drawCursor=%v) fallback falhou: %v", monitorIndex, drawCursor, werr)
 	}
 	// Fallback final: GDI BitBlt (VM sem GPU, RDP)
 	c, err = NewGDICapturerMonitor(monitorIndex)

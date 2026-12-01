@@ -58,7 +58,11 @@ func comCall(ptr unsafe.Pointer, slot int, args ...uintptr) (r1, r2 uintptr, err
 	return
 }
 
-func comRelease(ptr unsafe.Pointer) { comCall(ptr, 2) }
+func comRelease(ptr unsafe.Pointer) {
+	if ptr != nil {
+		comCall(ptr, 2)
+	}
+}
 
 // ── GUIDs ──
 

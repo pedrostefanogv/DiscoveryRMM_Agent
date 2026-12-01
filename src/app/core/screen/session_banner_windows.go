@@ -698,6 +698,12 @@ func NewSessionBanner(opts BannerOptions) (*SessionBanner, error) {
 		// A partir daqui o listener de troca de capturer pode reavaliar o modo
 		// (ver reavaliarBannerNoCapturer).
 		bannerModoDecidido.Store(true)
+		switch captureMode {
+		case bannerCaptureExcluded:
+			setBannerAffinityExcluded(true)
+		default:
+			setBannerAffinityExcluded(false)
+		}
 		switch {
 		case captureMode == bannerCaptureRegiao && maskErr == nil:
 			log.Printf("[session-banner] banner fora da captura via %s (máscara de região pronta, afinidade=%s)",
