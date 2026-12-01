@@ -99,6 +99,18 @@ type WebRtcMediaStack struct {
 	onProcesses func([]byte)
 	// onStateChange reporta mudança de estado (para o indicador).
 	onStateChange func(state string)
+	// onMediaOpen é disparado quando o data channel "media" abre (solicita keyframe).
+	onMediaOpen func()
+}
+
+// SetOnMediaOpen registra callback disparado quando o canal "media" abre.
+func (s *WebRtcMediaStack) SetOnMediaOpen(fn func()) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onMediaOpen = fn
 }
 
 // SetRdpHandler registra o callback para o canal dedicado de WebRDP.
@@ -416,6 +428,14 @@ func (s *WebRtcMediaStack) registerDataChannels(peerConn *webrtc.PeerConnection)
 		channel.OnOpen(func() {
 			log.Printf("[remote-session-webrtc] data channel aberto: session=%s label=%s\n",
 				s.sessionID, label)
+			if label == WebRtcChannelMedia {
+				s.mu.Lock()
+				cb := s.onMediaOpen
+				s.mu.Unlock()
+				if cb != nil {
+					cb()
+				}
+			}
 		})
 
 		channel.OnClose(func() {

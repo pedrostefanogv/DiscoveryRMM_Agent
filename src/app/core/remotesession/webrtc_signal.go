@@ -154,6 +154,7 @@ type WebRtcSession struct {
 	// onProcessesFrame entrega uma requisição de processos/serviços.
 	onProcessesFrame  func([]byte)
 	onPeerStateChange func(string)
+	onMediaOpen       func()
 
 	// onAnswer é chamado quando a resposta SDP estiver pronta (injetado pelo
 	// pacote de tela, que faz a negociação de fato).
@@ -450,9 +451,24 @@ func (w *WebRtcSession) mediaStack() *WebRtcMediaStack {
 		w.stack.SetRdpHandler(w.onRdpFrame)
 		w.stack.SetTerminalHandler(w.onTerminalFrame)
 		w.stack.SetProcessesHandler(w.onProcessesFrame)
+		w.stack.SetOnMediaOpen(w.onMediaOpen)
 	}
 
 	return w.stack
+}
+
+// SetOnMediaOpen registra callback disparado quando o data channel "media" abre.
+func (w *WebRtcSession) SetOnMediaOpen(fn func()) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.onMediaOpen = fn
+	stack := w.stack
+	w.mu.Unlock()
+	if stack != nil {
+		stack.SetOnMediaOpen(fn)
+	}
 }
 
 // MediaStack devolve o stack para o caminho de dados (envio de frames/bytes).

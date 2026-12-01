@@ -1353,6 +1353,11 @@ func (s *SessionScreen) swapCapturer(kind, reason string) {
 // do navegador) — o canvas pode ter sido descartado pelo browser e sem isso
 // a tela ficaria preta até a próxima mudança de pixels na máquina remota.
 func (s *SessionScreen) RequestKeyFrame() {
+	if cap := s.currentCapturer(); cap != nil {
+		if ff, ok := cap.(screen.FullFrameForcer); ok {
+			ff.ForceFullFrame()
+		}
+	}
 	s.forceKeyFrame.Store(true)
 	log.Printf("[remote-session-screen] keyframe solicitado pelo viewer (sessionId=%s)\n", s.sessionID)
 }

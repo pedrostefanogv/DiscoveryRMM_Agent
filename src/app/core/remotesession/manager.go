@@ -524,6 +524,12 @@ func (m *Manager) handleStart(ctx context.Context, payload map[string]any) (bool
 			func(data []byte) { m.handleWebRtcFiles(sessionID, data) },
 			func(state string) { m.handleWebRtcPeerState(sessionID, state) },
 		)
+		m.webrtcSessions[sessionID].SetOnMediaOpen(func() {
+			sink := m.dataSinkFor(sessionID)
+			if sink.onMediaOpen != nil {
+				sink.onMediaOpen()
+			}
+		})
 		m.webrtcSessions[sessionID].SetRdpHandler(func(data []byte) {
 			m.handleWebRtcRdp(sessionID, data)
 		})
@@ -1397,6 +1403,9 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 	m.RegisterWebRtcDataSink(session.ID, webrtcDataSink{
 		onInput: func(data []byte) {
 			screenSession.inputCtrl.HandleInput(data)
+		},
+		onMediaOpen: func() {
+			screenSession.RequestKeyFrame()
 		},
 	})
 	screenSession.SetWebRtcSendFrame(func(data []byte) bool {
@@ -2547,6 +2556,8 @@ type webrtcDataSink struct {
 	onTerminal func([]byte)
 	// onProcesses entrega uma requisição de processos/serviços.
 	onProcesses func([]byte)
+	// onMediaOpen é disparado quando o data channel "media" do WebRTC abre.
+	onMediaOpen func()
 }
 
 // RegisterWebRtcDataSink registra os pontos de entrega do caminho de dados desta
@@ -2577,6 +2588,9 @@ func (m *Manager) RegisterWebRtcDataSink(sessionID string, sink webrtcDataSink) 
 	}
 	if sink.onProcesses != nil {
 		cur.onProcesses = sink.onProcesses
+	}
+	if sink.onMediaOpen != nil {
+		cur.onMediaOpen = sink.onMediaOpen
 	}
 	m.webrtcDataSinks[sessionID] = cur
 }

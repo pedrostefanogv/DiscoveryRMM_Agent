@@ -52,6 +52,13 @@ type Frame struct {
 	ColorSpace uint32
 }
 
+// FullFrameForcer permite solicitar que o próximo AcquireNextFrame copie o
+// framebuffer completo da GPU para a RAM (ignorando partialCopy por dirty rects),
+// garantindo que pedidos de keyframe do viewer recebam a tela inteira íntegra.
+type FullFrameForcer interface {
+	ForceFullFrame()
+}
+
 // ChannelOrderReporter é implementado por capturers que normalizam a ordem dos
 // canais de cor (R↔B) em tempo de execução. O loop de captura usa
 // ChannelOrderPending para segurar a PUBLICAÇÃO de frames enquanto a ordem não
