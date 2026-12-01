@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -245,8 +246,8 @@ type dxgiCapturer struct {
 	// era um make([]byte, w*h*bpp) por frame — ~8 MB SDR / ~16 MB HDR @1080p
 	// a 30fps). c.mu protege o acesso; o consumidor copia antes do próximo
 	// acquire (mesmo contrato dos demais capturers).
-	frameBuf            []byte
-	forceFullCopy       bool
+	frameBuf      []byte
+	forceFullCopy atomic.Bool
 
 	mu     sync.Mutex
 	closed bool
@@ -255,9 +256,7 @@ type dxgiCapturer struct {
 // ForceFullFrame garante que o próximo AcquireNextFrame copie a textura inteira
 // da GPU em vez de apenas os dirty rects (usado em pedidos de keyframe).
 func (c *dxgiCapturer) ForceFullFrame() {
-	c.mu.Lock()
-	c.forceFullCopy = true
-	c.mu.Unlock()
+	c.forceFullCopy.Store(true)
 }
 
 func NewDXGICapturer(monitorIndex int) (Capturer, error) {
@@ -553,14 +552,14 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 	}
 	frameData := c.frameBuf[:bufSize]
 
-	partialCopy := !c.forceFullCopy &&
+	partialCopy := !c.forceFullCopy.Load() &&
 		c.firstFrameDelivered &&
 		c.calib.Verified() &&
 		!c.hdr &&
 		len(c.rectsFrame) > 0 &&
 		DirtyRectsCoverage(c.rectsFrame, c.width, c.height) < 0.85
 	if !partialCopy {
-		c.forceFullCopy = false
+		c.forceFullCopy.Store(false)
 	}
 
 	if mapped.Data != nil && mapped.RowPitch > 0 {
