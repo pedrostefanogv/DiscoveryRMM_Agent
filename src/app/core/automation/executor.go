@@ -211,19 +211,42 @@ func executeScript(ctx context.Context, task AutomationTask, customFields map[st
 		}
 	}
 
-	extraEnv := buildCustomFieldsEnv(customFields)
+	extraEnv := append([]string{}, buildCustomFieldsEnv(customFields)...)
+	if paramEnv := buildScriptParamsEnv(task.Script.Parameters); len(paramEnv) > 0 {
+		extraEnv = append(extraEnv, paramEnv...)
+	}
+	timeout := defaultExecutionTimeout
+	if task.PromptTimeoutSeconds > 0 && task.ActionType == ActionRunScript && task.TaskID == "" {
+		// Execução direta de script (cmdType=script) pode informar timeout dedicado.
+		timeout = time.Duration(task.PromptTimeoutSeconds) * time.Second
+	}
 	switch task.Script.ScriptType {
 	case ScriptPowerShell:
-		return executeProcessWithEnv(ctx, "powershell", []string{"-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", content}, defaultExecutionTimeout, extraEnv)
+		return executeProcessWithEnv(ctx, "powershell", []string{"-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", content}, timeout, extraEnv)
 	case ScriptShell, ScriptBatch, ScriptCustom:
-		return executeProcessWithEnv(ctx, "cmd", []string{"/C", content}, defaultExecutionTimeout, extraEnv)
+		if strings.ContainsAny(content, "\r\n") {
+			tmpFile, err := os.CreateTemp("", "discovery-script-*.cmd")
+			if err != nil {
+				return ExecutionResult{Success: false, ExitCode: 2, ExitCodeSet: true, ErrorMessage: fmt.Sprintf("falha ao criar script temporario: %v", err)}
+			}
+			tmpPath := tmpFile.Name()
+			normalized := strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\n", "\r\n")
+			_, writeErr := tmpFile.WriteString(normalized)
+			closeErr := tmpFile.Close()
+			defer os.Remove(tmpPath)
+			if writeErr != nil || closeErr != nil {
+				return ExecutionResult{Success: false, ExitCode: 2, ExitCodeSet: true, ErrorMessage: "falha ao gravar script temporario"}
+			}
+			return executeProcessWithEnv(ctx, "cmd", []string{"/C", tmpPath}, timeout, extraEnv)
+		}
+		return executeProcessWithEnv(ctx, "cmd", []string{"/C", content}, timeout, extraEnv)
 	case ScriptPython:
 		// "python" fixo quebrava em máquinas onde só existe o stub da Microsoft
 		// Store ou o launcher "py". resolvePythonInterpreter() prova os candidatos
 		// (python, python3, py -3, caminhos comuns) e devolve o primeiro que
 		// executa Python 3.
 		interpreter, resolved := resolvePythonInterpreter()
-		result := executeProcessWithEnv(ctx, interpreter.name, pythonCommandArgs(interpreter, content), defaultExecutionTimeout, extraEnv)
+		result := executeProcessWithEnv(ctx, interpreter.name, pythonCommandArgs(interpreter, content), timeout, extraEnv)
 		if !resolved && !result.Success && !strings.Contains(result.ErrorMessage, pythonMissingInterpreterHint) {
 			result.ErrorMessage = pythonMissingInterpreterHint + ": " + result.ErrorMessage
 		}
@@ -429,6 +452,64 @@ func buildCustomFieldsEnv(customFields map[string]any) []string {
 		return nil
 	}
 	return []string{"MDZ_CUSTOM_FIELDS=" + string(data)}
+}
+
+var scriptParamNameRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+
+// buildScriptParamsEnv serializa os parâmetros do script como MDZ_PARAMS (JSON) e MDZ_PARAM_<NOME>.
+func buildScriptParamsEnv(params map[string]any) []string {
+	if len(params) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(params)
+	if err != nil {
+		return nil
+	}
+	env := []string{"MDZ_PARAMS=" + string(data)}
+	for key, val := range params {
+		trimmed := strings.TrimSpace(key)
+		if !scriptParamNameRegex.MatchString(trimmed) {
+			continue
+		}
+		var strVal string
+		if val != nil {
+			strVal = fmt.Sprintf("%v", val)
+		}
+		env = append(env, "MDZ_PARAM_"+strings.ToUpper(trimmed)+"="+strVal)
+	}
+	return env
+}
+
+// DirectScriptRequest representa uma execução direta de script (cmdType=script).
+type DirectScriptRequest struct {
+	ScriptID          string
+	Name              string
+	ScriptType        AutomationScriptType
+	Content           string
+	ContentHashSHA256 string
+	Parameters        map[string]any
+	TimeoutSeconds    int
+}
+
+// ExecuteDirectScript executa um script fora de policy-sync usando o mesmo executor e validações (SHA-256, Python, etc.).
+func ExecuteDirectScript(ctx context.Context, req DirectScriptRequest, customFields map[string]any) ExecutionResult {
+	st := req.ScriptType
+	if st == "" {
+		st = ScriptPowerShell
+	}
+	task := AutomationTask{
+		ActionType:           ActionRunScript,
+		PromptTimeoutSeconds: req.TimeoutSeconds,
+		Script: &AutomationScript{
+			ScriptID:          req.ScriptID,
+			Name:              req.Name,
+			ScriptType:        st,
+			Content:           req.Content,
+			ContentHashSHA256: req.ContentHashSHA256,
+			Parameters:        req.Parameters,
+		},
+	}
+	return executeScript(ctx, task, customFields)
 }
 
 func anyString(values ...any) string {

@@ -27,7 +27,11 @@ import (
 // Retorna (handled, exitCode, output, errText) no contrato do agentconn.
 func (a *App) handleAgentRuntimeCommand(parent context.Context, cmdType string, payload any) (bool, int, string, string) {
 	cmdType = strings.ToLower(strings.TrimSpace(cmdType))
-	a.Logs.Append(fmt.Sprintf("[cmd] recebido: cmdType=%q payload=%v", cmdType, remotedebug.TruncatePayloadForLog(payload)))
+	if isScriptCommandType(cmdType) {
+		a.Logs.Append("[cmd] recebido: cmdType=\"script\" (payload omitido por seguranca)")
+	} else {
+		a.Logs.Append(fmt.Sprintf("[cmd] recebido: cmdType=%q payload=%v", cmdType, remotedebug.TruncatePayloadForLog(payload)))
+	}
 
 	if cmdType == "nats.reconnect" {
 		return a.handleNatsReconnectCommand(parent, payload)
@@ -40,6 +44,11 @@ func (a *App) handleAgentRuntimeCommand(parent context.Context, cmdType string, 
 	// Sensores: coleta imediata ("executar agora" do console).
 	if isRunSensorsCommandType(cmdType) {
 		return a.handleRunSensorsCommand(parent, payload)
+	}
+
+	// Scripts de automação (RunNow / teste ao vivo / dry-run).
+	if isScriptCommandType(cmdType) {
+		return a.handleScriptCommand(parent, payload)
 	}
 
 	if cmdType == "update" || cmdType == "selfupdate" {

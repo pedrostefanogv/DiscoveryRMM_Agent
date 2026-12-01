@@ -1484,6 +1484,50 @@ func (s *Service) loadCustomFieldsForExecution(ctx context.Context, cfg RuntimeC
 	return cfCtx
 }
 
+// LoadRuntimeCustomFieldsForScript carrega os custom fields para uma execução direta de script.
+func (s *Service) LoadRuntimeCustomFieldsForScript(ctx context.Context, executionID, scriptID string) *ExecutionCustomFieldCtx {
+	if s == nil {
+		return &ExecutionCustomFieldCtx{
+			Fields:    make(map[string]any),
+			rawByName: make(map[string]RuntimeCustomField),
+			rawByID:   make(map[string]RuntimeCustomField),
+		}
+	}
+	cfg := s.getConfig()
+	return s.loadCustomFieldsForExecution(ctx, cfg, executionID, "", scriptID, "")
+}
+
+// ClearCustomFieldCtx remove o contexto de custom fields da execução da memória.
+func (s *Service) ClearCustomFieldCtx(executionID string) {
+	if s == nil {
+		return
+	}
+	s.clearCustomFieldCtx(executionID)
+}
+
+// SubmitCollectedValues valida e envia valores MDZ_COLLECT para execução direta de script.
+// Retorna quantos valores foram aceitos pelo servidor.
+func (s *Service) SubmitCollectedValues(ctx context.Context, executionID, scriptID string, items []CollectedValueRequest, cfCtx *ExecutionCustomFieldCtx, correlationID string) int {
+	if s == nil || len(items) == 0 {
+		return 0
+	}
+	cfg := s.getConfig()
+	return s.postCollectedValues(ctx, cfg, executionID, AutomationTask{ScriptID: scriptID}, items, cfCtx, correlationID)
+}
+
+// SubmitScriptNote grava a saída da execução direta de script como nota no agente.
+func (s *Service) SubmitScriptNote(ctx context.Context, scriptName string, result ExecutionResult, correlationID string) {
+	if s == nil {
+		return
+	}
+	cfg := s.getConfig()
+	task := AutomationTask{
+		Name:              scriptName,
+		WriteOutputToNote: true,
+	}
+	s.postExecutionNote(ctx, cfg, task, result, correlationID)
+}
+
 // clearCustomFieldCtx remove o contexto de custom fields da execução da memória.
 func (s *Service) clearCustomFieldCtx(executionID string) {
 	s.cfMu.Lock()
@@ -1492,10 +1536,11 @@ func (s *Service) clearCustomFieldCtx(executionID string) {
 }
 
 // postCollectedValues valida localmente e posta cada valor coletado pelo script.
-func (s *Service) postCollectedValues(ctx context.Context, cfg RuntimeConfig, executionID string, task AutomationTask, items []CollectedValueRequest, cfCtx *ExecutionCustomFieldCtx, correlationID string) {
+func (s *Service) postCollectedValues(ctx context.Context, cfg RuntimeConfig, executionID string, task AutomationTask, items []CollectedValueRequest, cfCtx *ExecutionCustomFieldCtx, correlationID string) int {
 	if len(items) == 0 {
-		return
+		return 0
 	}
+	accepted := 0
 	taskID := strings.TrimSpace(task.TaskID)
 	scriptID := strings.TrimSpace(task.ScriptID)
 	for i := range items {
@@ -1520,8 +1565,11 @@ func (s *Service) postCollectedValues(ctx context.Context, cfg RuntimeConfig, ex
 			} else {
 				s.logf("automacao: falha de transporte ao postar campo coletado (execucao=%s): %v", executionID, err)
 			}
+			continue
 		}
+		accepted++
 	}
+	return accepted
 }
 
 func (s *Service) rebuildRecurringSchedules(ctx context.Context, previous, current []AutomationTask) {

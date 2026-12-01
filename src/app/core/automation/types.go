@@ -179,6 +179,8 @@ type AutomationScript struct {
 	LastUpdatedAt     string               `json:"LastUpdatedAt"`
 	ContentHashSHA256 string               `json:"ContentHashSha256"`
 	Content           string               `json:"Content,omitempty"`
+	Parameters        map[string]any       `json:"Parameters,omitempty"`
+	LogOutputToAgent  bool                 `json:"LogOutputToAgent,omitempty"`
 }
 
 type RuntimeConfig struct {

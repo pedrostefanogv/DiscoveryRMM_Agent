@@ -499,6 +499,17 @@ func validateCollectedWrite(cfCtx *ExecutionCustomFieldCtx, req CollectedValueRe
 	return nil
 }
 
+// ParseCollectedValues varre o output de um script em busca de linhas "MDZ_COLLECT: <json>".
+// Retorna os itens encontrados e o output sem as linhas de coleta.
+func ParseCollectedValues(output string) (items []CollectedValueRequest, cleanedOutput string) {
+	return parseCollectedValues(output)
+}
+
+// ParseSkipSignal varre o output em busca de linhas "MDZ_SKIP: <motivo>".
+func ParseSkipSignal(output string) (reason string, cleaned string) {
+	return parseSkipSignal(output)
+}
+
 // parseCollectedValues varre o output de um script em busca de linhas "MDZ_COLLECT: <json>".
 // Retorna os itens encontrados e o output sem as linhas de coleta.
 func parseCollectedValues(output string) (items []CollectedValueRequest, cleanedOutput string) {
