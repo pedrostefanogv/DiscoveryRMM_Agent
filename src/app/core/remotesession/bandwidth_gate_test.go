@@ -57,25 +57,55 @@ func TestBandwidthGateStaysOpenBelowCeiling(t *testing.T) {
 	}
 }
 
-// Tela ociosa (recvFrames == 0) NÃO é congestionamento: bitrate baixo com a tela
-// parada é o esperado. A janela deve ser ignorada.
+// Tela ociosa (recvFrames == 0) quando o gate está ABERTO não fecha o gate.
+// Quando o gate está FECHADO (captura pausada), recvFrames == 0 é o resultado
+// esperado da pausa e permite reabrir após OpenAfterWindows para evitar deadlock.
 func TestBandwidthGateIgnoresIdleScreen(t *testing.T) {
 	g := manualGate(5000, 1)
 	g.Observe(0, 0) // ocioso, bitrate zero
 	if g.Paused() {
 		t.Fatal("tela ociosa não deve fechar o gate")
 	}
-	// E um gate JÁ fechado não deve reabrir por causa de janela ociosa
-	// (não há evidência de que o link voltou).
+}
+
+func TestBandwidthGateNeverDeadlocksWhenPaused(t *testing.T) {
+	g := NewBandwidthGate(BandwidthGateConfig{
+		Mode:              BandwidthManual,
+		CeilingKbps:       5000,
+		CloseAfterWindows: 1,
+		OpenAfterWindows:  2,
+	})
 	g.Observe(9000, 30)
 	if !g.Paused() {
 		t.Fatal("pré-condição: deveria estar pausado")
 	}
-	for i := 0; i < 5; i++ {
-		g.Observe(0, 0)
-	}
+	g.Observe(0, 0)
 	if !g.Paused() {
-		t.Fatal("janela ociosa não deve reabrir um gate fechado")
+		t.Fatal("primeira janela com recvFrames==0 ainda aguarda OpenAfterWindows")
+	}
+	g.Observe(0, 0)
+	if g.Paused() {
+		t.Fatal("gate pausado deve reabrir após OpenAfterWindows com recvFrames==0 (sem deadlock)")
+	}
+}
+
+func TestBandwidthGateAutoReopensAfterMaxCloseDuration(t *testing.T) {
+	now, clk := fixedClock(time.Unix(1000, 0))
+	g := NewBandwidthGate(BandwidthGateConfig{
+		Mode:              BandwidthManual,
+		CeilingKbps:       5000,
+		CloseAfterWindows: 1,
+		OpenAfterWindows:  5,
+		MaxCloseDuration:  2 * time.Second,
+	})
+	g.SetClock(clk)
+	g.Observe(9000, 30)
+	if !g.Paused() {
+		t.Fatal("pré-condição: deveria estar pausado")
+	}
+	*now = now.Add(2 * time.Second)
+	if g.Paused() {
+		t.Fatal("gate deve reabrir automaticamente após MaxCloseDuration")
 	}
 }
 

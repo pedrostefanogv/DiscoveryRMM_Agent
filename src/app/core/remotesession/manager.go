@@ -1360,9 +1360,12 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 	screenSession.SetCursorSeparate(cursorSeparate)
 	log.Printf("[remote-session-screen] cursor-separate=%v para sessao %s\n", cursorSeparate, session.ID)
 
-	// Subscreve input do viewer (mouse/teclado + netstats p/ adaptação)
+	// Subscreve input do viewer (mouse/teclado + netstats + frame_ack p/ adaptação)
 	screenSession.inputCtrl.SetNetstatsHandler(func(rttMs, recvKbps float64, recvFrames int) {
 		screenSession.UpdateNetworkMetrics(rttMs, recvKbps, recvFrames)
+	})
+	screenSession.inputCtrl.SetFrameAckHandler(func(seq uint32) {
+		screenSession.ObserveFrameAck(seq)
 	})
 	// Teclas especiais (Ctrl+Alt+Del, Win+L, Alt+Tab...): publica o resultado no
 	// .event para feedback no viewer. Sem isso a SAS recusada pela política

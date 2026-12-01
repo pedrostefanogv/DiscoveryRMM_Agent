@@ -13,10 +13,9 @@ package screen
 
 import (
 	"fmt"
-	"runtime"
-	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -30,27 +29,38 @@ var (
 )
 
 const (
-	UOI_NAME = 2
+	UOI_NAME                  = 2
+	desktopSwitchCheckWindow  = 250 * time.Millisecond
+	maxTrackedDesktopThreads  = 64
 )
 
-// threadDesktopNames guarda o último desktop anexado POR GOROUTINE. O
-// SetThreadDesktop é uma propriedade do THREAD do Windows — chamadas de
-// goroutines diferentes (loop de captura, handler de input) anexam threads
-// distintos, e cada um precisa comparar com o SEU estado anterior. Um
-// estado global compartilhado causaria falsos "switches" entre threads
-// (A registra "Default", B compara e acha que mudou).
-var threadDesktopNames sync.Map // map[goroutine-key]string
+type threadDesktopState struct {
+	name      string
+	checkedAt time.Time
+}
+
+var (
+	threadDesktopMu     sync.Mutex
+	threadDesktopStates = make(map[uint32]threadDesktopState)
+)
 
 // CheckDesktopSwitch anexa o thread atual ao input desktop ativo e retorna
-// true quando o desktop mudou desde a última chamada DESTE GOROUTINE (ex.:
-// usuário travou a tela, UAC apareceu, voltou para o desktop Default). O
-// estado é por-goroutine porque SetThreadDesktop afeta o thread Windows
-// subjacente — captura e input rodam em goroutines/threads distintos.
+// true quando o desktop mudou desde a última chamada DESTE THREAD (ex.:
+// usuário travou a tela, UAC apareceu, voltou para o desktop Default).
 //
-// Retorna (switched, err). Em caso de erro, o caller deve continuar com o
-// comportamento anterior (não é fatal — ex.: serviços em sessão 0 sem desktop
-// interativo falham no OpenInputDesktop).
+// Otimização: usa GetCurrentThreadId() + janela de throttle (250ms) em vez de
+// runtime.Stack() + 3 syscalls Win32 em todo frame e todo mousemove.
 func CheckDesktopSwitch() (bool, error) {
+	tid := windows.GetCurrentThreadId()
+	now := time.Now()
+
+	threadDesktopMu.Lock()
+	prev, loaded := threadDesktopStates[tid]
+	threadDesktopMu.Unlock()
+	if loaded && now.Sub(prev.checkedAt) < desktopSwitchCheckWindow {
+		return false, nil
+	}
+
 	h, _, callErr := procOpenInputDesktop.Call(
 		0, // dwFlags
 		0, // fInherit
@@ -61,8 +71,8 @@ func CheckDesktopSwitch() (bool, error) {
 	}
 	defer procCloseDesktop.Call(h)
 
-	// Nome do desktop (WCHAR[]).
-	buf := make([]uint16, 256)
+	// Nome do desktop (WCHAR[]) em buffer na stack (zero alocação no heap).
+	var buf [256]uint16
 	var needed uint32
 	ok, _, _ := procGetUserObjectInformationW.Call(
 		h,
@@ -74,7 +84,7 @@ func CheckDesktopSwitch() (bool, error) {
 	if ok == 0 {
 		return false, fmt.Errorf("GetUserObjectInformationW falhou")
 	}
-	name := windows.UTF16ToString(buf)
+	name := windows.UTF16ToString(buf[:])
 
 	// Anexa o thread ao desktop ativo — necessário para captura e SendInput
 	// funcionarem no desktop correto (logon, UAC, Default).
@@ -82,39 +92,22 @@ func CheckDesktopSwitch() (bool, error) {
 		return false, fmt.Errorf("SetThreadDesktop falhou: %v", setErr)
 	}
 
-	key := goroutineKey()
-	prev, loaded := threadDesktopNames.Load(key)
-	threadDesktopNames.Store(key, name)
+	threadDesktopMu.Lock()
+	if len(threadDesktopStates) >= maxTrackedDesktopThreads {
+		for k, v := range threadDesktopStates {
+			if now.Sub(v.checkedAt) > 30*time.Second {
+				delete(threadDesktopStates, k)
+			}
+		}
+	}
+	prev, loaded = threadDesktopStates[tid]
+	threadDesktopStates[tid] = threadDesktopState{name: name, checkedAt: now}
+	threadDesktopMu.Unlock()
+
 	if !loaded {
-		// Primeira chamada deste goroutine: não é "switch", mas registra.
 		return false, nil
 	}
-	return prev.(string) != name, nil
-}
-
-// goroutineKey gera uma chave única por goroutine (via stack do runtime —
-// barato e estável durante a vida do goroutine).
-func goroutineKey() any {
-	return goroutineID()
-}
-
-// goroutineID extrai um identificador estável para o goroutine atual a partir
-// do stack trace do runtime (técnica estabelecida — usada por libs como
-// go-stack e pelo próprio runtime em debug). Não é um ID numérico oficial —
-// serve apenas como chave de map por-goroutine.
-func goroutineID() uint64 {
-	var buf [64]byte
-	n := runtime.Stack(buf[:], false)
-	// Linha 0: "goroutine 123 [running]:..."
-	fields := strings.Fields(string(buf[:n]))
-	if len(fields) < 2 {
-		return 0
-	}
-	id, err := strconv.ParseUint(fields[1], 10, 64)
-	if err != nil {
-		return 0
-	}
-	return id
+	return prev.name != name, nil
 }
 
 // CurrentDesktopName retorna o nome do input desktop ativo (diagnóstico).

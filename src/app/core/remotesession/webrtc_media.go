@@ -1,6 +1,7 @@
 package remotesession
 
 import (
+	"encoding/binary"
 	"fmt"
 	"log"
 	"strings"
@@ -358,9 +359,11 @@ const iceGatheringTimeout = 8 * time.Second
 // O negociado real é min(anúncio local, anúncio do viewer); se o viewer anunciar
 // menos, o pion devolve erro no Send e o fallback para NATS continua valendo.
 const (
-	maxWebRtcMediaBufferedBytes = 2 * 1024 * 1024
+	maxWebRtcMediaBufferedBytes = 512 * 1024
 	sctpMaxMessageBytes         = 256 * 1024
 	maxWebRtcMessageBytes       = sctpMaxMessageBytes
+	webRtcFragChunkBytes        = 240 * 1024
+	webRtcFragHeaderLen         = 20
 )
 
 // registerDataChannels instala o handler único de data channels no peer connection,
@@ -440,17 +443,10 @@ func (s *WebRtcMediaStack) AddCandidate(candidate string) error {
 	return peerConn.AddICECandidate(webrtc.ICECandidateInit{Candidate: candidate})
 }
 
-// Send publica bytes num data channel. Devolve false quando o canal não está
-// aberto, quando o payload excede o teto SCTP ou quando o buffer de mídia está
-// congestionado — o chamador decide se cai para NATS.
-//
-// NÃO é erro fatal: durante a negociação o canal ainda não abriu, e o caminho
-// NATS continua funcionando. Por isso devolve bool em vez de error.
+// Send publica bytes num data channel. Para o canal "media", frames acima de
+// maxWebRtcMessageBytes são fragmentados com cabeçalho "FRAG" (20 bytes) para
+// permanecerem em P2P sem cair para o NATS e misturar ordem entre transportes.
 func (s *WebRtcMediaStack) Send(label string, data []byte) bool {
-	if len(data) > maxWebRtcMessageBytes {
-		return false
-	}
-
 	s.mu.Lock()
 	channel := s.channels[label]
 	s.mu.Unlock()
@@ -459,7 +455,14 @@ func (s *WebRtcMediaStack) Send(label string, data []byte) bool {
 		return false
 	}
 
-	if label == WebRtcChannelMedia && channel.BufferedAmount() > maxWebRtcMediaBufferedBytes {
+	if label == WebRtcChannelMedia {
+		if channel.BufferedAmount() > maxWebRtcMediaBufferedBytes {
+			return false
+		}
+		if len(data) > maxWebRtcMessageBytes {
+			return s.sendMediaFragmented(channel, data)
+		}
+	} else if len(data) > maxWebRtcMessageBytes {
 		return false
 	}
 
@@ -467,6 +470,41 @@ func (s *WebRtcMediaStack) Send(label string, data []byte) bool {
 		log.Printf("[remote-session-webrtc] falha ao enviar em %s: session=%s err=%v\n",
 			label, s.sessionID, err)
 		return false
+	}
+	return true
+}
+
+func (s *WebRtcMediaStack) sendMediaFragmented(channel *webrtc.DataChannel, data []byte) bool {
+	totalLen := len(data)
+	fragCnt := (totalLen + webRtcFragChunkBytes - 1) / webRtcFragChunkBytes
+	if fragCnt <= 0 || fragCnt > 0xFFFF {
+		return false
+	}
+	var frameSeq uint32
+	if len(data) >= 4 {
+		frameSeq = binary.BigEndian.Uint32(data[0:4])
+	}
+	pkt := make([]byte, webRtcFragHeaderLen+webRtcFragChunkBytes)
+	copy(pkt[0:4], "FRAG")
+	binary.BigEndian.PutUint32(pkt[4:8], frameSeq)
+	binary.BigEndian.PutUint32(pkt[8:12], uint32(totalLen))
+	binary.BigEndian.PutUint16(pkt[18:20], uint16(fragCnt))
+
+	for idx := 0; idx < fragCnt; idx++ {
+		offset := idx * webRtcFragChunkBytes
+		end := offset + webRtcFragChunkBytes
+		if end > totalLen {
+			end = totalLen
+		}
+		chunkLen := end - offset
+		binary.BigEndian.PutUint32(pkt[12:16], uint32(offset))
+		binary.BigEndian.PutUint16(pkt[16:18], uint16(idx))
+		copy(pkt[webRtcFragHeaderLen:webRtcFragHeaderLen+chunkLen], data[offset:end])
+		if err := channel.Send(pkt[:webRtcFragHeaderLen+chunkLen]); err != nil {
+			log.Printf("[remote-session-webrtc] falha ao enviar fragmento %d/%d em media: session=%s err=%v\n",
+				idx+1, fragCnt, s.sessionID, err)
+			return false
+		}
 	}
 	return true
 }

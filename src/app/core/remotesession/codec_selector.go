@@ -64,6 +64,9 @@ func (cs *CodecSelector) Select(profile string, preferredCodec string) screen.En
 func (cs *CodecSelector) SelectChecked(preferredCodec string) (screen.Encoder, error) {
 	switch strings.ToLower(strings.TrimSpace(preferredCodec)) {
 	case "", "auto":
+		if enc := screen.NewWebPEncoder(); enc != nil {
+			return enc, nil
+		}
 		return screen.NewJPEGEncoder(), nil
 
 	case "jpeg", "jpg":

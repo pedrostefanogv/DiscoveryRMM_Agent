@@ -24,6 +24,7 @@ type Encoder interface {
 // tela tem o seu; encode é sequencial no pump de captura).
 type jpegEncoder struct {
 	rgbaScratch []byte
+	buf         bytes.Buffer
 }
 
 func NewJPEGEncoder() Encoder {
@@ -52,13 +53,12 @@ func (e *jpegEncoder) Encode(frame *Frame, quality int) ([]byte, error) {
 		e.rgbaScratch = make([]byte, len(bgra))
 	}
 	rgba := e.rgbaScratch[:len(bgra)]
-	copy(rgba, bgra)
 
-	// Swap B↔R usando uint32 cast (~4x mais rapido que byte-by-byte).
-	// Requer que stride seja multiplo de 4 (sempre verdade para BGRA).
-	if stride%4 == 0 {
-		SwapBGRAtoRGBAInPlace(rgba)
+	// Conversão BGRA→RGBA em passagem única quando stride é múltiplo de 4.
+	if stride%4 == 0 && len(bgra)%4 == 0 {
+		CopyBGRAtoRGBA(rgba, bgra)
 	} else {
+		copy(rgba, bgra)
 		// Fallback: stride com padding — swap byte-by-byte
 		for y := 0; y < h; y++ {
 			rowStart := y * stride
@@ -75,12 +75,14 @@ func (e *jpegEncoder) Encode(frame *Frame, quality int) ([]byte, error) {
 		Rect:   image.Rect(0, 0, w, h),
 	}
 
-	var buf bytes.Buffer
-	err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality})
+	e.buf.Reset()
+	err := jpeg.Encode(&e.buf, img, &jpeg.Options{Quality: quality})
 	if err != nil {
 		return nil, fmt.Errorf("jpeg encode: %w", err)
 	}
-	return buf.Bytes(), nil
+	out := make([]byte, e.buf.Len())
+	copy(out, e.buf.Bytes())
+	return out, nil
 }
 
 // ResizeBGRA redimensiona um frame BGRA.

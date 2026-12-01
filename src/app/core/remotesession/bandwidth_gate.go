@@ -90,6 +90,11 @@ type BandwidthGateConfig struct {
 	// Após reabrir, período mínimo de espera antes de poder fechar de novo.
 	// Impede "flapping" quando o link está exatamente no limite.
 	ReopenHoldFor time.Duration
+
+	// Tempo máximo que o gate pode permanecer fechado antes de reabrir
+	// automaticamente (evita deadlock quando recvFrames==0 justamente porque
+	// a captura foi pausada). Default: 2s.
+	MaxCloseDuration time.Duration
 }
 
 // defaultBandwidthGateConfig devolve os defaults usados quando o teto é ligado.
@@ -109,6 +114,7 @@ func defaultBandwidthGateConfig() BandwidthGateConfig {
 		CloseAfterWindows: 1,
 		OpenAfterWindows:  2,
 		ReopenHoldFor:     4 * time.Second,
+		MaxCloseDuration:  2 * time.Second,
 	}
 }
 
@@ -117,13 +123,14 @@ func defaultBandwidthGateConfig() BandwidthGateConfig {
 // É seguro para uso concorrente: a decisão é lida no loop de captura e
 // atualizada pela ingestão de netstats (caminho do viewer).
 type BandwidthGate struct {
-	mu     sync.Mutex
-	cfg    BandwidthGateConfig
-	closed bool
-	over   int       // janelas consecutivas acima do teto
-	under  int       // janelas consecutivas abaixo do limite de reabertura
-	opened time.Time // quando reabriu pela última vez
-	now    func() time.Time
+	mu       sync.Mutex
+	cfg      BandwidthGateConfig
+	closed   bool
+	closedAt time.Time
+	over     int       // janelas consecutivas acima do teto
+	under    int       // janelas consecutivas abaixo do limite de reabertura
+	opened   time.Time // quando reabriu pela última vez
+	now      func() time.Time
 
 	// Observabilidade: contadores para log/diagnóstico.
 	closeCount  int
@@ -150,6 +157,9 @@ func NewBandwidthGate(cfg BandwidthGateConfig) *BandwidthGate {
 	}
 	if cfg.ReopenHoldFor <= 0 {
 		cfg.ReopenHoldFor = def.ReopenHoldFor
+	}
+	if cfg.MaxCloseDuration <= 0 {
+		cfg.MaxCloseDuration = def.MaxCloseDuration
 	}
 	cfg = normalizeBandwidthConfig(cfg, def)
 	return &BandwidthGate{cfg: cfg, autoStartKbps: cfg.AutoStartKbps, now: time.Now}
@@ -268,10 +278,23 @@ func (g *BandwidthGate) Observe(recvKbps float64, recvFrames int) {
 	g.lastKbps = recvKbps
 
 	if recvFrames <= 0 {
-		// Tela ociosa: não altera o estado. Se o gate estava fechado, mantém
-		// fechado (não há evidência de que o link voltou). Também NÃO ajusta o
-		// teto: bitrate baixo com a tela parada não diz nada sobre a capacidade
-		// do link, e usá-lo derrubaria o teto injustificadamente.
+		// Quando o gate está ABERTO, tela ociosa (recvFrames == 0) não fecha o
+		// gate nem derruba o teto do modo auto.
+		if !g.closed {
+			return
+		}
+		// Quando o gate está FECHADO, recvFrames == 0 é o resultado ESPERADO de
+		// termos pausado a captura: a fila drenou. Contabiliza como janela
+		// abaixo do limite para evitar deadlock permanente.
+		g.under++
+		if g.under >= g.cfg.OpenAfterWindows {
+			g.closed = false
+			g.closedAt = time.Time{}
+			g.openCount++
+			g.opened = g.now()
+			g.over = 0
+			g.under = 0
+		}
 		return
 	}
 
@@ -286,6 +309,7 @@ func (g *BandwidthGate) Observe(recvKbps float64, recvFrames int) {
 			g.over++
 			if g.over >= g.cfg.CloseAfterWindows {
 				g.closed = true
+				g.closedAt = g.now()
 				g.closeCount++
 				g.under = 0
 			}
@@ -300,12 +324,15 @@ func (g *BandwidthGate) Observe(recvKbps float64, recvFrames int) {
 		g.under++
 		if g.under >= g.cfg.OpenAfterWindows {
 			g.closed = false
+			g.closedAt = time.Time{}
 			g.openCount++
 			g.opened = g.now()
 			g.over = 0
+			g.under = 0
 		}
 	} else {
 		g.under = 0
+		g.closedAt = g.now()
 	}
 }
 
@@ -321,6 +348,17 @@ func (g *BandwidthGate) Paused() bool {
 	}
 	// Carência: se reabriu há pouco tempo, não fecha de novo imediatamente.
 	if !g.opened.IsZero() && g.now().Sub(g.opened) < g.cfg.ReopenHoldFor {
+		return false
+	}
+	// Teto de pausa: se já passou MaxCloseDuration sem reabrir por netstats,
+	// reabre automaticamente para impedir congelamento permanente da tela.
+	if g.cfg.MaxCloseDuration > 0 && !g.closedAt.IsZero() && g.now().Sub(g.closedAt) >= g.cfg.MaxCloseDuration {
+		g.closed = false
+		g.closedAt = time.Time{}
+		g.openCount++
+		g.opened = g.now()
+		g.over = 0
+		g.under = 0
 		return false
 	}
 	return true

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"runtime"
 	"sync"
 	"time"
 
@@ -137,6 +138,9 @@ type InputController struct {
 	// sem ele, uma SAS recusada pela política do Windows falharia em silêncio.
 	// Opcional: nil = resultado apenas logado.
 	specialKeyHandler func(combo, method string, err error)
+
+	// frameAckHandler recebe confirmações de pintura de frame do viewer (type "frame_ack").
+	frameAckHandler func(seq uint32)
 }
 
 // logInputFailure registra a falha de injeção com agregação (1 linha/3s).
@@ -169,6 +173,13 @@ func (c *InputController) SetSpecialKeyHandler(fn func(combo, method string, err
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.specialKeyHandler = fn
+}
+
+// SetFrameAckHandler registra o receptor de confirmações de pintura de frame (frame_ack).
+func (c *InputController) SetFrameAckHandler(fn func(seq uint32)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.frameAckHandler = fn
 }
 
 // NewInputController cria um controlador de input.
@@ -358,11 +369,11 @@ func (c *InputController) HandleInput(data []byte) {
 	}
 	c.mu.Unlock()
 
-	// Anexa o thread ao input desktop ativo ANTES de injetar. Sem isso, o
-	// SendInput falha com Acesso negado (UIPI) quando o desktop mudou desde a
-	// criação do thread (UAC/secure desktop, lock screen, logon) — o thread
-	// continua preso no desktop antigo. Padrão MeshAgent CheckDesktopSwitch.
-	// Erro é não-fatal: em desktop normal o thread já está no desktop certo.
+	// Anexa o thread ao input desktop ativo ANTES de injetar. LockOSThread
+	// garante que Go não migre a goroutine para outro thread entre
+	// SetThreadDesktop e SendInput.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if _, err := screen.CheckDesktopSwitch(); err != nil {
 		log.Printf("[input-controller] aviso desktop switch: %v", err)
 	}
@@ -700,8 +711,17 @@ func (c *InputController) handleLegacyInput(data []byte) {
 	// hold (auto-repeat ~30/s) e netstats (2s) são silenciosos para não
 	// inundar o log com dezenas de milhares de linhas idênticas por minuto.
 	// O payload completo também é omitido (só o tipo), para reduzir I/O.
-	if typ != "mousemove" && typ != "netstats" && typ != "keydown" && typ != "keyup" {
+	if typ != "mousemove" && typ != "netstats" && typ != "frame_ack" && typ != "keydown" && typ != "keyup" {
 		log.Printf("[input-controller] legado: type=%s", typ)
+	}
+
+	if typ == "frame_ack" {
+		if c.frameAckHandler != nil {
+			if seq, ok := toFloat64(raw["seq"]); ok && seq >= 0 {
+				c.frameAckHandler(uint32(seq))
+			}
+		}
+		return
 	}
 
 	// Métricas de rede do viewer → escada adaptativa de qualidade (modo auto).

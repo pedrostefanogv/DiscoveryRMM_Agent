@@ -443,7 +443,7 @@ func TestBandwidthCurrentIdleFreezesGateAndCeiling(t *testing.T) {
 		t.Fatalf("tela ociosa não deveria contar ajustes, got %d", g.Snapshot().AutoAdjusts)
 	}
 
-	// (b) gate fechado permanece congelado
+	// (b) gate fechado reabre após OpenAfterWindows com recvFrames == 0 (evita deadlock)
 	m := NewBandwidthGate(BandwidthGateConfig{
 		Mode: BandwidthManual, CeilingKbps: 5000, CloseAfterWindows: 1, OpenAfterWindows: 2,
 	})
@@ -451,11 +451,13 @@ func TestBandwidthCurrentIdleFreezesGateAndCeiling(t *testing.T) {
 	if !m.Paused() {
 		t.Fatal("pré-condição: deveria fechar")
 	}
-	for i := 0; i < 20; i++ {
-		m.Observe(0, 0)
-	}
+	m.Observe(0, 0)
 	if !m.Paused() {
-		t.Fatal("janela ociosa não deve reabrir gate fechado")
+		t.Fatal("primeira janela sem frames ainda aguarda OpenAfterWindows")
 	}
-	fmt.Println("[A3] 30 janelas ociosas: teto congelado (autoAdjusts=0) e gate fechado continua fechado")
+	m.Observe(0, 0)
+	if m.Paused() {
+		t.Fatal("gate fechado deve reabrir após OpenAfterWindows com recvFrames==0")
+	}
+	fmt.Println("[A3] janelas ociosas: teto congelado (autoAdjusts=0) e gate fechado reabre sem deadlock")
 }

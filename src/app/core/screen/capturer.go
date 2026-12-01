@@ -2,6 +2,16 @@
 
 package screen
 
+import (
+	"errors"
+	"log"
+)
+
+// ErrNoNewFrame indica que não há novo frame disponível no momento (ex.:
+// DXGI_ERROR_WAIT_TIMEOUT em tela estática ou atualização exclusiva de cursor).
+// Mantém a string "timeout" por compatibilidade com checagens legadas.
+var ErrNoNewFrame = errors.New("timeout")
+
 // Capturer captura frames da tela do Windows.
 type Capturer interface {
 	// AcquireNextFrame captura o proximo frame. Retorna os bytes raw BGRA e as dimensoes.
@@ -141,10 +151,14 @@ func NewCapturerMode(monitorIndex int, drawCursor bool) (Capturer, error) {
 	if !drawCursor {
 		if c, err := NewDXGICapturer(monitorIndex); err == nil {
 			return registraCapturer(c), nil
+		} else {
+			log.Printf("[screen] NewDXGICapturer(monitor=%d, drawCursor=false) falhou: %v; tentando fallback", monitorIndex, err)
 		}
 	} else if ac, err := DetectAdvancedColor(monitorIndex); err == nil && ac != nil && ac.IsHDR {
 		if c, err := NewDXGICapturer(monitorIndex); err == nil {
 			return registraCapturer(c), nil
+		} else {
+			log.Printf("[screen] NewDXGICapturer(monitor=%d, HDR) falhou: %v; tentando fallback", monitorIndex, err)
 		}
 		// Se o DXGI manual falhar, cai para o fluxo normal (go-d3d → GDI).
 	}
@@ -154,12 +168,14 @@ func NewCapturerMode(monitorIndex int, drawCursor bool) (Capturer, error) {
 	if err == nil {
 		return registraCapturer(c), nil
 	}
+	log.Printf("[screen] NewDXGIGoD3dCapturerMode(monitor=%d, drawCursor=%v) falhou: %v", monitorIndex, drawCursor, err)
 	// Fallback: DXGI manual (caso drawCursor=true tenha falhado no go-d3d)
 	if drawCursor {
 		c, err = NewDXGICapturer(monitorIndex)
 		if err == nil {
 			return registraCapturer(c), nil
 		}
+		log.Printf("[screen] NewDXGICapturer(monitor=%d, drawCursor=true) fallback falhou: %v", monitorIndex, err)
 	}
 	// Fallback final: GDI BitBlt (VM sem GPU, RDP)
 	c, err = NewGDICapturerMonitor(monitorIndex)

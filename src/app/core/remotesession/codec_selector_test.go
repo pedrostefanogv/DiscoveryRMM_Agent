@@ -5,6 +5,8 @@ package remotesession
 import (
 	"errors"
 	"testing"
+
+	"discovery/app/core/screen"
 )
 
 // ── Codec: falha EXPLÍCITA em vez de fallback silencioso (Fase 6, 2026-11-20) ──
@@ -14,19 +16,23 @@ import (
 // foi: um codec pedido e não honrado precisa AVISAR, não cair em silêncio no
 // JPEG. Estes testes travam esse contrato.
 
-func TestCodecSelectorAutoUsaJPEG(t *testing.T) {
+func TestCodecSelectorAutoUsaMelhorDisponivel(t *testing.T) {
 	cs := NewCodecSelector()
+	expected := "jpeg"
+	if screen.NewWebPEncoder() != nil {
+		expected = "webp"
+	}
 	enc, err := cs.SelectChecked("auto")
 	if err != nil {
 		t.Fatalf("auto não deve reportar erro: %v", err)
 	}
-	if enc == nil || enc.Name() != "jpeg" {
-		t.Fatalf("auto deve resolver para jpeg, veio %v", enc)
+	if enc == nil || enc.Name() != expected {
+		t.Fatalf("auto deve resolver para %s, veio %v", expected, enc)
 	}
 	// Vazio é o mesmo que auto (payload sem codec).
 	enc, err = cs.SelectChecked("")
-	if err != nil || enc == nil || enc.Name() != "jpeg" {
-		t.Fatalf("vazio deve resolver para jpeg sem erro, veio %v / %v", enc, err)
+	if err != nil || enc == nil || enc.Name() != expected {
+		t.Fatalf("vazio deve resolver para %s sem erro, veio %v / %v", expected, enc, err)
 	}
 }
 

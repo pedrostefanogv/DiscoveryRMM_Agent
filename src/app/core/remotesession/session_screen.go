@@ -5,6 +5,7 @@ package remotesession
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"log"
@@ -108,9 +109,33 @@ type SessionScreen struct {
 	stopCh          chan struct{}
 	doneCh          chan struct{}
 
+	// Controle de fluxo fim-a-fim estilo Guacamole (backwards-compatible):
+	// só ativa após o viewer enviar o primeiro frame_ack.
+	ackEnabled          atomic.Bool
+	lastAckedSeq        atomic.Uint32
+	lastSentSeq         atomic.Uint32
+	lastFrameSentUnixMs atomic.Int64
+
 	// Estatisticas para log/metrics
 	lastLogTime     time.Time
 	lastMetricsTime time.Time
+}
+
+// ObserveFrameAck registra a confirmação de pintura de um frame pelo viewer.
+func (s *SessionScreen) ObserveFrameAck(seq uint32) {
+	if s == nil {
+		return
+	}
+	s.ackEnabled.Store(true)
+	for {
+		cur := s.lastAckedSeq.Load()
+		if int32(seq-cur) <= 0 {
+			return
+		}
+		if s.lastAckedSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
 }
 
 // FrameHeader binario para frames (12 bytes).
@@ -446,7 +471,10 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 	}()
 
 	// ── Consumer: publica resultados do encode ──
-	type frameJob struct{ data []byte }
+	type frameJob struct {
+		data []byte
+		seq  uint64
+	}
 	frameChan := make(chan frameJob, 2)
 
 	// Contadores do caminho de envio, por janela de métricas.
@@ -464,6 +492,8 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 	go func() {
 		defer wg.Done()
 		for job := range frameChan {
+			s.lastSentSeq.Store(uint32(job.seq))
+			s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
 			// Escolha EXPLÍCITA do canal: o data channel de mídia é o caminho
 			// preferido quando está aberto; o NATS é fallback, não o padrão.
 			//
@@ -492,6 +522,23 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			}
 		}
 	}()
+
+	var lastCachedFrame *screen.Frame
+	var cleanupOnce sync.Once
+	cleanupWorkers := func() {
+		cleanupOnce.Do(func() {
+			close(encodeChan)
+			encodeWg.Wait()
+			close(resultChan)
+			close(frameChan)
+			wg.Wait()
+			if lastCachedFrame != nil {
+				screen.PutPooledFrame(lastCachedFrame)
+				lastCachedFrame = nil
+			}
+		})
+	}
+	defer cleanupWorkers()
 
 	// ── Producer loop (captura rapida, sem bloqueio de encode) ──
 	var totalSent, totalSkipped, totalIdle int64
@@ -523,11 +570,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				totalSent, totalSkipped, totalIdle, totalGateWaits)
 			s.natsStream.PublishEvent(s.sessionID, "screen_stopped",
 				map[string]string{"reason": "context_cancelled"})
-			close(encodeChan)
-			encodeWg.Wait()
-			close(resultChan)
-			close(frameChan)
-			wg.Wait()
+			cleanupWorkers()
 			return ctx.Err()
 
 		case <-s.stopCh:
@@ -535,17 +578,13 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				totalSent, totalSkipped, totalIdle, totalGateWaits)
 			s.natsStream.PublishEvent(s.sessionID, "screen_stopped",
 				map[string]string{"reason": "stopped"})
-			close(encodeChan)
-			encodeWg.Wait()
-			close(resultChan)
-			close(frameChan)
-			wg.Wait()
+			cleanupWorkers()
 			return nil
 
 		// Resultado do encode worker — publica e atualiza metricas
 		case result := <-resultChan:
 			select {
-			case frameChan <- frameJob{data: result.data}:
+			case frameChan <- frameJob{data: result.data, seq: result.seq}:
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-s.stopCh:
@@ -559,7 +598,6 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			s.inputCtrl.UpdateFrameMetrics(result.width, result.height, result.capW, result.capH)
 			s.inputCtrl.UpdateFrameOrigin(result.originX, result.originY)
 			s.recording.CaptureFrame(result.data)
-			s.frameSeq++
 			if result.inTiles {
 				sentInTiles++
 			}
@@ -642,6 +680,15 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			// temporariamente para o próximo frame ir COMPLETO ao viewer.
 			s.dirtyDetector.Reset()
 			s.useDirtyRect = false
+			s.forceKeyFrame.Store(true)
+			s.capturerMu.Lock()
+			usingDXGI := s.usingDXGIFallback
+			s.capturerMu.Unlock()
+			if screen.IsSecureDesktop() && usingDXGI {
+				s.swapCapturer("gdi", "troca imediata para desktop seguro (UAC/Winlogon)")
+			} else if !screen.IsSecureDesktop() && !usingDXGI {
+				s.swapCapturer("dxgi", "retorno do desktop seguro para Default")
+			}
 		}
 
 		// Recovery frame: depois de a qualidade voltar ao topo, envia UM frame
@@ -686,16 +733,64 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			continue
 		}
 
+		// Backpressure fim-a-fim (FRAME_ACK estilo Guacamole): limita a 3 frames
+		// em voo quando o viewer suporta ack, com timeout de segurança de 1500ms.
+		if s.ackEnabled.Load() && !s.forceKeyFrame.Load() {
+			inFlight := int32(s.lastSentSeq.Load() - s.lastAckedSeq.Load())
+			lastSentMs := s.lastFrameSentUnixMs.Load()
+			if inFlight >= 3 && lastSentMs > 0 && time.Now().UnixMilli()-lastSentMs < 1500 {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+		}
+
 		// ── Capture (timing) ──
 		cap := s.currentCapturer()
 		capStart := time.Now()
 		frame, err := cap.AcquireNextFrame()
 		capMs := float64(time.Since(capStart).Microseconds()) / 1000.0
 		if err != nil {
+			if errors.Is(err, screen.ErrNoNewFrame) || err.Error() == "timeout" {
+				totalIdle++
+				consecutiveIdle++
+				// Se o viewer pediu keyframe com a tela estática no DXGI, reenvia
+				// imediatamente o último frame em cache como frame completo.
+				if s.forceKeyFrame.Load() && lastCachedFrame != nil {
+					kf := screen.GetPooledFrame(lastCachedFrame.Width, lastCachedFrame.Height, lastCachedFrame.Stride)
+					if len(kf.Data) != len(lastCachedFrame.Data) {
+						kf.Data = kf.Data[:len(lastCachedFrame.Data)]
+					}
+					copy(kf.Data, lastCachedFrame.Data)
+					kf.Width = lastCachedFrame.Width
+					kf.Height = lastCachedFrame.Height
+					kf.Stride = lastCachedFrame.Stride
+					kf.OriginX = lastCachedFrame.OriginX
+					kf.OriginY = lastCachedFrame.OriginY
+					s.frameSeq++
+					seq := s.frameSeq
+					select {
+					case encodeChan <- encodeJob{
+						frame:   kf,
+						width:   kf.Width,
+						height:  kf.Height,
+						seq:     seq,
+						rects:   nil,
+						pooled:  true,
+						capW:    kf.Width,
+						capH:    kf.Height,
+						originX: kf.OriginX,
+						originY: kf.OriginY,
+					}:
+						s.forceKeyFrame.Store(false)
+					default:
+						screen.PutPooledFrame(kf)
+					}
+				}
+				continue
+			}
 			skipped++
 			totalSkipped++
-			// Fallback one-way GDI→DXGI: se o capturer atual (GDI) falhar
-			// repetidamente, troca para DXGI e permanece nele (sem volta).
+			// Fallback bidirecional DXGI↔GDI em erros reais (não em timeout idle).
 			s.maybeFallbackToDXGI(err)
 			time.Sleep(idleDelay)
 			continue
@@ -885,13 +980,38 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			maskMsTotal += float64(time.Since(maskStart).Microseconds()) / 1000.0
 		}
 
+		// Mantém snapshot do último frame completo para atender RequestKeyFrame()
+		// mesmo se a tela estiver estática no DXGI.
+		if fullFrame && jobPooled {
+			if lastCachedFrame == nil || lastCachedFrame.Width != frame.Width || lastCachedFrame.Height != frame.Height || lastCachedFrame.Stride != frame.Stride {
+				if lastCachedFrame != nil {
+					screen.PutPooledFrame(lastCachedFrame)
+				}
+				lastCachedFrame = screen.GetPooledFrame(frame.Width, frame.Height, frame.Stride)
+			}
+			if len(lastCachedFrame.Data) != len(frame.Data) {
+				lastCachedFrame.Data = lastCachedFrame.Data[:len(frame.Data)]
+			}
+			copy(lastCachedFrame.Data, frame.Data)
+			lastCachedFrame.Width = frame.Width
+			lastCachedFrame.Height = frame.Height
+			lastCachedFrame.Stride = frame.Stride
+			lastCachedFrame.OriginX = inputOriginX
+			lastCachedFrame.OriginY = inputOriginY
+		} else if !fullFrame && len(jobRects) > 0 && lastCachedFrame != nil &&
+			lastCachedFrame.Width == frame.Width && lastCachedFrame.Height == frame.Height && lastCachedFrame.Stride == frame.Stride {
+			screen.CopyFrameRects(lastCachedFrame, frame, jobRects)
+		}
+
 		// Envia para encode worker (nao bloqueante com buffer=1).
+		s.frameSeq++
+		seq := s.frameSeq
 		select {
 		case encodeChan <- encodeJob{
 			frame:   frame,
 			width:   frame.Width,
 			height:  frame.Height,
-			seq:     s.frameSeq,
+			seq:     seq,
 			rects:   jobRects,
 			pooled:  jobPooled,
 			capW:    inputCapW,
@@ -1159,7 +1279,22 @@ func (s *SessionScreen) maybeFallbackToDXGI(lastErr error) {
 func (s *SessionScreen) swapCapturer(kind, reason string) {
 	s.capturerMu.Lock()
 	old := s.capturer
+	oldUsingDXGI := s.usingDXGIFallback
 	s.capturerMu.Unlock()
+
+	var oldRect image.Rectangle
+	if old != nil {
+		ox, oy, ow, oh := old.Geometry()
+		oldRect = image.Rect(ox, oy, ox+ow, oy+oh)
+	}
+
+	// Ao trocar DXGI→DXGI (ex.: troca de monitor/recuperação), fecha o capturer
+	// antigo ANTES de criar o novo para evitar DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.
+	oldClosed := false
+	if kind != "gdi" && oldUsingDXGI && old != nil {
+		_ = old.Close()
+		oldClosed = true
+	}
 
 	var newCap screen.Capturer
 	var err error
@@ -1169,12 +1304,21 @@ func (s *SessionScreen) swapCapturer(kind, reason string) {
 		newCap, err = screen.NewCapturerMode(s.monitorIndex, false)
 	}
 	if err != nil {
-		// Mantém o capturer atual — tenta de novo no próximo ciclo.
-		log.Printf("[remote-session-screen] falha ao trocar capturer para %s (%s): %v\n", kind, reason, err)
-		return
+		if oldClosed {
+			// Fallback seguro para GDI para não ficar sem capturer após fechar old.
+			if gdiCap, gerr := screen.NewGDICapturerMonitor(s.monitorIndex); gerr == nil {
+				newCap = gdiCap
+				kind = "gdi"
+				err = nil
+			}
+		}
+		if err != nil {
+			log.Printf("[remote-session-screen] falha ao trocar capturer para %s (%s): %v\n", kind, reason, err)
+			return
+		}
 	}
 
-	if old != nil {
+	if old != nil && !oldClosed {
 		_ = old.Close()
 	}
 
@@ -1185,11 +1329,6 @@ func (s *SessionScreen) swapCapturer(kind, reason string) {
 
 	if ov := s.annotations.Load(); ov != nil && newCap != nil {
 		gx, gy, gw, gh := newCap.Geometry()
-		var oldRect image.Rectangle
-		if old != nil {
-			ox, oy, ow, oh := old.Geometry()
-			oldRect = image.Rect(ox, oy, ox+ow, oy+oh)
-		}
 		newRect := image.Rect(gx, gy, gx+gw, gy+gh)
 		if newRect != oldRect {
 			ov.SetBounds(newRect)

@@ -71,6 +71,7 @@ type windowsGUID struct {
 var (
 	IID_IDXGIFactory1 = windowsGUID{0x770aae78, 0xf26f, 0x4dba, [8]byte{0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}}
 	IID_IDXGIOutput1  = windowsGUID{0x00cddea8, 0x939b, 0x4b83, [8]byte{0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc}}
+	IID_IDXGIOutput5  = windowsGUID{0x80a07424, 0xab52, 0x42eb, [8]byte{0x83, 0x3c, 0x0c, 0x42, 0xfd, 0x28, 0x2d, 0x98}}
 )
 
 // ── DLL procs ──
@@ -88,7 +89,7 @@ const (
 	slotAdapterEnumOutputs      = 7
 	slotOutputGetDesc           = 7
 	slotOutput1DuplicateOutput  = 22
-	slotOutput1DuplicateOutput1 = 23
+	slotOutput5DuplicateOutput1 = 26
 	// Os índices abaixo contam a partir do INÍCIO da interface (incluindo os 3
 	// de IUnknown), que é como comCall navega a vtable. Confira a ordem real de
 	// IDXGIOutputDuplication: GetDesc, AcquireNextFrame, GetFrameDirtyRects,
@@ -175,10 +176,9 @@ const (
 	D3D_DRIVER_TYPE_WARP     = 5
 	D3D11_SDK_VERSION        = 7
 
-	D3D11_USAGE_STAGING        = 3
-	D3D11_CPU_ACCESS_READ      = 1
-	D3D11_MAP_READ             = 3
-	D3D11_MAP_FLAG_DO_NOT_WAIT = 0x100000
+	D3D11_USAGE_STAGING   = 3
+	D3D11_CPU_ACCESS_READ = 0x20000
+	D3D11_MAP_READ        = 1
 )
 
 // ── Capturer ──
@@ -379,19 +379,26 @@ func NewDXGICapturer(monitorIndex int) (Capturer, error) {
 		return nil, fmt.Errorf("CreateTexture2D staging: HRESULT 0x%X", uint64(hr))
 	}
 
-	// 8. DuplicateOutput1 com formato forçado.
+	// 8. DuplicateOutput1 via IDXGIOutput5 com formato forçado.
 	// SDR: B8G8R8A8_UNORM (driver converte na origem, evita cores invertidas).
 	// HDR: R16G16B16A16_FLOAT (scRGB) para preservar o range HDR e permitir
 	// tone mapping no pipeline.
 	var supportedFormats [1]uint32
 	supportedFormats[0] = stagingFormat
-	hr, _, _ = comCall(c.output1, slotOutput1DuplicateOutput1,
-		uintptr(c.d3dDevice),
-		uintptr(0), // Flags
-		uintptr(1), // SupportedFormatsCount
-		uintptr(unsafe.Pointer(&supportedFormats[0])),
-		uintptr(unsafe.Pointer(&c.duplication)),
-	)
+	var output5 unsafe.Pointer
+	qiHr, _, _ := comCall(c.output, slotQueryInterface, uintptr(unsafe.Pointer(&IID_IDXGIOutput5)), uintptr(unsafe.Pointer(&output5)))
+	if qiHr == 0 && output5 != nil {
+		hr, _, _ = comCall(output5, slotOutput5DuplicateOutput1,
+			uintptr(c.d3dDevice),
+			uintptr(0), // Flags
+			uintptr(1), // SupportedFormatsCount
+			uintptr(unsafe.Pointer(&supportedFormats[0])),
+			uintptr(unsafe.Pointer(&c.duplication)),
+		)
+		comRelease(output5)
+	} else {
+		hr = 1 // força fallback para DuplicateOutput (IDXGIOutput1)
+	}
 	if hr == 0 && c.duplication != nil {
 		// DuplicateOutput1 aceitou o formato forçado: a duplicação entrega
 		// exatamente stagingFormat (BGRA em SDR).
@@ -472,7 +479,7 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 	)
 
 	if uint64(hr) == DXGI_ERROR_WAIT_TIMEOUT {
-		return nil, fmt.Errorf("timeout")
+		return nil, ErrNoNewFrame
 	}
 	if uint64(hr) == DXGI_ERROR_ACCESS_LOST {
 		return nil, fmt.Errorf("DXGI_ERROR_ACCESS_LOST")
@@ -492,7 +499,7 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 	// inteira a cada movimento do mouse.
 	if c.firstFrameDelivered && fi.LastPresentTime == 0 && fi.TotalMetadataBufferSize == 0 {
 		c.releaseLocked()
-		return nil, fmt.Errorf("timeout")
+		return nil, ErrNoNewFrame
 	}
 
 	// ── Dirty rects de HARDWARE (Fase 6, 2026-11-20) ──
@@ -518,7 +525,7 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 		uintptr(c.stagingTex),
 		uintptr(0),
 		uintptr(D3D11_MAP_READ),
-		uintptr(D3D11_MAP_FLAG_DO_NOT_WAIT),
+		uintptr(0), // MapFlags = 0: aguarda CopyResource concluir sem DXGI_ERROR_WAS_STILL_DRAWING
 		uintptr(unsafe.Pointer(&mapped)),
 	)
 	if hr != 0 {

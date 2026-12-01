@@ -396,7 +396,7 @@ func (c *dxgiGoD3dCapturer) snapshotFrame() (*Frame, error) {
 	unmap, mappedRect, size, err := c.dup.Snapshot(200)
 	if err != nil {
 		if err == outputduplication.ErrNoImageYet {
-			return nil, fmt.Errorf("timeout")
+			return nil, ErrNoNewFrame
 		}
 		return nil, fmt.Errorf("go-d3d Snapshot: %w", err)
 	}

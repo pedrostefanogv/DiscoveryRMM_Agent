@@ -37,6 +37,10 @@ func encodeTilesParallel(frame *Frame, rects []DirtyRect, quality int) []*tileEn
 	return encodeTilesParallelWithCodec(frame, rects, quality, "jpeg")
 }
 
+var tileScratchPool = sync.Pool{
+	New: func() any { return &TileScratch{} },
+}
+
 // encodeTilesParallelWithCodec extrai e codifica cada rect usando o codec
 // informado ("webp" ou "jpeg", com fallback para JPEG se WebP falhar).
 func encodeTilesParallelWithCodec(frame *Frame, rects []DirtyRect, quality int, codec string) []*tileEncoded {
@@ -47,7 +51,9 @@ func encodeTilesParallelWithCodec(frame *Frame, rects []DirtyRect, quality int, 
 
 	// Um único tile (ou poucos): o caminho serial evita acordar goroutines.
 	if len(rects) < encodeTilesParallelMinTiles {
-		out[0] = encodeOneTileWithCodec(frame, rects[0], quality, codec, &TileScratch{})
+		sc := tileScratchPool.Get().(*TileScratch)
+		out[0] = encodeOneTileWithCodec(frame, rects[0], quality, codec, sc)
+		tileScratchPool.Put(sc)
 		return out
 	}
 
@@ -57,10 +63,11 @@ func encodeTilesParallelWithCodec(frame *Frame, rects []DirtyRect, quality int, 
 	}
 	if workers < 2 {
 		// Máquina de 1 núcleo: serial, sem custo de sincronização.
-		sc := &TileScratch{}
+		sc := tileScratchPool.Get().(*TileScratch)
 		for i := range rects {
 			out[i] = encodeOneTileWithCodec(frame, rects[i], quality, codec, sc)
 		}
+		tileScratchPool.Put(sc)
 		return out
 	}
 
@@ -74,10 +81,10 @@ func encodeTilesParallelWithCodec(frame *Frame, rects []DirtyRect, quality int, 
 	for w := 0; w < workers; w++ {
 		go func() {
 			defer wg.Done()
-			// TileScratch por worker: os buffers são reutilizados DENTRO do
-			// worker, entre os tiles que ele pegar. Compartilhar um scratch
-			// entre goroutines seria uma corrida de dados.
-			sc := &TileScratch{}
+			// TileScratch por worker via pool: os buffers são reutilizados
+			// entre frames e dentro do worker sem corrida de dados.
+			sc := tileScratchPool.Get().(*TileScratch)
+			defer tileScratchPool.Put(sc)
 			for i := range idx {
 				out[i] = encodeOneTileWithCodec(frame, rects[i], quality, codec, sc)
 			}

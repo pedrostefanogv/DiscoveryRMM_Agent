@@ -92,7 +92,7 @@ func VirtualDesktopBounds() (x, y, w, h int, ok bool) {
 	if w <= 0 || h <= 0 {
 		return 0, 0, 0, 0, false
 	}
-	return int(xp), int(yp), w, h, true
+	return int(int32(xp)), int(int32(yp)), w, h, true
 }
 
 // GetMonitors retorna a lista de monitores conectados via EnumDisplayMonitors.
