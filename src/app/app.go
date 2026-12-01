@@ -441,6 +441,11 @@ type App struct {
 	trayStatusHostname   uiMenuItem
 	trayStatusVersion    uiMenuItem
 	trayStatusConnection uiMenuItem
+
+	// Downloads ativos da aba Arquivos, indexados por fileID para permitir cancelamento.
+	activeFileDownloadsMu sync.Mutex
+	activeFileDownloads   map[string]context.CancelFunc
+	lastFileDownloadDir   string
 }
 
 func (a *App) GetRuntimeFlags() RuntimeFlags {

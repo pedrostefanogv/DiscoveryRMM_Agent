@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -185,6 +186,74 @@ func (a *App) listAgentFilesLocal(ctx context.Context) ([]AgentFileItem, error) 
 	return items, nil
 }
 
+func (a *App) registerFileDownloadCancel(fileID string, cancel context.CancelFunc) {
+	if a == nil || fileID == "" || cancel == nil {
+		return
+	}
+	a.activeFileDownloadsMu.Lock()
+	defer a.activeFileDownloadsMu.Unlock()
+	if a.activeFileDownloads == nil {
+		a.activeFileDownloads = make(map[string]context.CancelFunc)
+	}
+	a.activeFileDownloads[fileID] = cancel
+}
+
+func (a *App) unregisterFileDownloadCancel(fileID string) {
+	if a == nil || fileID == "" {
+		return
+	}
+	a.activeFileDownloadsMu.Lock()
+	defer a.activeFileDownloadsMu.Unlock()
+	if a.activeFileDownloads != nil {
+		delete(a.activeFileDownloads, fileID)
+	}
+}
+
+func (a *App) CancelAgentFileDownload(fileID string) bool {
+	if a == nil {
+		return false
+	}
+	id := strings.TrimSpace(fileID)
+	if id == "" {
+		return false
+	}
+	a.activeFileDownloadsMu.Lock()
+	cancel, ok := a.activeFileDownloads[id]
+	a.activeFileDownloadsMu.Unlock()
+	if !ok || cancel == nil {
+		return false
+	}
+	cancel()
+	return true
+}
+
+func (a *App) getLastFileDownloadDir() string {
+	if a != nil {
+		a.activeFileDownloadsMu.Lock()
+		dir := strings.TrimSpace(a.lastFileDownloadDir)
+		a.activeFileDownloadsMu.Unlock()
+		if dir != "" {
+			if info, err := os.Stat(dir); err == nil && info.IsDir() {
+				return dir
+			}
+		}
+	}
+	return existingAttachmentDir()
+}
+
+func (a *App) setLastFileDownloadDir(dir string) {
+	if a == nil {
+		return
+	}
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." {
+		return
+	}
+	a.activeFileDownloadsMu.Lock()
+	a.lastFileDownloadDir = clean
+	a.activeFileDownloadsMu.Unlock()
+}
+
 func (a *App) DownloadAgentFile(ctx context.Context, fileID, fileName string, chooseLocation bool) (*AgentFileDownloadResult, error) {
 	if a == nil {
 		return nil, fmt.Errorf("app não inicializado")
@@ -193,38 +262,28 @@ func (a *App) DownloadAgentFile(ctx context.Context, fileID, fileName string, ch
 	if fileID == "" {
 		return nil, fmt.Errorf("id do arquivo é obrigatório")
 	}
-
-	var meta agentPresignedDownloadResp
-	if raw, err, handled := a.filesCompanionCall(ctx, "files:download_url", map[string]any{"fileId": fileID}, 25*time.Second); handled {
-		if err != nil {
-			return nil, err
-		}
-		if uErr := json.Unmarshal(raw, &meta); uErr != nil {
-			return nil, uErr
-		}
-	} else {
-		var lErr error
-		meta, lErr = a.requestAgentFileDownloadMetaLocal(ctx, fileID)
-		if lErr != nil {
-			return nil, lErr
-		}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	safeName := sanitizeAttachmentFileName(firstNonEmptyString(meta.FileName, fileName, "arquivo"))
 	var targetPath string
+	var safeName string
+	var meta agentPresignedDownloadResp
 	var err error
+
 	if chooseLocation && a.app != nil {
+		safeName = sanitizeAttachmentFileName(firstNonEmptyString(fileName, "arquivo"))
 		dialog := a.app.Dialog().SaveFile()
 		dialog.SetOptions(&uiSaveFileDialogOptions{
 			Title:                "Salvar arquivo",
 			Filename:             safeName,
-			Directory:            existingAttachmentDir(),
+			Directory:            a.getLastFileDownloadDir(),
 			CanCreateDirectories: true,
 			AllowOtherFileTypes:  true,
 		})
-		chosen, err := dialog.PromptForSingleSelection()
-		if err != nil {
-			return nil, err
+		chosen, dErr := dialog.PromptForSingleSelection()
+		if dErr != nil {
+			return nil, dErr
 		}
 		if strings.TrimSpace(chosen) == "" {
 			return nil, fmt.Errorf("download cancelado pelo usuário")
@@ -233,14 +292,48 @@ func (a *App) DownloadAgentFile(ctx context.Context, fileID, fileName string, ch
 		if err != nil {
 			return nil, err
 		}
+		a.setLastFileDownloadDir(filepath.Dir(targetPath))
+	}
+
+	dlCtx, cancel := context.WithCancel(ctx)
+	a.registerFileDownloadCancel(fileID, cancel)
+	defer func() {
+		a.unregisterFileDownloadCancel(fileID)
+		cancel()
+	}()
+
+	if raw, cErr, handled := a.filesCompanionCall(dlCtx, "files:download_url", map[string]any{"fileId": fileID}, 25*time.Second); handled {
+		if cErr != nil {
+			if errors.Is(cErr, context.Canceled) || dlCtx.Err() == context.Canceled {
+				return nil, fmt.Errorf("download cancelado pelo usuário")
+			}
+			return nil, cErr
+		}
+		if uErr := json.Unmarshal(raw, &meta); uErr != nil {
+			return nil, uErr
+		}
 	} else {
+		var lErr error
+		meta, lErr = a.requestAgentFileDownloadMetaLocal(dlCtx, fileID)
+		if lErr != nil {
+			if errors.Is(lErr, context.Canceled) || dlCtx.Err() == context.Canceled {
+				return nil, fmt.Errorf("download cancelado pelo usuário")
+			}
+			return nil, lErr
+		}
+	}
+
+	if targetPath == "" {
+		safeName = sanitizeAttachmentFileName(firstNonEmptyString(meta.FileName, fileName, "arquivo"))
 		targetPath, err = resolveAttachmentDirTarget(resolveAttachmentDownloadDir(), safeName)
 		if err != nil {
 			return nil, err
 		}
+	} else {
+		safeName = sanitizeAttachmentFileName(firstNonEmptyString(meta.FileName, fileName, safeName))
 	}
 
-	return a.streamDownloadAndVerify(ctx, fileID, meta.DownloadUrl, targetPath, safeName, meta.SizeBytes, meta.Sha256)
+	return a.streamDownloadAndVerify(dlCtx, fileID, meta.DownloadUrl, targetPath, safeName, meta.SizeBytes, meta.Sha256)
 }
 
 func (a *App) streamDownloadAndVerify(
@@ -252,6 +345,9 @@ func (a *App) streamDownloadAndVerify(
 	expectedSize int64,
 	expectedSha256 string,
 ) (*AgentFileDownloadResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return nil, err
@@ -260,6 +356,9 @@ func (a *App) streamDownloadAndVerify(
 	// Cliente com TLS flexível se configurado no agent, timeout longo para arquivos grandes.
 	dlResp, err := tlsutil.NewHTTPClient(30 * time.Minute).Do(dlReq)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+			return nil, fmt.Errorf("download cancelado pelo usuário")
+		}
 		return nil, err
 	}
 	defer dlResp.Body.Close()
@@ -324,6 +423,9 @@ func (a *App) streamDownloadAndVerify(
 			break
 		}
 		if readErr != nil {
+			if errors.Is(readErr, context.Canceled) || ctx.Err() == context.Canceled {
+				return nil, fmt.Errorf("download cancelado pelo usuário")
+			}
 			return nil, readErr
 		}
 	}
@@ -388,9 +490,12 @@ func (a *App) OpenDownloadedFileFolder(filePath string) error {
 		return err
 	}
 	if runtime.GOOS == "windows" {
-		return exec.Command("explorer.exe", "/select,"+clean).Start()
+		return exec.Command("explorer.exe", "/select,", clean).Start()
 	}
-	return application.Get().Browser.OpenURL("file://" + filepath.Dir(clean))
+	if inst := application.Get(); inst != nil && inst.Browser != nil {
+		return inst.Browser.OpenURL("file://" + filepath.Dir(clean))
+	}
+	return fmt.Errorf("navegador indisponível para abrir pasta")
 }
 
 func resolveAgentFilesAPIBase(cfg DebugConfig) string {

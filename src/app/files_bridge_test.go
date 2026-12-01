@@ -236,3 +236,100 @@ func TestResolveAgentFilesAPIBase(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamDownloadAndVerify_NilContext(t *testing.T) {
+	payload := []byte("nil-context-ok")
+	sum := sha256.Sum256(payload)
+	validSha := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	a := &App{}
+	target := filepath.Join(t.TempDir(), "nilctx.bin")
+	res, err := a.streamDownloadAndVerify(nil, "f-nil", srv.URL, target, "nilctx.bin", int64(len(payload)), validSha)
+	if err != nil {
+		t.Fatalf("expected success with nil context, got: %v", err)
+	}
+	if !res.Verified || res.SizeBytes != int64(len(payload)) {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+func TestCancelAgentFileDownload(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1024")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("chunk"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+
+	a := &App{}
+	if a.CancelAgentFileDownload("nao-existe") {
+		t.Fatal("expected false for unknown fileID")
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "cancelled.bin")
+	dlCtx, cancel := context.WithCancel(context.Background())
+	a.registerFileDownloadCancel("f-cancel", cancel)
+	defer a.unregisterFileDownloadCancel("f-cancel")
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := a.streamDownloadAndVerify(dlCtx, "f-cancel", srv.URL, target, "cancelled.bin", 1024, "")
+		errCh <- err
+	}()
+
+	<-started
+	if !a.CancelAgentFileDownload("f-cancel") {
+		t.Fatal("expected CancelAgentFileDownload to return true")
+	}
+
+	err := <-errCh
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "cancelado") {
+		t.Fatalf("expected cancellation error, got: %v", err)
+	}
+	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+		t.Fatalf("expected cancelled target not to exist at %s", target)
+	}
+	if matches, globErr := filepath.Glob(filepath.Join(dir, "*.part")); globErr != nil || len(matches) != 0 {
+		t.Fatalf("expected temp .part files to be cleaned up, found=%v err=%v", matches, globErr)
+	}
+}
+
+func TestLastFileDownloadDir(t *testing.T) {
+	a := &App{}
+	customDir := filepath.Join(t.TempDir(), "sub")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	a.setLastFileDownloadDir(customDir)
+	if got := a.getLastFileDownloadDir(); got != customDir {
+		t.Fatalf("got %q, want %q", got, customDir)
+	}
+
+	// Quando o diretório salvo deixa de existir, faz fallback para existingAttachmentDir()
+	if err := os.RemoveAll(customDir); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if got := a.getLastFileDownloadDir(); got == customDir || got == "" {
+		t.Fatalf("expected fallback dir when saved dir is gone, got %q", got)
+	}
+}

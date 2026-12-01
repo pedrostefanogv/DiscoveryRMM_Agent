@@ -274,6 +274,14 @@ export function BuildOnboardingOffer(sourceAgentID, serverURL, deployKey, ttl) {
 }
 
 /**
+ * @param {string} fileID
+ * @returns {$CancellablePromise<boolean>}
+ */
+export function CancelAgentFileDownload(fileID) {
+    return $Call.ByID(2820913883, fileID);
+}
+
+/**
  * CancelScreenshotOverlay cancela a seleção e restaura a janela.
  * @param {string} sessionID
  * @returns {$CancellablePromise<void>}

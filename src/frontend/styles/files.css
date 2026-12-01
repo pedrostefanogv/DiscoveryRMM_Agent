@@ -231,11 +231,36 @@
   flex-shrink: 0;
 }
 
+.files-segmented-label {
+  font-size: 0.76rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+@keyframes files-spin {
+  to { transform: rotate(360deg); }
+}
+
+#filesRefreshBtn.is-loading svg {
+  animation: files-spin 0.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #filesRefreshBtn.is-loading svg {
+    animation: none;
+  }
+}
+
 .files-status-bar {
-  min-height: 20px;
   font-size: 0.8rem;
   color: var(--muted);
   margin-bottom: 10px;
+}
+
+.files-status-bar:empty {
+  display: none;
+  margin-bottom: 0;
 }
 
 .files-error-banner {
@@ -371,6 +396,13 @@
   flex: 1;
 }
 
+.file-card-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .file-card-title-row {
   display: flex;
   align-items: center;
@@ -383,6 +415,31 @@
   font-weight: 600;
   color: var(--text);
   word-break: break-word;
+}
+
+.file-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 0;
+}
+
+.file-origin-folder-btn {
+  cursor: pointer;
+  border: 1px solid transparent;
+  font-family: inherit;
+  transition: border-color var(--transition), color var(--transition), background var(--transition);
+}
+
+.file-origin-folder-btn:hover {
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.file-origin-folder-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .file-scope-badge {
@@ -403,7 +460,7 @@
 }
 
 .file-scope-site {
-  background: rgba(45, 122, 68, 0.14);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
   color: var(--success);
 }
 
@@ -453,6 +510,80 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.file-progress-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.file-progress-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.file-progress-path {
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  font-size: 0.74rem;
+}
+
+.file-progress-done-short {
+  display: none;
+}
+
+.file-progress-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.95rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--transition), color var(--transition);
+}
+
+.file-progress-dismiss:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.file-progress-dismiss:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.file-progress-cancel {
+  flex-shrink: 0;
+}
+
+.file-btn-spinner {
+  width: 13px;
+  height: 13px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+  animation: files-spin 0.75s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .file-btn-spinner {
+    animation: none;
+  }
 }
 
 .file-progress-error {
@@ -596,6 +727,35 @@ progress.file-progress-bar::-moz-progress-bar {
   min-width: 0;
 }
 
+.files-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  margin-right: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background var(--transition), border-color var(--transition);
+}
+
+.files-back-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--interactive-card-border-hover);
+}
+
+.files-back-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
 .files-crumb {
   display: inline-flex;
   align-items: center;
@@ -647,8 +807,16 @@ progress.file-progress-bar::-moz-progress-bar {
   pointer-events: none;
 }
 
-/* Linha de pasta: mesma "cara" do .file-card, mas é um alvo clicável. */
+/* Linha de pasta: <li> envolve <button class="file-folder-btn"> para semântica
+   de lista + botão nativo acessível sem quebrar role="list". */
 .file-folder-row {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.file-folder-btn {
+  width: 100%;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -656,34 +824,32 @@ progress.file-progress-bar::-moz-progress-bar {
   display: flex;
   align-items: center;
   gap: 12px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
   cursor: pointer;
   user-select: none;
   transition: border-color var(--transition), box-shadow var(--transition), background var(--transition);
 }
 
-.file-folder-row:hover {
+.file-folder-btn:hover:not(:disabled) {
   border-color: var(--interactive-card-border-hover);
   box-shadow: var(--shadow-sm);
   background: var(--surface-2);
 }
 
-/* :focus-visible cobre <li tabindex="0"> e <button>; [disabled] cobre o <button>.
-   (O estilo de :disabled é escrito por NÓS porque as regras de botão de
-   base.css/components.css miram .btn, e .file-folder-row não é .btn.) */
-.file-folder-row:focus-visible {
+.file-folder-btn:focus-visible {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
-.file-folder-row[disabled],
-.file-folder-row[aria-disabled="true"] {
+.file-folder-btn:disabled {
   cursor: default;
   opacity: 0.7;
 }
 
-.file-folder-row[disabled]:hover,
-.file-folder-row[aria-disabled="true"]:hover {
+.file-folder-btn:disabled:hover {
   border-color: var(--border);
   box-shadow: none;
   background: var(--surface);
@@ -764,16 +930,19 @@ mark.files-hl {
 .files-list.is-grid {
   display: grid;
   /* auto-fill + minmax = reflui sozinho; sem media query por largura. */
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
   gap: 12px;
   align-items: stretch;
 }
 
 /* A pasta vira um CARD da grade, igual ao card de arquivo: ocupa UMA célula
-   (sem grid-column: 1/-1) e se organiza na vertical. Antes ela era uma faixa
-   de largura total, o que o usuário leu como "continua parecendo lista".
-   O alvo de clique continua sendo o <li> inteiro (data-folder-nav + role). */
+   (sem grid-column: 1/-1) e se organiza na vertical. */
 .files-list.is-grid .file-folder-row {
+  display: flex;
+  height: 100%;
+}
+
+.files-list.is-grid .file-folder-btn {
   flex-direction: column;
   align-items: center;
   justify-content: flex-start;
@@ -869,7 +1038,21 @@ mark.files-hl {
   flex-direction: column;
 }
 
+.files-list.is-grid .file-card-heading {
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
 .files-list.is-grid .file-card-title-row {
+  width: 100%;
+  min-width: 0;
+  justify-content: center;
+}
+
+.files-list.is-grid .file-card-badges {
   justify-content: center;
 }
 
@@ -921,6 +1104,22 @@ mark.files-hl {
   text-align: center;
 }
 
+.files-list.is-grid .file-progress-header {
+  justify-content: center;
+}
+
+.files-list.is-grid .file-progress-path {
+  display: none;
+}
+
+.files-list.is-grid .file-progress-done-full {
+  display: none;
+}
+
+.files-list.is-grid .file-progress-done-short {
+  display: inline;
+}
+
 .files-list.is-grid .file-card-actions {
   width: 100%;
   justify-content: center;
@@ -958,7 +1157,7 @@ mark.files-hl {
   .files-crumb {
     max-width: 14ch;
   }
-  .file-folder-row {
+  .file-folder-btn {
     padding: 10px 12px;
     gap: 10px;
   }
@@ -971,7 +1170,7 @@ mark.files-hl {
      (Aqui a media query é por LARGURA DE TELA, não para o reflow da grade —
      o reflow continua sendo auto-fill/minmax.) */
   .files-list.is-grid {
-    grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(155px, 1fr));
     gap: 10px;
   }
   .files-list.is-grid .file-card {

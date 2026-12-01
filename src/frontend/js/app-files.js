@@ -5,18 +5,31 @@
   var loadedOnce = false;
   var downloadingIds = {};
   var progressStates = {};
+  var downloadSpeedTrack = {};
+  var loadRequestSeq = 0;
+  var searchDebounceTimer = null;
 
-  var scopeMeta = {
-    0: { label: "Global", cls: "file-scope-global" },
-    1: { label: "Cliente", cls: "file-scope-client" },
-    2: { label: "Site", cls: "file-scope-site" },
-    "0": { label: "Global", cls: "file-scope-global" },
-    "1": { label: "Cliente", cls: "file-scope-client" },
-    "2": { label: "Site", cls: "file-scope-site" },
-    "Global": { label: "Global", cls: "file-scope-global" },
-    "Client": { label: "Cliente", cls: "file-scope-client" },
-    "Site": { label: "Site", cls: "file-scope-site" }
-  };
+  function tr(key, fallback, replacements) {
+    if (typeof window !== "undefined" && typeof window.translate === "function") {
+      var out = window.translate(key, replacements);
+      if (out && out !== key) return out;
+    }
+    if (!replacements) return fallback;
+    return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, function (_m, tok) {
+      return replacements[tok] !== undefined && replacements[tok] !== null ? String(replacements[tok]) : "";
+    });
+  }
+
+  function getScopeMeta(scope) {
+    var key = scope === null || scope === undefined ? "0" : String(scope);
+    if (key === "1" || key === "Client") {
+      return { label: tr("files.scopeClient", "Cliente"), cls: "file-scope-client" };
+    }
+    if (key === "2" || key === "Site") {
+      return { label: tr("files.scopeSite", "Site"), cls: "file-scope-site" };
+    }
+    return { label: tr("files.scopeGlobal", "Global"), cls: "file-scope-global" };
+  }
 
   // Tamanho confiavel = numero finito >= 0. null/undefined/""/NaN/negativo = desconhecido.
   // Serve para NAO afirmar "0 B" quando a API simplesmente nao mandou o tamanho
@@ -285,7 +298,8 @@
   }
 
   // Candidatos de intervalo [start,end) no texto normalizado: ocorrencias
-  // contiguas do termo ou, na falta delas, a subsequencia mais compacta.
+  // contiguas do termo ou, na falta delas, a subsequencia dentro de um unico
+  // token respeitando SUBSEQ_MIN_LEN e SUBSEQ_MAX_SPAN_FACTOR.
   function searchCandidateRanges(norm, term) {
     var ranges = [];
     var from = norm.indexOf(term);
@@ -293,23 +307,29 @@
       ranges.push([from, from + term.length]);
       from = norm.indexOf(term, from + 1);
     }
-    if (ranges.length || !term) return ranges;
+    if (ranges.length || !term || term.length < SUBSEQ_MIN_LEN) return ranges;
 
-    // Fallback: percorre o texto guardando a posicao escolhida para cada
-    // caractere do termo; assim temos inicio e fim reais do trecho, sem
-    // depender de uma segunda busca pelo texto montado.
-    var start = -1;
-    var end = -1;
-    var i = 0;
-    for (var j = 0; j < norm.length && i < term.length; j++) {
-      if (norm.charAt(j) === term.charAt(i)) {
-        if (start === -1) start = j;
-        end = j + 1;
-        i++;
+    var maxSpan = term.length * SUBSEQ_MAX_SPAN_FACTOR;
+    var tokenRe = /[a-z0-9]+/g;
+    var match;
+    while ((match = tokenRe.exec(norm)) !== null) {
+      var tok = match[0];
+      if (tok.length < term.length) continue;
+      var i = 0;
+      var start = -1;
+      var end = -1;
+      for (var j = 0; j < tok.length && i < term.length; j++) {
+        if (tok.charAt(j) === term.charAt(i)) {
+          if (start === -1) start = j;
+          end = j + 1;
+          i++;
+        }
+      }
+      if (i === term.length && start !== -1 && (end - start) <= maxSpan) {
+        ranges.push([match.index + start, match.index + end]);
+        break;
       }
     }
-    if (i !== term.length || start === -1) return ranges;
-    ranges.push([start, end]);
     return ranges;
   }
 
@@ -379,10 +399,17 @@
   // (#filesListContainer.is-list / .is-grid); o CSS do outro agente cuida do layout
   // e a marcacao dos itens e a MESMA nos dois modos.
   var VIEW_MODE_KEY = "discovery.files.viewMode";
+  var SORT_MODE_KEY = "discovery.files.sortMode";
   var viewMode = "list";
+  var sortMode = "name_asc";
 
   function normalizeViewMode(value) {
     return value === "grid" ? "grid" : "list";
+  }
+
+  function normalizeSortMode(value) {
+    if (value === "size_desc" || value === "size_asc") return value;
+    return "name_asc";
   }
 
   // localStorage pode nao existir (ou lancar em modo restrito): nunca quebrar o render.
@@ -400,6 +427,23 @@
     try {
       if (typeof localStorage === "undefined" || !localStorage) return;
       localStorage.setItem(VIEW_MODE_KEY, mode);
+    } catch (e) { /* preferencia nao persistida: segue sem quebrar */ }
+  }
+
+  function readStoredSortMode() {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return "";
+      var raw = localStorage.getItem(SORT_MODE_KEY);
+      return (raw === "name_asc" || raw === "size_desc" || raw === "size_asc") ? raw : "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function storeSortMode(mode) {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return;
+      localStorage.setItem(SORT_MODE_KEY, mode);
     } catch (e) { /* preferencia nao persistida: segue sem quebrar */ }
   }
 
@@ -576,19 +620,29 @@
   function breadcrumbHtml(path) {
     var segs = folderSegments(path);
     if (!segs.length) return "";
+    var homeLabel = tr("files.home", "Início");
+    var parentPath = folderParent(path);
+    var backLabel = tr("files.backFolder", "Voltar");
+    var backAria = tr("files.backFolderAria", "Voltar para a pasta anterior");
+    var backBtn =
+      '<button type="button" class="files-back-btn" data-folder-nav="' + escapeHtmlAttr(parentPath) + '" aria-label="' + escapeHtmlAttr(backAria) + '">' +
+        '<svg viewBox="0 -960 960 960" width="14" height="14" fill="currentColor" aria-hidden="true" focusable="false"><path d="m313-440 224 224-57 56-320-320 320-320 57 56-224 224h487v80H313Z"/></svg>' +
+        "<span>" + escapeHtml(backLabel) + "</span>" +
+      "</button>";
     var parts = [];
     parts.push('<span class="files-crumb-sep" aria-hidden="true">/</span>');
     for (var i = 0; i < segs.length; i++) {
       if (i > 0) parts.push('<span class="files-crumb-sep" aria-hidden="true">/</span>');
       if (i === segs.length - 1) {
-        parts.push('<span class="files-crumb" aria-current="page">' + escapeHtml(segs[i]) + "</span>");
+        parts.push('<span class="files-crumb" aria-current="page" title="' + escapeHtmlAttr(segs[i]) + '">' + escapeHtml(segs[i]) + "</span>");
       } else {
         var target = "/" + segs.slice(0, i + 1).join("/");
-        parts.push('<button type="button" class="files-crumb" data-folder-nav="' + escapeHtmlAttr(target) + '">' + escapeHtml(segs[i]) + "</button>");
+        parts.push('<button type="button" class="files-crumb" data-folder-nav="' + escapeHtmlAttr(target) + '" title="' + escapeHtmlAttr(segs[i]) + '">' + escapeHtml(segs[i]) + "</button>");
       }
     }
     return (
-      '<button type="button" class="files-crumb" data-folder-nav="">Início</button>' +
+      backBtn +
+      '<button type="button" class="files-crumb" data-folder-nav="" title="' + escapeHtmlAttr(homeLabel) + '">' + escapeHtml(homeLabel) + "</button>" +
       parts.join("")
     );
   }
@@ -597,16 +651,21 @@
     return '<svg viewBox="0 -960 960 960" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h240l80 80h320q33 0 56.5 23.5T880-640v400q0 33-23.5 56.5T800-160H160Zm0-80h640v-400H447l-80-80H160v480Z"/></svg>';
   }
 
-  // Marcação esperada pelo CSS: li.file-folder-row > .file-folder-icon /
-  // .file-folder-name / .file-folder-count. O data-folder-nav e o role/tabindex
-  // sustentam o clique e o teclado delegados em #filesListContainer.
   function folderRowHtml(node) {
-    var countLabel = node.count === 1 ? "1 arquivo" : node.count + " arquivos";
+    var countLabel = node.count === 1
+      ? tr("files.folderCountOne", "1 arquivo")
+      : tr("files.folderCountMany", "{count} arquivos", { count: node.count });
+    var ariaLabel = tr("files.openFolderAria", "Abrir pasta {name} ({countLabel})", {
+      name: node.name,
+      countLabel: countLabel
+    });
     return (
-      '<li class="file-folder-row" data-folder-nav="' + escapeHtmlAttr(node.path) + '" role="button" tabindex="0" aria-label="Abrir pasta ' + escapeHtmlAttr(node.name) + ' (' + escapeHtmlAttr(countLabel) + ')">' +
-        '<span class="file-folder-icon">' + folderIconSvg() + "</span>" +
-        '<span class="file-folder-name">' + escapeHtml(node.name) + "</span>" +
-        '<span class="file-folder-count">' + escapeHtml(countLabel) + "</span>" +
+      '<li class="file-folder-row">' +
+        '<button type="button" class="file-folder-btn" data-folder-nav="' + escapeHtmlAttr(node.path) + '" aria-label="' + escapeHtmlAttr(ariaLabel) + '">' +
+          '<span class="file-folder-icon">' + folderIconSvg() + "</span>" +
+          '<span class="file-folder-name" title="' + escapeHtmlAttr(node.name) + '">' + escapeHtml(node.name) + "</span>" +
+          '<span class="file-folder-count">' + escapeHtml(countLabel) + "</span>" +
+        "</button>" +
       "</li>"
     );
   }
@@ -614,30 +673,54 @@
   function buildProgressMarkup(f) {
     var st = progressStates[f.id];
     if (!st) return "";
-    var labelName = escapeHtmlAttr(f.name || f.fileName || "arquivo");
+    var progressAria = tr("files.progressAria", "Progresso do download de {name}", {
+      name: f.name || f.fileName || "arquivo"
+    });
     if (st.kind === "loading") {
       var barAttrs = st.determinate
         ? ' value="' + Number(st.percentage || 0) + '" max="100"'
         : "";
+      var cancelBtn = st.cancelling
+        ? ""
+        : '<button type="button" class="btn subtle btn-sm file-progress-cancel" data-file-cancel="' + escapeHtmlAttr(f.id) + '">' +
+            escapeHtml(tr("files.cancelDownload", "Cancelar")) +
+          "</button>";
       return (
         '<progress class="file-progress-bar"' + barAttrs +
-        ' aria-label="Progresso do download de ' + labelName + '"></progress>' +
-        '<div class="file-progress-text">' + escapeHtml(st.text || "Preparando download...") + "</div>"
+        ' aria-label="' + escapeHtmlAttr(progressAria) + '"></progress>' +
+        '<div class="file-progress-header">' +
+          '<div class="file-progress-text">' + escapeHtml(st.text || tr("files.preparingDownload", "Preparando download...")) + "</div>" +
+          cancelBtn +
+        "</div>"
       );
     }
     if (st.kind === "done") {
+      var fullText = st.verified
+        ? tr("files.downloadDoneVerified", "✓ Concluído e verificado (SHA-256)")
+        : tr("files.downloadDone", "✓ Download concluído");
+      var shortText = tr("files.downloadDoneShort", "✓ Salvo");
+      var savedPath = st.savedPath || "";
       return (
         '<div class="file-progress-text">' +
-          '<span class="file-progress-success">' +
-            (st.verified ? "✓ Concluído e verificado (SHA-256)" : "✓ Download concluído") +
+          '<span class="file-progress-success file-progress-done-full">' + escapeHtml(fullText) + "</span>" +
+          '<span class="file-progress-success file-progress-done-short" title="' + escapeHtmlAttr(savedPath) + '">' + escapeHtml(shortText) + "</span>" +
+          (savedPath ? '<span class="mono file-progress-path" title="' + escapeHtmlAttr(savedPath) + '">' + escapeHtml(savedPath) + "</span>" : "") +
+          '<span class="file-progress-actions">' +
+            '<button type="button" class="btn subtle btn-sm" data-open-folder="' + escapeHtmlAttr(savedPath) + '">' +
+              escapeHtml(tr("files.openFolder", "Abrir pasta")) +
+            "</button>" +
+            '<button type="button" class="file-progress-dismiss" data-file-dismiss="' + escapeHtmlAttr(f.id) + '" title="' + escapeHtmlAttr(tr("files.dismissStatus", "Dispensar aviso")) + '" aria-label="' + escapeHtmlAttr(tr("files.dismissStatus", "Dispensar aviso")) + '">×</button>' +
           "</span>" +
-          '<span class="mono">' + escapeHtml(st.savedPath || "") + "</span>" +
-          '<button type="button" class="btn subtle btn-sm" data-open-folder="' + escapeHtmlAttr(st.savedPath || "") + '">Abrir pasta</button>' +
         "</div>"
       );
     }
     if (st.kind === "error") {
-      return '<div class="file-progress-text file-progress-error">' + escapeHtml(st.text || "Falha no download") + "</div>";
+      return (
+        '<div class="file-progress-header">' +
+          '<div class="file-progress-text file-progress-error">' + escapeHtml(st.text || tr("files.downloadFailed", "Falha no download", { error: "" })) + "</div>" +
+          '<button type="button" class="file-progress-dismiss" data-file-dismiss="' + escapeHtmlAttr(f.id) + '" title="' + escapeHtmlAttr(tr("files.dismissStatus", "Dispensar aviso")) + '" aria-label="' + escapeHtmlAttr(tr("files.dismissStatus", "Dispensar aviso")) + '">×</button>' +
+        "</div>"
+      );
     }
     return "";
   }
@@ -693,7 +776,7 @@
     }
     errEl.innerHTML =
       "<span>" + escapeHtml(msg) + "</span>" +
-      '<button type="button" class="btn subtle btn-sm" id="filesRetryBtn">Tentar novamente</button>';
+      '<button type="button" class="btn subtle btn-sm" id="filesRetryBtn">' + escapeHtml(tr("files.retry", "Tentar novamente")) + "</button>";
     errEl.classList.remove("hidden");
     var retryBtn = document.getElementById("filesRetryBtn");
     if (retryBtn) {
@@ -707,6 +790,7 @@
 
     // O modo vive como CLASSE no container; a marcacao dos itens nao muda.
     applyViewModeClass(container);
+    if (!loadedOnce) return;
 
     var searchEl = document.getElementById("filesSearchInput");
     var scopeEl = document.getElementById("filesScopeFilter");
@@ -767,24 +851,32 @@
     }
 
     var viewKey = [baseFolder, scopeVal, sortVal, termKey].join("\u0000");
+    var homeName = tr("files.home", "Início");
     for (var ri = 0; ri < filtered.length; ri++) {
       var hit = filtered[ri];
-      hit.folderLabel = hit.srcFolder ? hit.srcFolder : "Início";
+      hit.folderLabel = hit.srcFolder ? hit.srcFolder : homeName;
       if (!hit.file.__hit || hit.file.__hit.viewKey !== viewKey) {
-        hit.file.__hit = { viewKey: viewKey, terms: terms, isGlobal: hit.isGlobal, folderLabel: hit.folderLabel };
+        hit.file.__hit = { viewKey: viewKey, terms: terms, isGlobal: hit.isGlobal, folderLabel: hit.folderLabel, srcFolder: hit.srcFolder };
       }
     }
 
     filtered.sort(function (a, b) {
       var fa = a.file;
       var fb = b.file;
-      if (globalSearch) {
-        var byFolder = a.srcFolder.localeCompare(b.srcFolder);
-        if (byFolder !== 0) return byFolder;
+      if (sortVal === "size_desc" || sortVal === "size_asc") {
+        var ka = hasKnownSize(fa.sizeBytes);
+        var kb = hasKnownSize(fb.sizeBytes);
+        if (ka !== kb) return ka ? -1 : 1;
+        if (ka && kb) {
+          var diff = sortVal === "size_desc"
+            ? Number(fb.sizeBytes) - Number(fa.sizeBytes)
+            : Number(fa.sizeBytes) - Number(fb.sizeBytes);
+          if (diff !== 0) return diff;
+        }
       }
-      if (sortVal === "size_desc") return (fb.sizeBytes || 0) - (fa.sizeBytes || 0);
-      if (sortVal === "size_asc") return (fa.sizeBytes || 0) - (fb.sizeBytes || 0);
-      return String(fa.name || fa.fileName || "").localeCompare(String(fb.name || fb.fileName || ""));
+      var nameCmp = String(fa.name || fa.fileName || "").localeCompare(String(fb.name || fb.fileName || ""));
+      if (nameCmp !== 0) return nameCmp;
+      return a.srcFolder.localeCompare(b.srcFolder);
     });
 
     // Contagem do pill COERENTE com .file-folder-count (que e recursivo): a raiz
@@ -807,10 +899,11 @@
     var pillVisible = (globalSearch || scopeVal !== "") ? filtered.length : folderTotal;
     updateCountPill(pillVisible, pillLimit);
 
-    // O breadcrumb vive no nav#filesBreadcrumb (fora da lista). Em busca ativa
-    // os resultados sao achatados de todas as pastas, entao nao ha trilha.
-    renderBreadcrumb((globalSearch || scopeVal !== "") ? "" : baseFolder);
-    // Subpastas da pasta atual (so existem quando nao ha busca ativa).
+    // Em busca ativa os resultados sao achatados de todas as pastas, entao o
+    // breadcrumb e ocultado; no filtro de escopo dentro de subpasta, mantemos
+    // o breadcrumb visivel para o usuario saber onde esta e poder voltar.
+    renderBreadcrumb(globalSearch ? "" : baseFolder);
+    // Subpastas da pasta atual (so existem quando nao ha busca nem escopo ativo).
     var visibleFolders = (globalSearch || scopeVal !== "") ? [] : baseNode.folders;
 
     // O estado vazio so vale quando nao ha NADA para mostrar. Uma pasta sem
@@ -819,24 +912,20 @@
     var guardMsg = "";
     if (!allFiles.length) {
       guard = true;
-      guardMsg = "Nenhum arquivo disponível para este equipamento.";
+      guardMsg = tr("files.emptyAll", "Nenhum arquivo disponível para este equipamento.");
     } else if (!filtered.length && !visibleFolders.length) {
       guard = true;
       guardMsg = globalSearch
-        ? "Nenhum arquivo corresponde à busca."
-        : "Nenhum arquivo nesta pasta.";
+        ? tr("files.emptySearch", "Nenhum arquivo corresponde à busca.")
+        : tr("files.emptyFolder", "Nenhum arquivo nesta pasta.");
     }
     if (guard) {
       var hasActiveFilter = !!(globalSearch || scopeVal !== "");
-      // Com catalogo GENUINAMENTE vazio nao ha o que limpar nem para onde ir:
-      // "Ir para o inicio" nao produziria efeito visivel (ja estamos na raiz).
-      // Nesse caso fica so a mensagem; o botao de limpar continua quando ha
-      // busca/escopo ativo.
       var emptyAction = "";
       if (hasActiveFilter) {
-        emptyAction = '<button type="button" class="btn subtle btn-sm" id="filesClearFiltersBtn">Limpar filtros</button>';
+        emptyAction = '<button type="button" class="btn subtle btn-sm" id="filesClearFiltersBtn">' + escapeHtml(tr("files.clearFilters", "Limpar filtros")) + "</button>";
       } else if (allFiles.length) {
-        emptyAction = '<button type="button" class="btn subtle btn-sm" id="filesGoHomeBtn">Ir para o início</button>';
+        emptyAction = '<button type="button" class="btn subtle btn-sm" id="filesGoHomeBtn">' + escapeHtml(tr("files.goHome", "Ir para o início")) + "</button>";
       }
       container.innerHTML =
         '<li class="files-empty-state">' +
@@ -847,9 +936,12 @@
       var clearBtn = document.getElementById("filesClearFiltersBtn");
       if (clearBtn) {
         clearBtn.addEventListener("click", function () {
-          // Nao existe mais select de pasta (filesFolderFilter saiu do HTML):
-          // limpar filtros = sem busca, sem escopo e de volta para a raiz.
+          if (searchDebounceTimer) {
+            clearTimeout(searchDebounceTimer);
+            searchDebounceTimer = null;
+          }
           if (searchEl) searchEl.value = "";
+          syncSearchClearButton();
           if (scopeEl) scopeEl.value = "";
           currentFolder = "";
           renderFiles();
@@ -874,40 +966,53 @@
         var f = row.file;
         var hit = f.__hit || null;
         var terms = hit ? hit.terms : [];
-        var meta = scopeMeta[f.scope] || scopeMeta[0];
+        var meta = getScopeMeta(f.scope);
         var displayName = f.name || f.fileName || "Arquivo";
+        var showFileName = !!(f.fileName && normalizeText(f.fileName) !== normalizeText(displayName));
+        var showSize = hasKnownSize(f.sizeBytes);
         var isBusy = !!downloadingIds[f.id];
         var disAttr = isBusy ? " disabled" : "";
+        var actionContent = isBusy
+          ? '<span class="file-btn-spinner" aria-hidden="true"></span><span>' + escapeHtml(tr("files.downloadingBtn", "Baixando...")) + "</span>"
+          : saveAsIconSvg() + "<span>" + escapeHtml(tr("files.saveAs", "Salvar como")) + "</span>";
+        var originBtnHtml = "";
+        if (hit && hit.isGlobal) {
+          var jumpTarget = hit.srcFolder || "";
+          var jumpAria = tr("files.goToFolderAria", "Abrir pasta {folder}", { folder: hit.folderLabel });
+          originBtnHtml =
+            '<button type="button" class="badge badge-muted file-origin-folder-btn" data-jump-folder="' + escapeHtmlAttr(jumpTarget) + '" title="' + escapeHtmlAttr(tr("files.originFolderTitle", "Pasta de origem")) + '" aria-label="' + escapeHtmlAttr(jumpAria) + '">' +
+              escapeHtml(hit.folderLabel) +
+            "</button>";
+        }
         return (
           '<li class="file-card" data-file-id="' + escapeHtmlAttr(f.id) + '">' +
             '<div class="file-card-main">' +
               '<div class="file-card-icon" data-file-kind="' + escapeHtmlAttr(fileIconCategory(f.fileName)) + '">' + fileTypeIconSvg(f.fileName) + "</div>" +
               '<div class="file-card-body">' +
-                '<div class="file-card-title-row">' +
-                  '<strong class="file-card-title">' + highlightHtml(displayName, terms) + "</strong>" +
-                  '<span class="file-scope-badge ' + meta.cls + '">' + escapeHtml(meta.label) + "</span>" +
-                  (hit && hit.isGlobal ? '<span class="badge badge-muted" title="Pasta de origem">' + escapeHtml(hit.folderLabel) + "</span>" : "") +
-                  (f.category ? '<span class="badge badge-muted">' + escapeHtml(f.category) + "</span>" : "") +
+                '<div class="file-card-heading">' +
+                  '<div class="file-card-title-row">' +
+                    '<strong class="file-card-title" title="' + escapeHtmlAttr(displayName) + '">' + highlightHtml(displayName, terms) + "</strong>" +
+                  "</div>" +
+                  '<div class="file-card-badges">' +
+                    '<span class="file-scope-badge ' + meta.cls + '">' + escapeHtml(meta.label) + "</span>" +
+                    originBtnHtml +
+                    (f.category ? '<span class="badge badge-muted">' + escapeHtml(f.category) + "</span>" : "") +
+                  "</div>" +
                 "</div>" +
-                '<div class="file-card-meta">' +
-                  '<span class="file-card-filename">' + highlightHtml(f.fileName, terms) + "</span>" +
-                  // Sem tamanho confiavel nao sai nem o separador nem o valor:
-                  // um "• 0 B" faria o usuario crer que o arquivo esta vazio.
-                  (hasKnownSize(f.sizeBytes)
-                    ? '<span aria-hidden="true">•</span>' +
-                      "<span>" + escapeHtml(formatFileSize(f.sizeBytes)) + "</span>"
-                    : "") +
-                "</div>" +
-                (f.description ? '<div class="file-card-desc">' + highlightHtml(f.description, terms) + "</div>" : "") +
+                ((showFileName || showSize)
+                  ? '<div class="file-card-meta">' +
+                      (showFileName ? '<span class="file-card-filename">' + highlightHtml(f.fileName, terms) + "</span>" : "") +
+                      ((showFileName && showSize) ? '<span aria-hidden="true">•</span>' : "") +
+                      (showSize ? "<span>" + escapeHtml(formatFileSize(f.sizeBytes)) + "</span>" : "") +
+                    "</div>"
+                  : "") +
+                (f.description ? '<div class="file-card-desc" title="' + escapeHtmlAttr(f.description) + '">' + highlightHtml(f.description, terms) + "</div>" : "") +
                 '<div class="file-card-progress" id="fileProgress-' + escapeHtmlAttr(f.id) + '">' + buildProgressMarkup(f) + "</div>" +
               "</div>" +
             "</div>" +
             '<div class="file-card-actions">' +
-              // Somente "Salvar como" (o Baixar foi removido): mesmo fluxo,
-              // triggerDownload(id, fileName, true). Icone inline no padrao do arquivo.
-              '<button type="button" class="btn primary btn-sm file-saveas-btn" data-file-saveas="' + escapeHtmlAttr(f.id) + '" data-file-name="' + escapeHtmlAttr(f.fileName) + '" aria-label="Salvar ' + escapeHtmlAttr(displayName) + ' como"' + disAttr + ">" +
-                saveAsIconSvg() +
-                "<span>Salvar como</span>" +
+              '<button type="button" class="btn primary btn-sm file-saveas-btn" data-file-saveas="' + escapeHtmlAttr(f.id) + '" data-file-name="' + escapeHtmlAttr(f.fileName) + '" aria-label="' + escapeHtmlAttr(tr("files.saveAsAria", "Salvar {name} como", { name: displayName })) + '"' + disAttr + ">" +
+                actionContent +
               "</button>" +
             "</div>" +
           "</li>"
@@ -949,9 +1054,27 @@
     }
   }
 
-  function navigateToFolder(path) {
+  function syncSearchClearButton() {
+    var searchEl = document.getElementById("filesSearchInput");
+    var clearBtn = document.getElementById("filesSearchClear");
+    if (!clearBtn) return;
+    setClassFlag(clearBtn, "hidden", !(searchEl && searchEl.value));
+  }
+
+  function navigateToFolder(path, opts) {
     currentFolder = normalizeFolderPath(path);
     renderFiles();
+    if (opts && opts.restoreFocus) {
+      var container = document.getElementById("filesListContainer");
+      var focusTarget = container && container.querySelector ? container.querySelector("button:not(:disabled)") : null;
+      if (!focusTarget) {
+        var bc = document.getElementById("filesBreadcrumb");
+        focusTarget = bc && bc.querySelector ? bc.querySelector("button:not(:disabled)") : null;
+      }
+      if (focusTarget && typeof focusTarget.focus === "function") {
+        focusTarget.focus();
+      }
+    }
     var scroller = document.getElementById("filesView");
     if (scroller && typeof scroller.scrollIntoView === "function") {
       scroller.scrollIntoView({ block: "nearest" });
@@ -960,9 +1083,15 @@
 
   async function loadAgentFiles(force) {
     if (loadedOnce && !force) return;
+    var seq = ++loadRequestSeq;
     var banner = document.getElementById("filesStatusBanner");
+    var refreshBtn = document.getElementById("filesRefreshBtn");
     showErrorBanner("");
-    if (banner) banner.textContent = "Carregando arquivos...";
+    if (banner) banner.textContent = tr("files.loading", "Carregando arquivos...");
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      setClassFlag(refreshBtn, "is-loading", true);
+    }
     if (!loadedOnce) renderLoadingSkeleton();
 
     try {
@@ -971,24 +1100,27 @@
         throw new Error("Binding nativo de arquivos indisponível. Atualize os bindings ou reinicie o aplicativo.");
       }
       var list = await api.ListAgentFiles();
+      if (seq !== loadRequestSeq) return;
       allFiles = Array.isArray(list) ? list : [];
       loadedOnce = true;
       folderIndex = buildFolderTree();
       if (currentFolder && !findFolderNode(folderIndex, currentFolder)) currentFolder = "";
       pruneProgressStates();
-      if (banner) {
-        banner.textContent = allFiles.length === 1
-          ? "1 arquivo disponível."
-          : allFiles.length + " arquivos disponíveis.";
-      }
+      if (banner) banner.textContent = "";
       renderFiles();
     } catch (err) {
+      if (seq !== loadRequestSeq) return;
       var msg = err && err.message ? err.message : String(err);
       if (banner) banner.textContent = "";
-      showErrorBanner("Erro ao carregar arquivos: " + msg);
+      showErrorBanner(tr("files.loadError", "Erro ao carregar arquivos: {error}", { error: msg }));
       if (!loadedOnce) {
         var container = document.getElementById("filesListContainer");
         if (container) container.innerHTML = "";
+      }
+    } finally {
+      if (seq === loadRequestSeq && refreshBtn) {
+        refreshBtn.disabled = false;
+        setClassFlag(refreshBtn, "is-loading", false);
       }
     }
   }
@@ -999,19 +1131,49 @@
     var btns = container.querySelectorAll("button");
     for (var i = 0; i < btns.length; i++) {
       var b = btns[i];
-      // O botao "Baixar" nao existe mais; "Salvar como" continua sendo desabilitado
-      // durante o download e reabilitado no finally de triggerDownload.
       if (b.dataset.fileSaveas === fileID) {
         b.disabled = disabled;
+        b.innerHTML = disabled
+          ? '<span class="file-btn-spinner" aria-hidden="true"></span><span>' + escapeHtml(tr("files.downloadingBtn", "Baixando...")) + "</span>"
+          : saveAsIconSvg() + "<span>" + escapeHtml(tr("files.saveAs", "Salvar como")) + "</span>";
       }
     }
+  }
+
+  async function cancelDownload(fileID) {
+    if (!fileID || !downloadingIds[fileID]) return;
+    try {
+      var api = typeof appApi === "function" ? appApi() : null;
+      var cancelled = false;
+      if (api && typeof api.CancelAgentFileDownload === "function") {
+        cancelled = await api.CancelAgentFileDownload(fileID);
+      }
+      if (cancelled) {
+        var st = progressStates[fileID];
+        if (st && st.kind === "loading") {
+          st.cancelling = true;
+          st.text = tr("files.cancellingDownload", "Cancelando...");
+          updateProgressDom(fileID);
+        }
+      }
+    } catch (e) { /* segue: o finally de triggerDownload limpa o estado */ }
+  }
+
+  function isDownloadCanceledError(errMsg) {
+    var lower = String(errMsg || "").toLowerCase();
+    return (
+      lower.indexOf("cancelado") !== -1 ||
+      lower.indexOf("canceled") !== -1 ||
+      lower.indexOf("cancelled") !== -1
+    );
   }
 
   async function triggerDownload(fileID, fileName, chooseLocation) {
     if (downloadingIds[fileID]) return;
     downloadingIds[fileID] = true;
+    delete downloadSpeedTrack[fileID];
     setFileButtonsDisabled(fileID, true);
-    progressStates[fileID] = { kind: "loading", determinate: false, text: "Preparando download..." };
+    progressStates[fileID] = { kind: "loading", determinate: false, text: tr("files.preparingDownload", "Preparando download...") };
     updateProgressDom(fileID);
 
     var statusBanner = document.getElementById("filesStatusBanner");
@@ -1027,43 +1189,75 @@
         verified: !!(res && res.verified)
       };
       updateProgressDom(fileID);
+      var doneMsg = tr("files.downloadDoneToast", "Download concluído: {name}", { name: fileName });
       if (statusBanner) {
-        statusBanner.textContent = "Download concluído: " + fileName;
+        statusBanner.textContent = doneMsg;
       }
       if (typeof showToast === "function") {
-        showToast("Download concluído: " + fileName, "success");
+        showToast(doneMsg, "success");
       }
     } catch (err) {
       var errMsg = err && err.message ? err.message : String(err);
-      if (errMsg.toLowerCase().indexOf("cancelado") !== -1) {
+      if (isDownloadCanceledError(errMsg)) {
         delete progressStates[fileID];
       } else {
-        progressStates[fileID] = { kind: "error", text: "Falha: " + errMsg };
+        progressStates[fileID] = { kind: "error", text: tr("files.downloadFailed", "Falha: {error}", { error: errMsg }) };
         if (statusBanner) {
-          statusBanner.textContent = "Erro no download de " + fileName + ": " + errMsg;
+          statusBanner.textContent = tr("files.downloadErrorStatus", "Erro no download de {name}: {error}", { name: fileName, error: errMsg });
         }
       }
       updateProgressDom(fileID);
     } finally {
       delete downloadingIds[fileID];
+      delete downloadSpeedTrack[fileID];
       setFileButtonsDisabled(fileID, false);
     }
   }
 
   function handleProgressEvent(d) {
     if (!d || !d.fileId || d.done) return;
+    var existing = progressStates[d.fileId];
+    if (existing && existing.cancelling) return;
+    var now = Date.now();
+    var written = Number(d.written || 0);
+    var track = downloadSpeedTrack[d.fileId];
+    if (!track) {
+      track = { startedAt: now, lastAt: now, lastWritten: written, bytesPerSec: 0 };
+      downloadSpeedTrack[d.fileId] = track;
+    } else {
+      var dtSec = (now - track.lastAt) / 1000;
+      if (dtSec >= 0.25 && written >= track.lastWritten) {
+        var inst = (written - track.lastWritten) / dtSec;
+        track.bytesPerSec = track.bytesPerSec > 0
+          ? (track.bytesPerSec * 0.65 + inst * 0.35)
+          : inst;
+        track.lastAt = now;
+        track.lastWritten = written;
+      } else if (track.bytesPerSec === 0 && (now - track.startedAt) >= 400 && written > 0) {
+        track.bytesPerSec = written / ((now - track.startedAt) / 1000);
+      }
+    }
+
     var pct = typeof d.percentage === "number" ? d.percentage : 0;
     var totalStr = d.total > 0 ? " / " + formatFileSize(d.total) : "";
+    var speedStr = track.bytesPerSec >= 1024 ? " • " + formatFileSize(track.bytesPerSec) + "/s" : "";
     progressStates[d.fileId] = {
       kind: "loading",
       determinate: d.total > 0,
       percentage: pct,
-      text: "Baixando: " + pct + "% (" + formatFileSize(d.written) + totalStr + ")"
+      text: tr("files.downloadingProgress", "Baixando: {pct}% ({written}{total})", {
+        pct: pct,
+        written: formatFileSize(written),
+        total: totalStr
+      }) + speedStr
     };
     updateProgressDom(d.fileId);
   }
 
   window.loadAgentFiles = loadAgentFiles;
+  window.refreshFilesTranslations = function () {
+    if (loadedOnce) renderFiles();
+  };
 
   // Este arquivo NAO e um <script> do index.html: o bootstrap-partials.js o injeta
   // dinamicamente (loadScript -> createElement + appendChild) DENTRO do proprio
@@ -1089,6 +1283,7 @@
   runWhenReady(function () {
     var refreshBtn = document.getElementById("filesRefreshBtn");
     var searchEl = document.getElementById("filesSearchInput");
+    var clearSearchBtn = document.getElementById("filesSearchClear");
     var scopeEl = document.getElementById("filesScopeFilter");
     var container = document.getElementById("filesListContainer");
 
@@ -1108,10 +1303,56 @@
       if (legacy && legacy.tagName === "SELECT") legacy.addEventListener("change", handler);
     }
 
+    function clearSearchInput(focusInput) {
+      if (searchDebounceTimer) {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+      }
+      if (searchEl) searchEl.value = "";
+      syncSearchClearButton();
+      renderFiles();
+      if (focusInput && searchEl && typeof searchEl.focus === "function") {
+        searchEl.focus();
+      }
+    }
+
     if (refreshBtn) refreshBtn.addEventListener("click", function () { loadAgentFiles(true); });
-    if (searchEl) searchEl.addEventListener("input", renderFiles);
+    if (searchEl) {
+      syncSearchClearButton();
+      searchEl.addEventListener("input", function () {
+        syncSearchClearButton();
+        if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(function () {
+          searchDebounceTimer = null;
+          renderFiles();
+        }, 140);
+      });
+      searchEl.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" && searchEl.value) {
+          ev.preventDefault();
+          clearSearchInput(true);
+        }
+      });
+    }
+    if (clearSearchBtn) {
+      clearSearchBtn.addEventListener("click", function () {
+        clearSearchInput(true);
+      });
+    }
     if (scopeEl) scopeEl.addEventListener("change", renderFiles);
-    registerChoice("filesSortSelect", renderFiles);
+
+    sortMode = normalizeSortMode(readStoredSortMode() || readChoiceValue("filesSortSelect", sortMode));
+    writeChoiceValue("filesSortSelect", sortMode);
+    registerChoice("filesSortSelect", function (ev) {
+      var target = ev && ev.target;
+      var value = (target && typeof target.value === "string" && target.value)
+        ? target.value
+        : readChoiceValue("filesSortSelect", sortMode);
+      sortMode = normalizeSortMode(value);
+      writeChoiceValue("filesSortSelect", sortMode);
+      storeSortMode(sortMode);
+      renderFiles();
+    });
 
     // Modo de exibicao: le a preferencia salva, senao o que o DOM diz, senao "list".
     var stored = readStoredViewMode();
@@ -1127,19 +1368,13 @@
       setViewMode(value);
     });
     applyViewModeClass(container);
-    if (viewMode !== "list") renderFiles();
 
-    // O breadcrumb vive em <nav id="filesBreadcrumb">, IRMAO da <ul> da lista,
-    // entao a delegacao precisa ser registrada nos DOIS elementos — senao clicar
-    // em "Início"/nos segmentos nao faz nada e o usuario fica preso na pasta.
-    // Os botoes de arquivo (Baixar/Salvar como/SHA/Abrir pasta) seguem apenas no
-    // container: o breadcrumb so contem itens de pasta.
     var breadcrumbEl = document.getElementById("filesBreadcrumb");
     var handleFolderNavClick = function (ev) {
       if (!ev.target || !ev.target.closest) return;
       var navEl = ev.target.closest("[data-folder-nav]");
       if (!navEl) return;
-      navigateToFolder(navEl.getAttribute("data-folder-nav") || "");
+      navigateToFolder(navEl.getAttribute("data-folder-nav") || "", { restoreFocus: ev.detail === 0 });
     };
     if (breadcrumbEl) breadcrumbEl.addEventListener("click", handleFolderNavClick);
 
@@ -1148,17 +1383,38 @@
         if (!ev.target || !ev.target.closest) return;
         var navEl = ev.target.closest("[data-folder-nav]");
         if (navEl) {
-          navigateToFolder(navEl.getAttribute("data-folder-nav") || "");
+          navigateToFolder(navEl.getAttribute("data-folder-nav") || "", { restoreFocus: ev.detail === 0 });
           return;
         }
         var btn = ev.target.closest("button");
         if (!btn) return;
-        if (btn.dataset.fileSaveas) {
+        if (btn.dataset.jumpFolder !== undefined) {
+          if (searchDebounceTimer) {
+            clearTimeout(searchDebounceTimer);
+            searchDebounceTimer = null;
+          }
+          if (searchEl) searchEl.value = "";
+          syncSearchClearButton();
+          navigateToFolder(btn.dataset.jumpFolder || "", { restoreFocus: ev.detail === 0 });
+        } else if (btn.dataset.fileSaveas) {
           triggerDownload(btn.dataset.fileSaveas, btn.dataset.fileName || "arquivo", true);
+        } else if (btn.dataset.fileCancel) {
+          cancelDownload(btn.dataset.fileCancel);
+        } else if (btn.dataset.fileDismiss) {
+          delete progressStates[btn.dataset.fileDismiss];
+          updateProgressDom(btn.dataset.fileDismiss);
         } else if (btn.dataset.openFolder) {
           var api = typeof appApi === "function" ? appApi() : null;
           if (api && typeof api.OpenDownloadedFileFolder === "function") {
-            api.OpenDownloadedFileFolder(btn.dataset.openFolder);
+            Promise.resolve(api.OpenDownloadedFileFolder(btn.dataset.openFolder)).catch(function (err) {
+              var msg = err && err.message ? err.message : String(err);
+              var errText = tr("files.openFolderError", "Não foi possível abrir a pasta: {error}", { error: msg });
+              if (typeof showToast === "function") {
+                showToast(errText, "error");
+              }
+              var statusBanner = document.getElementById("filesStatusBanner");
+              if (statusBanner) statusBanner.textContent = errText;
+            });
           }
         }
       });
@@ -1171,22 +1427,19 @@
         handleProgressEvent(ev && ev.data ? ev.data : ev);
       });
     }
-  });
 
-  // Acessibilidade: linhas de pasta tambem abrem com Enter/Espaco.
-  runWhenReady(function () {
-    var handleFolderNavKey = function (ev) {
-      if (!ev || (ev.key !== "Enter" && ev.key !== " ")) return;
-      var el = ev.target && ev.target.closest ? ev.target.closest("[data-folder-nav]") : null;
-      if (!el) return;
-      ev.preventDefault();
-      navigateToFolder(el.getAttribute("data-folder-nav") || "");
-    };
-    // Mesma delegacao nos dois elementos (linhas de pasta na lista e crumbs no nav).
-    var container = document.getElementById("filesListContainer");
-    var breadcrumbEl = document.getElementById("filesBreadcrumb");
-    if (container) container.addEventListener("keydown", handleFolderNavKey);
-    if (breadcrumbEl) breadcrumbEl.addEventListener("keydown", handleFolderNavKey);
+    if (typeof document !== "undefined" && document.addEventListener) {
+      document.addEventListener("keydown", function (ev) {
+        if (!ev || !ev.altKey || ev.key !== "ArrowLeft" || !currentFolder) return;
+        var viewEl = document.getElementById("filesView");
+        if (!viewEl || (viewEl.classList && viewEl.classList.contains("hidden"))) return;
+        var active = document.activeElement;
+        var tag = active && active.tagName ? String(active.tagName).toUpperCase() : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        ev.preventDefault();
+        navigateToFolder(folderParent(currentFolder), { restoreFocus: true });
+      });
+    }
   });
 
   // Funcoes puras expostas para teste automatizado (sem side effects de DOM).
@@ -1211,6 +1464,8 @@
     setViewMode: setViewMode,
     normalizeViewMode: normalizeViewMode,
     readStoredViewMode: readStoredViewMode,
+    getSortMode: function () { return sortMode; },
+    normalizeSortMode: normalizeSortMode,
     getFolderIndex: function () { return folderIndex; },
     setFiles: function (list) { allFiles = Array.isArray(list) ? list : []; folderIndex = buildFolderTree(); currentFolder = ""; },
     // Simula um carregamento completo (usado pelos testes do pill/contadores).
@@ -1224,6 +1479,11 @@
       renderFiles();
     },
     renderFiles: renderFiles,
+    setProgressStateForTest: function (id, state) {
+      if (!state) delete progressStates[id];
+      else progressStates[id] = state;
+      updateProgressDom(id);
+    },
     // Snapshot somente-leitura do estado de progresso (para teste da poda).
     getProgressStates: function () {
       var copy = {};
