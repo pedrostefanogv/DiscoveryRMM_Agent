@@ -13,6 +13,8 @@
 //
 // Aceita as flags:
 //   --service                modo serviço explícito (auto-detectado pelo SCM também)
+//   --ensure-service-running watchdog rápido: verifica o estado no SCM e inicia
+//                            o serviço se estiver parado com StartType=Auto
 //   --remote-session-worker  modo worker de remote session (spawnado pelo
 //                            próprio serviço na sessão interativa — NUNCA
 //                            rodar o core nesses processos)
@@ -96,6 +98,14 @@ func main() {
 		return
 	}
 
+	// ── Watchdog do serviço (Task Scheduler: boot, logon, wake, 10m) ──
+	// Executa antes de memlimit.Apply / RunServiceMode para sair em poucos ms
+	// sem abrir SQLite nem inicializar o core quando o serviço já está rodando.
+	if hasStartupArg("--ensure-service-running") || hasStartupArg("/ensure-service-running") || hasStartupArg("-ensure-service-running") {
+		runEnsureServiceRunning()
+		return
+	}
+
 	// Teto suave de memória do runtime Go (default 192 MiB; override por
 	// DISCOVERY_MEMORY_LIMIT_MB, 0 desabilita). Só para o processo do SERVIÇO/
 	// core: os modos auxiliares acima (worker de sessão remota, dispatcher do
@@ -169,4 +179,18 @@ func runTpmVaultClear() {
 		os.Exit(1)
 	}
 	fmt.Println("cofre TPM apagado")
+}
+
+// runEnsureServiceRunning garante que o serviço DiscoveryAgent esteja em
+// execução quando configurado para início automático.
+func runEnsureServiceRunning() {
+	exePath, _ := os.Executable()
+	decision, err := platform.EnsureServiceRunning(appkg.ServiceName, exePath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ensure-service-running (%s): %v\n", decision, err)
+		os.Exit(1)
+	}
+	if decision == platform.WatchdogStartService {
+		log.Printf("[watchdog] serviço %s estava parado — start solicitado", appkg.ServiceName)
+	}
 }

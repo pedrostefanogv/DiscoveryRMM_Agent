@@ -26,6 +26,11 @@ type servicePreshutdownInfo struct {
 	dwPreshutdownTimeout uint32
 }
 
+// serviceFailureActionsFlag espelha SERVICE_FAILURE_ACTIONS_FLAG (winsvc.h).
+type serviceFailureActionsFlag struct {
+	fFailureActionsOnNonCrashFailures uint32
+}
+
 // PreshutdownTimeoutFor calcula o timeout (ms) do PRESHUTDOWN a partir do grace
 // em segundos, com margem de 5s para o serviço reportar STOPPED e limitado ao
 // teto clássico de 180s.
@@ -69,6 +74,13 @@ func ConfigureServiceLifecycle(name string, preshutdownTimeoutMs uint32) error {
 		if err := windows.ChangeServiceConfig2(h, windows.SERVICE_CONFIG_PRESHUTDOWN_INFO, (*byte)(unsafe.Pointer(&info))); err != nil {
 			return fmt.Errorf("ChangeServiceConfig2(PRESHUTDOWN=%dms): %w", preshutdownTimeoutMs, err)
 		}
+	}
+
+	// Habilita ações de recuperação também quando o serviço encerrar com erro
+	// não-crash (exit code != 0 sem exceção não tratada).
+	flag := serviceFailureActionsFlag{fFailureActionsOnNonCrashFailures: 1}
+	if err := windows.ChangeServiceConfig2(h, windows.SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, (*byte)(unsafe.Pointer(&flag))); err != nil {
+		return fmt.Errorf("ChangeServiceConfig2(FAILURE_ACTIONS_FLAG): %w", err)
 	}
 
 	// Reafirma start= auto sem tocar nos demais campos da configuração.

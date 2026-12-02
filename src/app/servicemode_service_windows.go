@@ -371,13 +371,14 @@ type discoveryService struct {
 	teardownOnce sync.Once
 }
 
-// RunServiceMode é o entrypoint do modo serviço chamado por main.go.
-// Detecta se o processo foi lançado pelo SCM (svc.IsWindowsService) ou com
-// --service manual; nunca inicializa a aplicação Wails.
-func RunServiceMode() {
-	// Logs unificados em logs.db — aberto antes de qualquer operação, para
-	// capturar falhas de início, e com o sink do slog registrado. Só cai para
-	// arquivo texto quando o banco não pode ser aberto.
+// postBootConfigDelay aguarda o SCM concluir a rajada inicial de boot antes
+// de atualizar a configuração do serviço e registrar a tarefa watchdog.
+const postBootConfigDelay = 10 * time.Second
+
+func initServiceLogging() {
+	// Logs unificados em logs.db — aberto em goroutine após reportar RUNNING
+	// ao SCM, evitando contenção de I/O no boot. Só cai para arquivo texto
+	// quando o banco não pode ser aberto.
 	if ensureProcessLogStore("service", "discovery-service") == nil {
 		if p := platform.ServiceLogFilePath(); p != "" {
 			if err := logger.SetFileOutput(p); err != nil {
@@ -391,31 +392,31 @@ func RunServiceMode() {
 	// acesso remoto ficava impossível. Agora caem em logs.db (ou no arquivo de
 	// fallback quando o banco não abre).
 	logger.RedirectStdLog(logger.LevelInfo)
-	log.Printf("[service] modo serviço iniciado (args=%v)", os.Args)
+}
 
-	grace := shutdownGraceSeconds()
-	log.Printf("[service] grace de encerramento: %ds (fonte=DISCOVERY_SHUTDOWN_GRACE_SECONDS)", grace)
-
-	// Auto-configura o serviço no SCM: PRESHUTDOWN timeout proporcional ao
-	// grace + start= auto. Best-effort: falha não impede o serviço de subir.
-	if err := platform.ConfigureServiceLifecycle(ServiceName, platform.PreshutdownTimeoutFor(grace)); err != nil {
-		log.Printf("[service] aviso: falha ao configurar ciclo de vida do serviço: %v", err)
-	}
-
+// RunServiceMode é o entrypoint do modo serviço chamado por main.go.
+// Detecta se o processo foi lançado pelo SCM (svc.IsWindowsService) ou com
+// --service manual; nunca inicializa a aplicação Wails.
+func RunServiceMode() {
 	inService, err := svc.IsWindowsService()
 	if err != nil {
+		initServiceLogging()
 		log.Printf("[service] falha ao detectar contexto SCM: %v — executando direto", err)
 		runServiceCore()
 		return
 	}
 	if !inService {
 		// --service manual fora do SCM: roda o core direto (útil para debug).
+		initServiceLogging()
 		log.Printf("[service] executando fora do SCM — rodando core direto (debug)")
 		runServiceCore()
 		return
 	}
 
+	// Conecta ao SCM imediatamente (StartServiceCtrlDispatcher) antes de abrir
+	// SQLite ou chamar OpenSCManager/schtasks, evitando timeout no boot.
 	if err := svc.Run(ServiceName, &discoveryService{}); err != nil {
+		initServiceLogging()
 		log.Printf("[service] svc.Run falhou: %v", err)
 	}
 }
@@ -443,24 +444,27 @@ func IsWindowsServiceProcess() bool {
 // serviceControlFlow.HandleControl — aqui fica só o loop de eventos do SCM.
 func (s *discoveryService) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	changes <- svc.Status{State: svc.StartPending}
-	log.Printf("[service] SCM Start recebido")
+
+	grace := shutdownGraceSeconds()
 
 	// Cria a App sem opções de UI (tray/janela). O runtimeFlags.ServiceMode
 	// faz startup() pular tudo acoplado à sessão do usuário.
 	app := NewApp(AppStartupOptions{ServiceMode: true})
 	s.app = app
 
-	// Roda o core em goroutine; o ctx interno da App controla o ciclo.
-	go func() {
-		_ = app.RunCore(context.Background())
-	}()
+	coreCtx, coreCancel := context.WithCancel(context.Background())
+	defer coreCancel()
 
-	flow := newServiceControlFlow(shutdownGraceSeconds(), realServiceControlClock(), serviceControlEffects{
+	done := make(chan struct{})
+	defer close(done)
+
+	flow := newServiceControlFlow(grace, realServiceControlClock(), serviceControlEffects{
 		Report:             func(status svc.Status) { changes <- status },
 		NoteSystemShutdown: noteSystemShutdown,
 		// teardown executa o encerramento do core exatamente uma vez.
 		Teardown: func(reason string) {
 			s.teardownOnce.Do(func() {
+				coreCancel()
 				log.Printf("[service] %s — encerrando core", reason)
 				app.ServiceShutdown()
 			})
@@ -469,8 +473,40 @@ func (s *discoveryService) Execute(_ []string, r <-chan svc.ChangeRequest, chang
 	})
 	defer flow.Close()
 
+	// Reporta RUNNING ao SCM imediatamente para não estourar o timeout de
+	// boot em máquinas lentas ou sob inspeção de antivírus.
 	changes <- svc.Status{State: svc.Running, Accepts: flow.CmdsAccepted()}
-	log.Printf("[service] core do agent em execução (SYSTEM)")
+
+	// Goroutine 1: inicializa logs e sobe o core do agent.
+	go func() {
+		initServiceLogging()
+		log.Printf("[service] modo serviço iniciado (args=%v)", os.Args)
+		log.Printf("[service] grace de encerramento: %ds (fonte=DISCOVERY_SHUTDOWN_GRACE_SECONDS)", grace)
+		log.Printf("[service] core do agent em execução (SYSTEM)")
+		_ = app.RunCore(coreCtx)
+	}()
+
+	// Goroutine 2: pós-boot — auto-configura SCM (preshutdown, failureflag,
+	// start=auto) e garante a tarefa watchdog no Task Scheduler após a rajada
+	// inicial do boot.
+	go func() {
+		timer := time.NewTimer(postBootConfigDelay)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return
+		case <-timer.C:
+		}
+
+		if err := platform.ConfigureServiceLifecycle(ServiceName, platform.PreshutdownTimeoutFor(grace)); err != nil {
+			log.Printf("[service] aviso: falha ao configurar ciclo de vida do serviço: %v", err)
+		}
+		if exePath, err := os.Executable(); err == nil && strings.TrimSpace(exePath) != "" {
+			if err := platform.EnsureServiceWatchdogTask(exePath, platform.DefaultWatchdogIntervalMinutes); err != nil {
+				log.Printf("[service] aviso: falha ao garantir tarefa watchdog: %v", err)
+			}
+		}
+	}()
 
 	for {
 		select {

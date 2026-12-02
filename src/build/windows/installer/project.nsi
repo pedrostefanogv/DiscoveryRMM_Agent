@@ -54,6 +54,7 @@ Unicode true
 !define LEGACY_PRODUCT_EXECUTABLE "discovery.exe"
 !define UNINST_KEY_NAME     "Discovery.RMM"
 !define DISCOVERY_UI_TASK_NAME "DiscoveryAgentUI"
+!define DISCOVERY_WATCHDOG_TASK_NAME "DiscoveryAgentWatchdog"
 !define DISCOVERY_SERVICE_NAME "DiscoveryAgent"
 !define DISCOVERY_FIREWALL_RULE_NAME "Discovery Agent Network Access"
 ; O core P2P (TransferServer + host libp2p) roda no SERVICO, nao na UI
@@ -798,6 +799,9 @@ Section
          # se ele ficar RUNNING; caso contrário restaura o binário anterior.
          Call VerifyAgentServiceHealth
 
+         # Registrar tarefa watchdog do serviço (boot, logon, wake, a cada 10 min)
+         Call RegisterServiceWatchdogTask
+
          # Registrar autostart da UI via Task Scheduler (At log on of any user)
          Call RegisterUIStartupTask
 
@@ -874,6 +878,9 @@ Section "uninstall"
 
    # Encerrar processo antes de limpar binarios
    Call un.UnregisterWindowsFirewallRule
+
+   # Remover task watchdog ANTES de parar o serviço para não reiniciar durante o uninstall.
+   Call un.UnregisterServiceWatchdogTask
 
    # Parar serviço ANTES do taskkill (ordem obrigatória, Fase 3/revisão —
    # sem sc stop o SCM reinicia o serviço em ~5s no meio do uninstall).
@@ -1338,6 +1345,10 @@ Function PrepareForInPlaceUpdate
    ${InstallerLog} "PrepareForInPlaceUpdate: iniciando"
    DetailPrint "Preparando atualizacao in-place (encerrando instancias em execucao)..."
 
+   ; Remover task watchdog ANTES de parar o serviço para não disparar durante o update.
+   ${InstallerLog} "Removendo tarefa watchdog (${DISCOVERY_WATCHDOG_TASK_NAME})..."
+   Call UnregisterServiceWatchdogTask
+
    ; ── Serviço Windows: parar ANTES do taskkill (ordem obrigatória,
    ; PLANO_AGENT_SERVICE_SYSTEM.md Fase 3/revisão). Sem `sc stop` antes,
    ; o SCM interpreta o taskkill como crash e as failure actions reiniciam
@@ -1600,6 +1611,102 @@ Function un.UnregisterUIStartupTask
    Delete "$SMSTARTUP\${INFO_PRODUCTNAME}.lnk"
 FunctionEnd
 
+Function RegisterServiceWatchdogTask
+   IfFileExists "$INSTDIR\${SERVICE_EXECUTABLE}" 0 watchdog_task_skip
+   DetailPrint "Registrando tarefa watchdog do servico (${DISCOVERY_WATCHDOG_TASK_NAME})"
+
+   CreateDirectory "$WINDIR\Temp\Discovery"
+   StrCpy $R9 "$WINDIR\Temp\Discovery\discovery_watchdog_task.xml"
+   ClearErrors
+   FileOpen $R8 "$R9" w
+   ${If} ${Errors}
+      ${InstallerLog} "Aviso: falha ao criar XML temporario da tarefa watchdog"
+      Return
+   ${EndIf}
+
+   FileWrite $R8 '<?xml version="1.0" encoding="UTF-8"?>$\r$\n'
+   FileWrite $R8 '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">$\r$\n'
+   FileWrite $R8 '  <RegistrationInfo>$\r$\n'
+   FileWrite $R8 '    <Description>Discovery Agent Service Watchdog - ensures DiscoveryAgent is running on boot, logon, wake, and every 10 minutes</Description>$\r$\n'
+   FileWrite $R8 '  </RegistrationInfo>$\r$\n'
+   FileWrite $R8 '  <Triggers>$\r$\n'
+   FileWrite $R8 '    <BootTrigger>$\r$\n'
+   FileWrite $R8 '      <Enabled>true</Enabled>$\r$\n'
+   FileWrite $R8 '      <Delay>PT1M</Delay>$\r$\n'
+   FileWrite $R8 '      <Repetition>$\r$\n'
+   FileWrite $R8 '        <Interval>PT10M</Interval>$\r$\n'
+   FileWrite $R8 '        <StopAtDurationEnd>false</StopAtDurationEnd>$\r$\n'
+   FileWrite $R8 '      </Repetition>$\r$\n'
+   FileWrite $R8 '    </BootTrigger>$\r$\n'
+   FileWrite $R8 '    <LogonTrigger>$\r$\n'
+   FileWrite $R8 '      <Enabled>true</Enabled>$\r$\n'
+   FileWrite $R8 '      <Delay>PT30S</Delay>$\r$\n'
+   FileWrite $R8 '    </LogonTrigger>$\r$\n'
+   FileWrite $R8 '    <EventTrigger>$\r$\n'
+   FileWrite $R8 '      <Enabled>true</Enabled>$\r$\n'
+   FileWrite $R8 '      <Delay>PT15S</Delay>$\r$\n'
+   FileWrite $R8 '      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name=&#39;Microsoft-Windows-Power-Troubleshooter&#39;] and EventID=1]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>$\r$\n'
+   FileWrite $R8 '    </EventTrigger>$\r$\n'
+   FileWrite $R8 '  </Triggers>$\r$\n'
+   FileWrite $R8 '  <Principals>$\r$\n'
+   FileWrite $R8 '    <Principal id="Author">$\r$\n'
+   FileWrite $R8 '      <UserId>S-1-5-18</UserId>$\r$\n'
+   FileWrite $R8 '      <RunLevel>HighestAvailable</RunLevel>$\r$\n'
+   FileWrite $R8 '    </Principal>$\r$\n'
+   FileWrite $R8 '  </Principals>$\r$\n'
+   FileWrite $R8 '  <Settings>$\r$\n'
+   FileWrite $R8 '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>$\r$\n'
+   FileWrite $R8 '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>$\r$\n'
+   FileWrite $R8 '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>$\r$\n'
+   FileWrite $R8 '    <AllowHardTerminate>true</AllowHardTerminate>$\r$\n'
+   FileWrite $R8 '    <StartWhenAvailable>true</StartWhenAvailable>$\r$\n'
+   FileWrite $R8 '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>$\r$\n'
+   FileWrite $R8 '    <AllowStartOnDemand>true</AllowStartOnDemand>$\r$\n'
+   FileWrite $R8 '    <Enabled>true</Enabled>$\r$\n'
+   FileWrite $R8 '    <Hidden>true</Hidden>$\r$\n'
+   FileWrite $R8 '    <RunOnlyIfIdle>false</RunOnlyIfIdle>$\r$\n'
+   FileWrite $R8 '    <WakeToRun>false</WakeToRun>$\r$\n'
+   FileWrite $R8 '    <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>$\r$\n'
+   FileWrite $R8 '    <Priority>7</Priority>$\r$\n'
+   FileWrite $R8 '  </Settings>$\r$\n'
+   FileWrite $R8 '  <Actions Context="Author">$\r$\n'
+   FileWrite $R8 '    <Exec>$\r$\n'
+   FileWrite $R8 '      <Command>$INSTDIR\${SERVICE_EXECUTABLE}</Command>$\r$\n'
+   FileWrite $R8 '      <Arguments>--ensure-service-running</Arguments>$\r$\n'
+   FileWrite $R8 '    </Exec>$\r$\n'
+   FileWrite $R8 '  </Actions>$\r$\n'
+   FileWrite $R8 '</Task>$\r$\n'
+   FileClose $R8
+
+   nsExec::ExecToLog /OEM '"$SYSDIR\schtasks.exe" /Create /TN "${DISCOVERY_WATCHDOG_TASK_NAME}" /XML "$R9" /F'
+   Pop $R0
+   Delete "$R9"
+   ${If} $R0 != 0
+      ${InstallerLog} "Aviso: schtasks /Create ${DISCOVERY_WATCHDOG_TASK_NAME} falhou (codigo $R0)"
+   ${EndIf}
+   watchdog_task_skip:
+FunctionEnd
+
+Function UnregisterServiceWatchdogTask
+   DetailPrint "Removendo tarefa watchdog (${DISCOVERY_WATCHDOG_TASK_NAME})"
+   nsExec::Exec '"$SYSDIR\schtasks.exe" /Query /TN "${DISCOVERY_WATCHDOG_TASK_NAME}"'
+   Pop $R0
+   ${If} $R0 == 0
+      nsExec::ExecToLog /OEM '"$SYSDIR\schtasks.exe" /Delete /TN "${DISCOVERY_WATCHDOG_TASK_NAME}" /F'
+      Pop $R0
+   ${EndIf}
+FunctionEnd
+
+Function un.UnregisterServiceWatchdogTask
+   DetailPrint "Removendo tarefa watchdog (${DISCOVERY_WATCHDOG_TASK_NAME})"
+   nsExec::Exec '"$SYSDIR\schtasks.exe" /Query /TN "${DISCOVERY_WATCHDOG_TASK_NAME}"'
+   Pop $R0
+   ${If} $R0 == 0
+      nsExec::ExecToLog /OEM '"$SYSDIR\schtasks.exe" /Delete /TN "${DISCOVERY_WATCHDOG_TASK_NAME}" /F'
+      Pop $R0
+   ${EndIf}
+FunctionEnd
+
 # ── Windows Service (PLANO_AGENT_SERVICE_SYSTEM.md, Fase 3) ────────────────
 
 # StopAndWaitAgentService: para o serviço (desarma failure recovery do SCM)
@@ -1679,6 +1786,8 @@ Function RegisterAgentService
 
    # Recuperação de falha: crash → restart em 5s (3 vezes, reset diário).
    nsExec::ExecToLog /OEM '"$SYSDIR\sc.exe" failure ${DISCOVERY_SERVICE_NAME} reset= 86400 actions= restart/5000/restart/5000/restart/5000'
+   Pop $R0
+   nsExec::ExecToLog /OEM '"$SYSDIR\sc.exe" failureflag ${DISCOVERY_SERVICE_NAME} 1'
    Pop $R0
 
    nsExec::ExecToLog /OEM '"$SYSDIR\sc.exe" description ${DISCOVERY_SERVICE_NAME} "Discovery Agent core service (NATS, inventory, automation, P2P)"'
@@ -1809,6 +1918,8 @@ Function RollbackAgentServiceUpdate
    rollback_create_done:
    # Preserva as failure actions (crash → restart em 5s, 3 vezes, reset diário).
    nsExec::ExecToLog /OEM '"$SYSDIR\sc.exe" failure ${DISCOVERY_SERVICE_NAME} reset= 86400 actions= restart/5000/restart/5000/restart/5000'
+   Pop $R0
+   nsExec::ExecToLog /OEM '"$SYSDIR\sc.exe" failureflag ${DISCOVERY_SERVICE_NAME} 1'
    Pop $R0
    nsExec::ExecToLog /OEM '"$SYSDIR\sc.exe" description ${DISCOVERY_SERVICE_NAME} "Discovery Agent core service (NATS, inventory, automation, P2P)"'
    Pop $R0
