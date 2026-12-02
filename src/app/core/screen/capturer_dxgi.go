@@ -528,8 +528,16 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 	// rectsFrame nil — o chamador trata como "frame completo", que é seguro.
 	c.captureDirtyRectsLocked(&fi)
 
-	// CopyResource: GPU → staging
-	comCall(c.d3dContext, slotCtxCopyResource, uintptr(c.stagingTex), uintptr(res))
+	// CopyResource exige ID3D11Resource/ID3D11Texture2D, não IDXGIResource:
+	// sem QueryInterface o D3D11 descarta a cópia em silêncio e a staging fica preta.
+	var desktopTex unsafe.Pointer
+	hr, _, _ = comCall(res, slotQueryInterface, uintptr(unsafe.Pointer(&IID_ID3D11Texture2D)), uintptr(unsafe.Pointer(&desktopTex)))
+	if hr != 0 || desktopTex == nil {
+		c.releaseLocked()
+		return nil, fmt.Errorf("QI ID3D11Texture2D: HRESULT 0x%X", uint64(hr))
+	}
+	comCall(c.d3dContext, slotCtxCopyResource, uintptr(c.stagingTex), uintptr(desktopTex))
+	comRelease(desktopTex)
 
 	// Map: staging → CPU
 	var mapped d3d11MappedSubresource
