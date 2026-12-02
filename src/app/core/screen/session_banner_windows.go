@@ -94,7 +94,7 @@ const (
 	bannerFontPx    = 16
 	bannerSubFontPx = 13
 	bannerTimerID   = 1
-	bannerRefreshMS = 1000
+	bannerRefreshMS = 5000
 	// bannerAlpha: cartão levemente translúcido sem perder contraste.
 	bannerAlpha = 242
 )
@@ -541,7 +541,6 @@ func bannerWndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 		// propósito — chamar SetWindowPos durante a pintura é efeito colateral
 		// dentro do desenho.
 		reafirmarBannerTopmost(hwnd, bannerTopmostMotivoReafirmacao)
-		winui.Invalidate(hwnd)
 		return 0
 	case winui.MsgSettingChange:
 		// O usuário trocou tema/accent com a sessão aberta: relê e repinta.
@@ -807,15 +806,13 @@ func (b *SessionBanner) primaryText() string {
 	return text
 }
 
-// secondaryText mostra o tempo decorrido e, quando a política permite, como
-// encerrar a sessão — com a mesma instrução que o usuário encontra na bandeja.
+// secondaryText exibe uma mensagem estática de sessão ativa ou, quando a
+// política permite, como encerrar a sessão pela bandeja do sistema.
 func (b *SessionBanner) secondaryText() string {
-	elapsed := time.Since(b.start)
-	clock := fmt.Sprintf("%02d:%02d", int(elapsed.Minutes()), int(elapsed.Seconds())%60)
 	if !b.allow {
-		return "Conectado há " + clock
+		return "Sessão de suporte remoto ativa"
 	}
-	return clock + "  ·  Para encerrar, clique no ícone do agente na bandeja do sistema"
+	return "Para encerrar, clique no ícone do agente na bandeja do sistema"
 }
 
 // paint desenha o cartão inteiro no DC (memória quando disponível). Todas as

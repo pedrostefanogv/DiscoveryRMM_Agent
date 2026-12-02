@@ -237,10 +237,10 @@ func TestBannerTextosNaoDuplicamOperador(t *testing.T) {
 	if strings.Contains(secondary, "Pedro") {
 		t.Fatalf("operador duplicado no banner: %q", secondary)
 	}
-	if !strings.HasPrefix(secondary, "01:0") {
-		t.Fatalf("tempo decorrido ausente: %q", secondary)
+	if strings.Contains(secondary, "01:0") {
+		t.Fatalf("relógio por segundo não deveria existir no banner estático: %q", secondary)
 	}
-	if !strings.Contains(secondary, "Para encerrar, clique no ícone do agente na bandeja do sistema") {
+	if secondary != "Para encerrar, clique no ícone do agente na bandeja do sistema" {
 		t.Fatalf("dica de desconexão ausente/incorreta: %q", secondary)
 	}
 
@@ -252,10 +252,10 @@ func TestBannerTextosNaoDuplicamOperador(t *testing.T) {
 	if got := semNome.secondaryText(); strings.Contains(got, "Ana") {
 		t.Fatalf("operador não deveria repetir na linha de baixo: %q", got)
 	}
-	// Sem permissão de desconectar, não anuncia o ícone da bandeja.
+	// Sem permissão de desconectar, exibe mensagem estática sem anunciar a bandeja.
 	semDesconexao := &SessionBanner{start: time.Now(), allow: false}
 	if got := semDesconexao.secondaryText(); strings.Contains(got, "bandeja") ||
-		!strings.HasPrefix(got, "Conectado há ") {
+		got != "Sessão de suporte remoto ativa" {
 		t.Fatalf("estado sem allowDisconnect inesperado: %q", got)
 	}
 }
