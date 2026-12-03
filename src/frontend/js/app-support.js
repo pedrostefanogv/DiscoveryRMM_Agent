@@ -528,6 +528,94 @@ function showSupportDetail() {
   if (supportStatusBarEl) supportStatusBarEl.classList.add("hidden");
 }
 
+function clearNewTicketKbSuggestions() {
+  var box = document.getElementById('newTicketKbSuggestions');
+  if (!box) return;
+  box.innerHTML = '';
+  box.classList.add('hidden');
+}
+
+var newTicketKbDebounceTimer = null;
+var newTicketKbLoadingPromise = null;
+
+function renderNewTicketKbSuggestions(articles) {
+  var box = document.getElementById('newTicketKbSuggestions');
+  if (!box) return;
+  if (!Array.isArray(articles) || articles.length === 0) {
+    clearNewTicketKbSuggestions();
+    return;
+  }
+  box.innerHTML = '';
+  var header = document.createElement('div');
+  header.style.cssText = 'font-size:11px;font-weight:600;color:var(--text-muted);margin-bottom:6px;';
+  header.textContent = 'Artigos que podem ajudar:';
+  box.appendChild(header);
+
+  articles.slice(0, 3).forEach(function (article) {
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.style.cssText = 'display:block;width:100%;text-align:left;padding:5px 8px;margin-bottom:4px;border-radius:6px;border:1px solid var(--border,rgba(255,255,255,0.08));background:transparent;color:var(--text-primary,inherit);font-size:12px;cursor:pointer;';
+    btn.textContent = article.title || 'Artigo da Base de Conhecimento';
+    btn.addEventListener('click', function () {
+      var kbTab = document.getElementById('tabKnowledge');
+      if (kbTab) kbTab.click();
+      if (typeof openKnowledgeArticleById === 'function' && article.id) {
+        openKnowledgeArticleById(article.id);
+      }
+    });
+    box.appendChild(btn);
+  });
+  box.classList.remove('hidden');
+}
+
+function scheduleNewTicketKbSuggestions(rawQuery) {
+  if (newTicketKbDebounceTimer) {
+    clearTimeout(newTicketKbDebounceTimer);
+    newTicketKbDebounceTimer = null;
+  }
+  var query = String(rawQuery || '').trim();
+  if (query.length < 3) {
+    clearNewTicketKbSuggestions();
+    return;
+  }
+  newTicketKbDebounceTimer = setTimeout(async function () {
+    try {
+      if (typeof knowledgeArticles !== 'undefined' && Array.isArray(knowledgeArticles) && knowledgeArticles.length === 0 && typeof loadKnowledgeBase === 'function') {
+        if (!newTicketKbLoadingPromise) {
+          newTicketKbLoadingPromise = Promise.resolve(loadKnowledgeBase()).finally(function () {
+            newTicketKbLoadingPromise = null;
+          });
+        }
+        await newTicketKbLoadingPromise;
+      }
+      if (typeof filterKnowledgeArticles === 'function') {
+        var matches = filterKnowledgeArticles(query);
+        renderNewTicketKbSuggestions(matches);
+      }
+    } catch (e) {
+      // Silencioso: sugestao de KB e opcional
+    }
+  }, 300);
+}
+
+function updateSupportTabBadge(tickets) {
+  var badge = document.getElementById('tabSupportBadge');
+  if (!badge) return;
+  var list = Array.isArray(tickets) ? tickets : [];
+  var openCount = list.filter(function (t) {
+    if (!t) return false;
+    var st = String(t.status || t.workflowStateName || '').toLowerCase();
+    return !t.closedAt && st !== 'closed' && st !== 'fechado' && st !== 'resolved' && st !== 'resolvido' && st !== 'cancelled' && st !== 'cancelado';
+  }).length;
+  if (openCount > 0) {
+    badge.textContent = openCount > 99 ? '99+' : String(openCount);
+    badge.classList.remove('hidden');
+  } else {
+    badge.textContent = '';
+    badge.classList.add('hidden');
+  }
+}
+
 function showNewTicketForm() {
   if (supportListViewEl) supportListViewEl.classList.add("hidden");
   if (supportDetailViewEl) supportDetailViewEl.classList.add("hidden");
@@ -535,6 +623,7 @@ function showNewTicketForm() {
   // O cabecalho unificado (busca/filtros/acoes) nao faz sentido no formulario.
   if (supportStatusBarEl) supportStatusBarEl.classList.add("hidden");
   hideTicketFormStatus();
+  clearNewTicketKbSuggestions();
   // Reabrir o formulario comeca limpo: o departamento e escolhido de novo e e
   // ele que libera os demais campos (modelo/campos do servidor/descricao).
   var departmentSelect = document.getElementById('ticketDepartment');
@@ -1787,6 +1876,33 @@ function initSupport() {
   closeTicketStarsWidget = attachStarsWidget(closeTicketStarsEl, clearRatingBtnEl);
   ratingStarsWidget = attachStarsWidget(ratingStarsEl, clearRatingPanelBtnEl);
 
+  var ticketTitleInputEl = document.getElementById('ticketTitle');
+  if (ticketTitleInputEl) {
+    ticketTitleInputEl.addEventListener('input', function () {
+      scheduleNewTicketKbSuggestions(ticketTitleInputEl.value);
+    });
+  }
+
+  if (window.wails && typeof window.wails.on === 'function') {
+    window.wails.on('support:open_new_ticket', function () {
+      var tabBtn = document.getElementById('tabSupport');
+      if (tabBtn) tabBtn.click();
+      showNewTicketForm();
+    });
+    window.wails.on('support:open_ticket', async function (payload) {
+      var tabBtn = document.getElementById('tabSupport');
+      if (tabBtn) tabBtn.click();
+      var ticketId = payload && payload.ticketId ? String(payload.ticketId) : '';
+      await loadSupportTickets({ keepView: Boolean(ticketId) });
+      if (ticketId && typeof openTicketFromCard === 'function') {
+        openTicketFromCard(ticketId);
+      }
+    });
+    window.wails.on('support:ticket_updated', function () {
+      loadSupportTickets({ keepView: true });
+    });
+  }
+
   supportFormEl.addEventListener('submit', async function (e) {
     e.preventDefault();
     var title = document.getElementById('ticketTitle') ? document.getElementById('ticketTitle').value.trim() : '';
@@ -1855,6 +1971,18 @@ function initSupport() {
     showTicketFormStatus(translate('support.submittingTicket'), false);
 
     try {
+      var attachDiagEl = document.getElementById('attachDiagnosticCheckbox');
+      var api = appApi();
+      if (attachDiagEl && attachDiagEl.checked && api && typeof api.GetMachineDiagnosticSnapshot === 'function') {
+        try {
+          var diagMarkdown = await api.GetMachineDiagnosticSnapshot();
+          if (diagMarkdown && String(diagMarkdown).trim()) {
+            description = description + '\n\n---\n' + String(diagMarkdown).trim();
+          }
+        } catch (diagErr) {
+          // Falha no snapshot nao deve impedir a abertura do chamado
+        }
+      }
       var payload = { title: title, description: description, departmentId: departmentId };
       if (category) payload.category = category;
       if (Number.isFinite(priority) && priority > 0) payload.priority = priority;
@@ -1863,7 +1991,7 @@ function initSupport() {
         payload.templateId = templateId;
         if (Object.keys(templateExtra.templateAnswers).length) payload.templateAnswers = templateExtra.templateAnswers;
       }
-      var createdTicket = await appApi().CreateSupportTicket(payload);
+      var createdTicket = await api.CreateSupportTicket(payload);
       // Anexos escolhidos na abertura sobem AGORA, para o chamado que acabou de
       // ser criado (a API de anexos exige um ticketId existente).
       if (newTicketAttachments.length && createdTicket && createdTicket.id) {
@@ -2163,6 +2291,7 @@ async function loadSupportTickets(opts) {
     try { states = await ensureWorkflowStates(false); } catch (e) { states = []; }
     renderTicketFilterControls(states);
     renderSupportTicketList(supportTicketsAll);
+    updateSupportTabBadge(supportTicketsAll);
   } catch (err) {
     supportTicketsAll = [];
     supportTicketsById = {};

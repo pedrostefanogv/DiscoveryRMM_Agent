@@ -188,6 +188,12 @@ func (a *App) handleIPCRequest(ctx context.Context, payload map[string]any) map[
 		return a.ipcRPCSupportTicketAttachmentsAll(payload)
 	case "support:ticket_attachment_save":
 		return a.ipcRPCSupportTicketAttachmentSave(payload)
+	case "support:machine_diagnostic":
+		md, err := a.GetMachineDiagnosticSnapshot()
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		return map[string]any{"ok": true, "data": map[string]any{"markdown": md}}
 	case "support:comment_attachment_save":
 		return a.ipcRPCSupportCommentAttachmentSave(payload)
 	case "support:comment_add":

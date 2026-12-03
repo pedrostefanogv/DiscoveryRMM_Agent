@@ -614,6 +614,12 @@ func (a *App) startIPCClient() {
 						a.maybeNotifySupportChatMessage(state)
 					}
 				}
+				if name == "support:ticket_updated" && msg.Payload != nil {
+					title, _ := msg.Payload["title"].(string)
+					message, _ := msg.Payload["message"].(string)
+					ticketID, _ := msg.Payload["ticketId"].(string)
+					a.sendTicketNativeToast(title, message, ticketID)
+				}
 				// Link REAL do canal publicado pelo SERVIÇO (o NATS não é
 				// desta processo). A UI guarda o valor e o repassa à janela
 				// do chat no evento supportchat:state — antes ela dizia "sem

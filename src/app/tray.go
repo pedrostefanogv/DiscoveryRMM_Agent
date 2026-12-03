@@ -134,6 +134,13 @@ func (a *App) startTray() {
 		})
 	})
 
+	menu.Add("Abrir Chamado").OnClick(func(_ *uiContext) {
+		a.safeTrayAction("tray-menu-new-ticket", func() {
+			a.ShowMainWindow()
+			a.EmitEvent("support:open_new_ticket")
+		})
+	})
+
 	// Debug-only: "Abrir no navegador" menu item.
 	// Only shown when the debug HTTP server is running.
 	if a.RuntimeFlags.DebugMode && a.GetDebugHTTPPort() > 0 {

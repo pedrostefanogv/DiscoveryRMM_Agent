@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"discovery/app/core/mcp"
+	"discovery/app/core/models"
 	appsupport "discovery/app/support"
 )
 
@@ -723,4 +724,137 @@ func (a *App) GetKnowledgeImageDataUrl(attachmentID string) (string, error) {
 		return "", err
 	}
 	return res.DataURL, nil
+}
+
+// GetMachineDiagnosticSnapshot gera um resumo Markdown sanitizado do sistema
+// operacional, conectividade, hardware, discos e interfaces de rede ativas para
+// anexar ao abrir um chamado de suporte.
+func (a *App) GetMachineDiagnosticSnapshot() (string, error) {
+	if a == nil {
+		return "", fmt.Errorf("app indisponível")
+	}
+	type payload struct {
+		Markdown string `json:"markdown"`
+	}
+	res, err := supportReadOrLocal(a, "support:machine_diagnostic", nil, func() (payload, error) {
+		status := a.GetStatusOverview()
+		var invPtr *models.InventoryReport
+		if inv, ok := a.InvCache.Get(); ok {
+			invCopy := inv
+			invPtr = &invCopy
+		}
+		return payload{Markdown: buildMachineDiagnosticMarkdown(status, invPtr)}, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return res.Markdown, nil
+}
+
+func buildMachineDiagnosticMarkdown(status StatusOverview, inv *models.InventoryReport) string {
+	var b strings.Builder
+	b.WriteString("### Diagnóstico Automático da Máquina\n")
+	if host := strings.TrimSpace(status.Hostname); host != "" {
+		fmt.Fprintf(&b, "- **Host:** %s\n", host)
+	}
+	osParts := make([]string, 0, 3)
+	for _, p := range []string{status.OSName, status.OSEdition, status.OSDisplayVersion} {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			osParts = append(osParts, trimmed)
+		}
+	}
+	if len(osParts) == 0 && strings.TrimSpace(status.OSVersion) != "" {
+		osParts = append(osParts, strings.TrimSpace(status.OSVersion))
+	}
+	if len(osParts) > 0 {
+		fmt.Fprintf(&b, "- **SO:** %s\n", strings.Join(osParts, " "))
+	}
+	if ver := strings.TrimSpace(status.AppVersion); ver != "" {
+		fmt.Fprintf(&b, "- **Agente:** %s\n", ver)
+	}
+	connState := "Offline"
+	if status.Connected {
+		connState = "Online"
+	}
+	if connType := strings.TrimSpace(status.ConnectionType); connType != "" {
+		fmt.Fprintf(&b, "- **Conexão:** %s (%s)\n", connState, connType)
+	} else {
+		fmt.Fprintf(&b, "- **Conexão:** %s\n", connState)
+	}
+
+	if inv == nil {
+		return strings.TrimSpace(b.String())
+	}
+
+	if cpu := strings.TrimSpace(inv.Hardware.CPU); cpu != "" {
+		if inv.Hardware.LogicalCores > 0 {
+			fmt.Fprintf(&b, "- **CPU:** %s (%d núcleos lógicos)\n", cpu, inv.Hardware.LogicalCores)
+		} else {
+			fmt.Fprintf(&b, "- **CPU:** %s\n", cpu)
+		}
+	}
+	if inv.Hardware.MemoryGB > 0 {
+		fmt.Fprintf(&b, "- **RAM:** %.1f GB\n", inv.Hardware.MemoryGB)
+	}
+
+	disks := inv.Volumes
+	if len(disks) == 0 {
+		disks = inv.Disks
+	}
+	if len(disks) > 0 {
+		b.WriteString("- **Discos:**\n")
+		count := 0
+		for _, d := range disks {
+			if d.SizeGB <= 0 {
+				continue
+			}
+			name := strings.TrimSpace(d.Device)
+			if name == "" {
+				name = strings.TrimSpace(d.Label)
+			}
+			if name == "" {
+				name = "Volume"
+			}
+			if d.FreeKnown {
+				fmt.Fprintf(&b, "  - %s: %.1f GB livres de %.1f GB\n", name, d.FreeGB, d.SizeGB)
+			} else {
+				fmt.Fprintf(&b, "  - %s: %.1f GB totais\n", name, d.SizeGB)
+			}
+			count++
+			if count >= 6 {
+				break
+			}
+		}
+	}
+
+	var netLines []string
+	for _, n := range inv.Networks {
+		if !n.Enabled {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(n.IPv4), "127.") {
+			continue
+		}
+		name := strings.TrimSpace(n.FriendlyName)
+		if name == "" {
+			name = strings.TrimSpace(n.Interface)
+		}
+		if name == "" {
+			continue
+		}
+		statusLabel := strings.TrimSpace(n.ConnectionStatus)
+		if statusLabel != "" {
+			netLines = append(netLines, fmt.Sprintf("%s (%s)", name, statusLabel))
+		} else {
+			netLines = append(netLines, name)
+		}
+		if len(netLines) >= 4 {
+			break
+		}
+	}
+	if len(netLines) > 0 {
+		fmt.Fprintf(&b, "- **Rede:** %s\n", strings.Join(netLines, ", "))
+	}
+
+	return strings.TrimSpace(b.String())
 }

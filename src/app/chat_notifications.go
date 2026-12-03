@@ -128,6 +128,18 @@ func (a *App) SetNativeNotifications(ns uiNotifications) {
 			a.openSupportChatFromNotification()
 			return
 		}
+		// Clique no toast de atualização de chamado: abre a janela e navega para o chamado.
+		if result.Response.ID == ticketNotificationID || strings.HasPrefix(result.Response.ID, ticketNotificationIDPrefix) {
+			ticketID := strings.TrimPrefix(result.Response.ID, ticketNotificationIDPrefix)
+			if ticketID == ticketNotificationID {
+				ticketID = ""
+			}
+			a.ShowMainWindow()
+			a.EmitEvent("support:open_ticket", map[string]any{
+				"ticketId": ticketID,
+			})
+			return
+		}
 		// Clique no toast nativo de uma automation task ("Toast nativo do app"):
 		// traz a janela do agent para a frente (o detalhe fica na tarefa/historico).
 		if strings.HasPrefix(result.Response.ID, "automation-") {
