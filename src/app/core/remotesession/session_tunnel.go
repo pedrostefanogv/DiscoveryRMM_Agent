@@ -373,7 +373,18 @@ func (t *SessionTunnel) handleOpen(ctx context.Context, ctrl *TunnelControlMsg) 
 		}
 		// Pre-valida literais / allowlist antes de registrar o stream; a validacao
 		// completa (incluindo DNS unico anti-TOCTOU) tambem ocorre em DialAllowed.
-		if t.cfg.Allowlist == nil || t.cfg.Allowlist.IsEmpty() {
+		//
+		// A condicao de bloqueio considera o GATE, nao apenas a lista: no modo
+		// "liberado geral" (enabled=false) a allowlist chega de proposito VAZIA e
+		// mesmo assim todo destino roteavel e permitido (validateIP retorna nil
+		// antes de olhar os prefixos). Testar IsEmpty() sozinho bloqueava TUDO
+		// nesse modo — exatamente o "acesso bloqueado pela allowlist: <host>:<porta>"
+		// que aparecia no painel do Router mesmo com a tela em "Liberar acesso geral".
+		//
+		// Fail-closed preservado: sem allowlist, ou com o gate ATIVO e a lista
+		// vazia, continua bloqueando.
+		if t.cfg.Allowlist == nil ||
+			(!t.cfg.Allowlist.GateDisabled() && t.cfg.Allowlist.IsEmpty()) {
 			t.sendError(sid, "allowlist_denied", fmt.Sprintf("acesso bloqueado pela allowlist: %s:%d", targetHost, targetPort))
 			t.sendControl(TunnelControlMsg{StreamID: sid, Op: "close"})
 			return

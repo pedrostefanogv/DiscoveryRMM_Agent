@@ -180,10 +180,32 @@ func (a *Allowlist) AllowRDPEndpoint(port int) error {
 }
 
 // IsEmpty retorna true se nao ha CIDRs, portas ou endpoints explicitos configurados.
+//
+// ATENCAO: isto descreve apenas a LISTA, nao a POLITICA. Com o gate desligado
+// (SetEnabled(false) = "liberado geral"), a lista pode estar vazia de proposito
+// e mesmo assim todo destino ser permitido — ver validateIP, que retorna nil
+// antes de checar os prefixos quando !enabled.
+//
+// Por isso NAO use IsEmpty() como decisao de bloqueio em runtime: quem quiser
+// saber se um destino passa deve chamar IsAllowed/ResolveAndValidate. Usar
+// IsEmpty() como portao bloqueia TUDO no modo "liberado geral", porque o gate
+// desligado nunca chega a ser consultado. Ver GateDisabled().
 func (a *Allowlist) IsEmpty() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return len(a.prefixes) == 0 && len(a.ports) == 0 && len(a.explicitEndpoints) == 0
+}
+
+// GateDisabled informa se o gate de CIDR/porta esta DESLIGADO por politica
+// ("liberado geral"). Nesse modo a lista vazia e esperada e NAO significa
+// bloqueio: as protecoes SSRF incondicionais continuam valendo em validateIP.
+//
+// Existe para os chamadores que precisam decidir "posso tentar este destino?"
+// antes de discar, sem reimplementar a regra do gate.
+func (a *Allowlist) GateDisabled() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return !a.enabled
 }
 
 // isUnconditionalSSRF bloqueia enderecos que nunca devem ser alcancados via proxy/tunel,
