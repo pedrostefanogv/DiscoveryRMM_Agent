@@ -4870,6 +4870,44 @@ function initChat() {
   if (typeof initScreenshotCapture === "function") {
     initScreenshotCapture();
   }
+  var chatRecordBtn = document.getElementById("chatRecordBtn");
+  if (chatRecordBtn) {
+    chatRecordBtn.addEventListener("click", function () {
+      var api = appApi();
+      if (!api || typeof api.StartScreenRecording !== "function") {
+        if (typeof showToast === "function") showToast("Gravação de tela indisponível nesta versão.", "error");
+        return;
+      }
+      api.StartScreenRecording("chat", 120).catch(function (err) {
+        if (typeof showToast === "function") {
+          showToast(err && err.message ? err.message : "Falha ao iniciar gravação.", "error");
+        }
+      });
+    });
+  }
+  if (window.wails && typeof window.wails.on === "function") {
+    window.wails.on("recording:completed", function (data) {
+      if (!data || data.destination !== "chat") return;
+      var keyframes = Array.isArray(data.keyframes) ? data.keyframes : [];
+      if (keyframes.length > 0 && typeof screenshotPushAttachment === "function") {
+        keyframes.forEach(function (kf, idx) {
+          if (kf && kf.dataBase64) {
+            screenshotPushAttachment("data:" + (kf.mimeType || "image/jpeg") + ";base64," + kf.dataBase64, "rec-" + (idx + 1), 0);
+          }
+        });
+      } else if (data.dataBase64 && typeof screenshotPushAttachment === "function") {
+        screenshotPushAttachment("data:" + (data.mimeType || "image/gif") + ";base64," + data.dataBase64, "gravacao", 0);
+      }
+      if (typeof showToast === "function") {
+        var countMsg = keyframes.length > 0 ? " (" + keyframes.length + " keyframes para a IA)" : "";
+        showToast("Gravação anexada ao chat" + countMsg, "success");
+      }
+    });
+    window.wails.on("recording:error", function (data) {
+      if (!data || data.destination !== "chat") return;
+      if (typeof showToast === "function") showToast(data.error || "Erro ao gravar a tela.", "error");
+    });
+  }
   var attachBtn = document.getElementById("chatAttachBtn");
   var fileInput = document.getElementById("chatFileInput");
   if (attachBtn && fileInput) {

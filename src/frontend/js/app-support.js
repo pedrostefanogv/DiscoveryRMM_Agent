@@ -2077,6 +2077,12 @@ function initSupport() {
   if (commentScreenshotBtnEl) {
     commentScreenshotBtnEl.addEventListener('click', requestCommentScreenshot);
   }
+  var commentRecordBtnEl = document.getElementById('commentRecordBtn');
+  if (commentRecordBtnEl) {
+    commentRecordBtnEl.addEventListener('click', function () {
+      requestSupportScreenRecording('comment');
+    });
+  }
   // Abertura de chamado: mesmos recursos de anexo/print do comentario.
   if (newTicketAttachBtnEl && newTicketFileInputEl) {
     newTicketAttachBtnEl.addEventListener('click', function () { newTicketFileInputEl.click(); });
@@ -2087,6 +2093,12 @@ function initSupport() {
   }
   if (newTicketScreenshotBtnEl) {
     newTicketScreenshotBtnEl.addEventListener('click', requestNewTicketScreenshot);
+  }
+  var newTicketRecordBtnEl = document.getElementById('newTicketRecordBtn');
+  if (newTicketRecordBtnEl) {
+    newTicketRecordBtnEl.addEventListener('click', function () {
+      requestSupportScreenRecording('new-ticket');
+    });
   }
   var ticketDescriptionPasteEl = document.getElementById('ticketDescription');
   if (ticketDescriptionPasteEl) {
@@ -3090,6 +3102,42 @@ function requestCommentScreenshot() {
   }
   openScreenshotCapture({ ticketComment: true });
 }
+
+function requestSupportScreenRecording(destination) {
+  var api = appApi();
+  if (!api || typeof api.StartScreenRecording !== 'function') {
+    showToast('Gravação de tela indisponível nesta versão.', 'error');
+    return;
+  }
+  api.StartScreenRecording(destination, 120).catch(function (err) {
+    var msg = err && err.message ? err.message : String(err || 'Falha ao iniciar gravação.');
+    showToast(msg, 'error');
+  });
+}
+
+(function bindSupportScreenRecordingEvents() {
+  if (!window.wails || typeof window.wails.on !== 'function') return;
+  window.wails.on('recording:completed', async function (data) {
+    if (!data || !data.dataBase64) return;
+    if (data.destination !== 'new-ticket' && data.destination !== 'comment') return;
+    await ensureTicketAttachmentSettings();
+    var fileName = data.fileName || ('gravacao-' + Date.now() + '.gif');
+    var mimeType = data.mimeType || 'image/gif';
+    if (data.destination === 'new-ticket') {
+      enqueueNewTicketAttachment(fileName, mimeType, data.dataBase64);
+    } else if (data.destination === 'comment') {
+      enqueueCommentAttachment(fileName, mimeType, data.dataBase64);
+    }
+    var suffix = data.stoppedByLimit
+      ? (data.limitReason === 'size' ? ' (limite de tamanho atingido)' : ' (limite de 2 min atingido)')
+      : '';
+    showToast('Gravação anexada: ' + fileName + suffix, 'success');
+  });
+  window.wails.on('recording:error', function (data) {
+    if (!data || (data.destination !== 'new-ticket' && data.destination !== 'comment')) return;
+    showToast(data.error || 'Erro ao gravar a tela.', 'error');
+  });
+})();
 
 async function submitTicketComment() {
   if (!currentTicketId || !commentInputEl || !submitCommentBtnEl) return;

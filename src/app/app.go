@@ -257,6 +257,16 @@ type App struct {
 	screenshotPolicy     screenshot.Policy
 	screenshotLimiter    *screenshot.CaptureLimiter
 
+	// ── Gravação curta de tela (GIF animado + HUD flutuante arrastável) ──
+	screenRecMu        sync.Mutex
+	screenRecActive    bool
+	screenRecCancelled bool
+	screenRecCancel    context.CancelFunc
+	screenRecDest      string
+	screenRecMaxSec    int
+	screenRecStartedAt time.Time
+	screenRecHudWin    uiWindow
+
 	// toolsRegistration guarda o timestamp do último registro bem-sucedido de tools.
 	// Usado para re-registrar se o cache do servidor expirou (TTL 5min por padrão no servidor).
 	toolsRegistrationMu   sync.RWMutex
