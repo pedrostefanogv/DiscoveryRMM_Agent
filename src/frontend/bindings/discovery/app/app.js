@@ -282,6 +282,14 @@ export function CancelAgentFileDownload(fileID) {
 }
 
 /**
+ * CancelScreenRecording descarta a gravação atual sem anexar nada.
+ * @returns {$CancellablePromise<void>}
+ */
+export function CancelScreenRecording() {
+    return $Call.ByID(1514301351);
+}
+
+/**
  * CancelScreenshotOverlay cancela a seleção e restaura a janela.
  * @param {string} sessionID
  * @returns {$CancellablePromise<void>}
@@ -1097,6 +1105,16 @@ export function GetMCPRegistry() {
 }
 
 /**
+ * GetMachineDiagnosticSnapshot gera um resumo Markdown sanitizado do sistema
+ * operacional, conectividade, hardware, discos e interfaces de rede ativas para
+ * anexar ao abrir um chamado de suporte.
+ * @returns {$CancellablePromise<string>}
+ */
+export function GetMachineDiagnosticSnapshot() {
+    return $Call.ByID(3585933376);
+}
+
+/**
  * GetNotificationDebugState devolve o estado do backend de notificações.
  * @returns {$CancellablePromise<$models.NotificationDebugState>}
  */
@@ -1357,6 +1375,16 @@ export function GetRuntimeFlags() {
 export function GetRuntimeMemory() {
     return $Call.ByID(4102407577).then(/** @type {($result: any) => any} */(($result) => {
         return $$createType58($result);
+    }));
+}
+
+/**
+ * GetScreenRecordingState permite que a barra HUD sincronize o contador ao abrir.
+ * @returns {$CancellablePromise<{ [_ in string]?: any }>}
+ */
+export function GetScreenRecordingState() {
+    return $Call.ByID(2183444970).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType0($result);
     }));
 }
 
@@ -2939,6 +2967,18 @@ export function StartP2PTelemetryLoop() {
 }
 
 /**
+ * StartScreenRecording inicia uma gravação curta de tela (até 2 min / 120s),
+ * oculta a janela principal, exibe a barra HUD flutuante arrastável e emite
+ * recording:completed ou recording:cancelled ao concluir.
+ * @param {string} destination
+ * @param {number} maxSeconds
+ * @returns {$CancellablePromise<void>}
+ */
+export function StartScreenRecording(destination, maxSeconds) {
+    return $Call.ByID(3397722669, destination, maxSeconds);
+}
+
+/**
  * StopChatSSEServer gracefully shuts down the dedicated chat SSE server.
  * @returns {$CancellablePromise<void>}
  */
@@ -2960,6 +3000,14 @@ export function StopChatStream() {
  */
 export function StopDebugHTTPServer() {
     return $Call.ByID(1220104594);
+}
+
+/**
+ * StopScreenRecording encerra a gravação atual gerando o GIF e anexando ao destino.
+ * @returns {$CancellablePromise<void>}
+ */
+export function StopScreenRecording() {
+    return $Call.ByID(718493229);
 }
 
 /**
