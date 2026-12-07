@@ -69,6 +69,10 @@ type Service struct {
 	// sseHTTPStatus em chat_multi_round.go). Atômico porque o turno roda numa
 	// goroutine e o log é escrito de lá.
 	sseHTTPStatus atomic.Int64
+	// sseServerToolCalls: quantidade de tools executadas no servidor (chunk
+	// "tool_result") durante o round SSE atual. Somado em totalToolCalls para
+	// evitar falso positivo de missing_tool_diagnostic.
+	sseServerToolCalls atomic.Int64
 
 	// a2uiActionMu protege a fila de ações A2UI pendentes (userAction) que serão
 	// consumidas pelo próximo round do loop multi-round. Fila (não valor único):

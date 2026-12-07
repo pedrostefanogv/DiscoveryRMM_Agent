@@ -454,6 +454,9 @@ func (s *Service) SendStreamMultiRoundWithProgress(
 		currentSessionID = resolveRoundSessionID(currentSessionID, roundSessionID, sessionID)
 		err = roundErr
 		roundElapsed := time.Since(roundStart)
+		if serverTools := int(s.sseServerToolCalls.Swap(0)); serverTools > 0 {
+			totalToolCalls += serverTools
+		}
 
 		if err == nil {
 			// B3: o round anterior entregou seus tool results ao servidor
@@ -1379,6 +1382,7 @@ func (s *Service) executeRound(ctx context.Context, cfg Config, req agentStreamR
 	// falha DURANTE o stream (não timeout, não conexão recusada). O parser usa
 	// este status para preencher status_code em round_sse_error.
 	s.sseHTTPStatus.Store(int64(resp.StatusCode))
+	s.sseServerToolCalls.Store(0)
 
 	// Status pós-conexão: do HTTP 200 até a primeira tool/token é o LLM
 	// planejando/executando — sem este sinal, o rótulo inicial ("Um
@@ -1518,6 +1522,19 @@ func (s *Service) parseMultiRoundSSEWithProgress(body io.Reader, onToken func(st
 					ToolArgs:  []string{TruncateForLog(argsStr, 300)},
 				})
 				*pendingCalls = append(*pendingCalls, pendingToolCall{CallID: evt.ToolCallID, Name: evt.ToolName, Args: argsStr})
+			}
+		case "tool_result":
+			s.sseServerToolCalls.Add(1)
+			if evt.ToolName != "" || evt.ToolCallID != "" {
+				toolLabel := evt.ToolName
+				if toolLabel == "" {
+					toolLabel = evt.ToolCallID
+				}
+				s.logChatEntry(ChatLogEntry{
+					Type:      "sse_server_tool_result",
+					Method:    "multi_round",
+					ToolCalls: []string{toolLabel},
+				})
 			}
 		case "round_end":
 			if evt.SessionID != "" {
