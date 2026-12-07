@@ -128,3 +128,47 @@ func TestRecordFramesToGIF_RespectsMaxBytesLimit(t *testing.T) {
 		t.Fatalf("expected StoppedByLimit=true LimitReason=size, got %v %q", res.StoppedByLimit, res.LimitReason)
 	}
 }
+
+func TestRecordFramesToGIF_PauseSkipsCaptureAndFreezesDuration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var paused atomic.Bool
+	var calls atomic.Int32
+	var pausedCalls atomic.Int32
+
+	go func() {
+		// Aguarda primeira captura, pausa por 500ms, retoma e cancela após mais capturas.
+		time.Sleep(150 * time.Millisecond)
+		paused.Store(true)
+		before := calls.Load()
+		time.Sleep(500 * time.Millisecond)
+		after := calls.Load()
+		if after > before+1 {
+			pausedCalls.Store(after - before)
+		}
+		paused.Store(false)
+		time.Sleep(300 * time.Millisecond)
+		cancel()
+	}()
+
+	res, err := RecordFramesToGIF(ctx, func() (*image.RGBA, error) {
+		n := calls.Add(1)
+		c := color.RGBA{R: byte(n * 40), G: 60, B: 120, A: 255}
+		return solidRGBA(80, 60, c), nil
+	}, RecordOptions{
+		MaxDuration: 5 * time.Second,
+		FPS:         5,
+		MaxWidth:    160,
+		IsPaused:    func() bool { return paused.Load() },
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if pausedCalls.Load() > 0 {
+		t.Fatalf("expected no captures while paused, got %d", pausedCalls.Load())
+	}
+	if res.FrameCount < 2 {
+		t.Fatalf("expected at least 2 frames after resuming, got %d", res.FrameCount)
+	}
+}

@@ -260,10 +260,13 @@ type App struct {
 	// ── Gravação curta de tela (GIF animado + HUD flutuante arrastável) ──
 	screenRecMu        sync.Mutex
 	screenRecActive    bool
+	screenRecState     string // "idle" | "ready" | "countdown" | "recording" | "paused" | "processing"
 	screenRecCancelled bool
 	screenRecCancel    context.CancelFunc
 	screenRecDest      string
 	screenRecMaxSec    int
+	screenRecCountdown int
+	screenRecElapsed   int
 	screenRecStartedAt time.Time
 	screenRecHudWin    uiWindow
 

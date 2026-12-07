@@ -38,6 +38,7 @@ type RecordOptions struct {
 	MaxBytes         int
 	ExtractKeyframes bool
 	MaxKeyframes     int
+	IsPaused         func() bool
 	OnTick           func(elapsed, max time.Duration, frames int, estBytes int)
 }
 
@@ -300,21 +301,23 @@ func RecordFramesToGIF(ctx context.Context, captureFn func() (*image.RGBA, error
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	deadline := time.NewTimer(opts.MaxDuration)
-	defer deadline.Stop()
+	lastTick := time.Now()
+	var activeElapsed time.Duration
 
 loop:
 	for {
 		select {
 		case <-ctx.Done():
 			break loop
-		case <-deadline.C:
-			stoppedByLimit = true
-			limitReason = "duration"
-			break loop
 		case <-ticker.C:
-			elapsed := time.Since(startedAt)
-			if elapsed >= opts.MaxDuration {
+			now := time.Now()
+			delta := now.Sub(lastTick)
+			lastTick = now
+			if opts.IsPaused != nil && opts.IsPaused() {
+				continue
+			}
+			activeElapsed += delta
+			if activeElapsed >= opts.MaxDuration {
 				stoppedByLimit = true
 				limitReason = "duration"
 				break loop
@@ -323,12 +326,12 @@ loop:
 			if capErr != nil {
 				continue
 			}
-			stop, procErr := processSample(img, elapsed)
+			stop, procErr := processSample(img, activeElapsed)
 			if procErr != nil {
 				return nil, procErr
 			}
 			if opts.OnTick != nil {
-				opts.OnTick(elapsed, opts.MaxDuration, len(g.Image), estBytes)
+				opts.OnTick(activeElapsed, opts.MaxDuration, len(g.Image), estBytes)
 			}
 			if stop {
 				break loop
@@ -370,7 +373,7 @@ loop:
 		outKeyframes = selectAndEncodeKeyframes(keyframes, opts.MaxKeyframes)
 	}
 
-	totalDurationMs := time.Since(startedAt).Milliseconds()
+	totalDurationMs := activeElapsed.Milliseconds()
 	if totalDurationMs <= 0 {
 		totalDurationMs = int64(len(g.Delay)) * int64(delayCs) * 10
 	}

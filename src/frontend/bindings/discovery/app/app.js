@@ -260,6 +260,15 @@ export function AttachImagesToTicket(ticketID, images) {
 }
 
 /**
+ * BeginScreenRecording inicia a contagem regressiva de 3s e, ao terminar,
+ * começa a captura da tela até o usuário parar, pausar ou atingir o limite.
+ * @returns {$CancellablePromise<void>}
+ */
+export function BeginScreenRecording() {
+    return $Call.ByID(3037542542);
+}
+
+/**
  * BuildOnboardingOffer expõe BuildOnboardingOffer via interface.
  * @param {string} sourceAgentID
  * @param {string} serverURL
@@ -1379,7 +1388,7 @@ export function GetRuntimeMemory() {
 }
 
 /**
- * GetScreenRecordingState permite que a barra HUD sincronize o contador ao abrir.
+ * GetScreenRecordingState permite que a barra HUD sincronize o estado atual ao abrir.
  * @returns {$CancellablePromise<{ [_ in string]?: any }>}
  */
 export function GetScreenRecordingState() {
@@ -2071,6 +2080,14 @@ export function P2PTempDir() {
 }
 
 /**
+ * PauseScreenRecording pausa temporariamente a captura mantendo o GIF atual.
+ * @returns {$CancellablePromise<void>}
+ */
+export function PauseScreenRecording() {
+    return $Call.ByID(2768153635);
+}
+
+/**
  * PollChatEvents retorna todos os eventos de chat pendentes no buffer de
  * polling e os remove. Usado pelo frontend nativo (WebView2) como alternativa
  * ao EventSource quando o SSE é bloqueado por mixed-content.
@@ -2495,6 +2512,14 @@ export function RestartSpooler() {
  */
 export function RestartSpoolerJSON() {
     return $Call.ByID(945611693);
+}
+
+/**
+ * ResumeScreenRecording retoma uma gravação pausada.
+ * @returns {$CancellablePromise<void>}
+ */
+export function ResumeScreenRecording() {
+    return $Call.ByID(2012271688);
 }
 
 /**
@@ -2967,9 +2992,9 @@ export function StartP2PTelemetryLoop() {
 }
 
 /**
- * StartScreenRecording inicia uma gravação curta de tela (até 2 min / 120s),
- * oculta a janela principal, exibe a barra HUD flutuante arrastável e emite
- * recording:completed ou recording:cancelled ao concluir.
+ * StartScreenRecording prepara a gravação curta de tela (até 2 min / 120s),
+ * oculta a janela principal e exibe o HUD flutuante no estado "ready" para o
+ * usuário clicar em Iniciar (que dispara contagem regressiva de 3s).
  * @param {string} destination
  * @param {number} maxSeconds
  * @returns {$CancellablePromise<void>}
