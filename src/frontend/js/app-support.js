@@ -1902,6 +1902,7 @@ function initSupport() {
       loadSupportTickets({ keepView: true });
     });
   }
+  bindSupportScreenRecordingEvents();
 
   supportFormEl.addEventListener('submit', async function (e) {
     e.preventDefault();
@@ -2604,6 +2605,13 @@ function attachmentDataUrl(contentType, base64Data) {
   return 'data:' + (contentType || 'image/png') + ';base64,' + base64Data;
 }
 
+// Extrai apenas o payload base64 de uma data URL ("data:<mime>;base64,<dados>").
+function dataUrlToBase64(dataUrl) {
+  var raw = String(dataUrl || '');
+  var comma = raw.indexOf(',');
+  return comma >= 0 ? raw.slice(comma + 1) : raw;
+}
+
 // Icone de arquivo (PDF, zip...) quando nao ha miniatura de imagem.
 var ATTACHMENT_FILE_ICON_SVG = '<svg viewBox="0 -960 960 960" width="22" height="22" fill="none" aria-hidden="true" focusable="false"><path d="M240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h287q16 0 30.5 6t25.5 17l194 194q11 11 17 25.5t6 30.5v447q0 33-23.5 56.5T720-80H240Zm280-560v-160H240v640h480v-440H560q-17 0-28.5-11.5T520-640ZM240-800v200-200 640-640Z" fill="currentColor" /></svg>';
 var commentAttachmentSettings = null;
@@ -2611,7 +2619,12 @@ var commentAttachmentSettings = null;
 async function ensureCommentAttachmentSettings() {
   if (commentAttachmentSettings) return commentAttachmentSettings;
   try {
-    commentAttachmentSettings = await appApi().TicketCommentAttachmentSettings();
+    var raw = await appApi().TicketCommentAttachmentSettings();
+    var parsed = raw;
+    if (typeof raw === 'string') {
+      try { parsed = JSON.parse(raw); } catch (_) { parsed = null; }
+    }
+    commentAttachmentSettings = parsed && typeof parsed === 'object' ? parsed : null;
   } catch (err) {
     // Sem policy do servidor: cai no padrao local (o backend revalida sempre).
     commentAttachmentSettings = null;
@@ -2648,7 +2661,7 @@ function queueCommentAttachment(fileName, contentType, base64Data, sizeBytes) {
 
   if (!commentAttachmentAllowed(contentType)) {
     showToast(translate('support.commentAttachmentTypeBlocked', { name: fileName }), 'error');
-    return;
+    return false;
   }
   if (approx > limit) {
     // Aviso com o limite: o arquivo NAO vai automaticamente para o repositorio
@@ -2659,7 +2672,7 @@ function queueCommentAttachment(fileName, contentType, base64Data, sizeBytes) {
       limit: commentAttachmentSizeLabel(limit),
     }), 'error');
     showToast(translate('support.commentAttachmentUseRepository'), 'error');
-    return;
+    return false;
   }
 
   commentAttachments.push({
@@ -2672,6 +2685,7 @@ function queueCommentAttachment(fileName, contentType, base64Data, sizeBytes) {
     error: null,
   });
   renderCommentAttachments();
+  return true;
 }
 
 // Sobe UM anexo enfileirado para o comentario recem-criado.
@@ -3115,29 +3129,37 @@ function requestSupportScreenRecording(destination) {
   });
 }
 
-(function bindSupportScreenRecordingEvents() {
+var supportScreenRecordingEventsBound = false;
+
+function bindSupportScreenRecordingEvents() {
+  if (supportScreenRecordingEventsBound) return;
   if (!window.wails || typeof window.wails.on !== 'function') return;
+  supportScreenRecordingEventsBound = true;
   window.wails.on('recording:completed', async function (data) {
     if (!data || !data.dataBase64) return;
     if (data.destination !== 'new-ticket' && data.destination !== 'comment') return;
-    await ensureTicketAttachmentSettings();
     var fileName = data.fileName || ('gravacao-' + Date.now() + '.gif');
     var mimeType = data.mimeType || 'image/gif';
+    var added = false;
     if (data.destination === 'new-ticket') {
-      enqueueNewTicketAttachment(fileName, mimeType, data.dataBase64);
+      await ensureTicketAttachmentSettings();
+      added = queueNewTicketAttachment(fileName, mimeType, data.dataBase64, data.sizeBytes);
     } else if (data.destination === 'comment') {
-      enqueueCommentAttachment(fileName, mimeType, data.dataBase64);
+      await ensureCommentAttachmentSettings();
+      added = queueCommentAttachment(fileName, mimeType, data.dataBase64, data.sizeBytes);
     }
-    var suffix = data.stoppedByLimit
-      ? (data.limitReason === 'size' ? ' (limite de tamanho atingido)' : ' (limite de 2 min atingido)')
-      : '';
-    showToast('Gravação anexada: ' + fileName + suffix, 'success');
+    if (added) {
+      var suffix = data.stoppedByLimit
+        ? (data.limitReason === 'size' ? ' (limite de tamanho atingido)' : ' (limite de 2 min atingido)')
+        : '';
+      showToast('Gravação anexada: ' + fileName + suffix, 'success');
+    }
   });
   window.wails.on('recording:error', function (data) {
     if (!data || (data.destination !== 'new-ticket' && data.destination !== 'comment')) return;
     showToast(data.error || 'Erro ao gravar a tela.', 'error');
   });
-})();
+}
 
 async function submitTicketComment() {
   if (!currentTicketId || !commentInputEl || !submitCommentBtnEl) return;
