@@ -446,7 +446,7 @@ func buildExecutionCustomFieldCtx(fields []RuntimeCustomField) *ExecutionCustomF
 		name := strings.TrimSpace(f.Name)
 		id := strings.TrimSpace(f.DefinitionID)
 		if name != "" {
-			ctx.rawByName[name] = f
+			ctx.rawByName[strings.ToLower(name)] = f
 		}
 		if id != "" {
 			ctx.rawByID[id] = f
@@ -485,7 +485,11 @@ func validateCollectedWrite(cfCtx *ExecutionCustomFieldCtx, req CollectedValueRe
 		}
 	}
 	if !found && req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		if f, ok := cfCtx.rawByName[strings.TrimSpace(*req.Name)]; ok {
+		rawName := strings.TrimSpace(*req.Name)
+		if f, ok := cfCtx.rawByName[strings.ToLower(rawName)]; ok {
+			field = f
+			found = true
+		} else if f, ok := cfCtx.rawByName[rawName]; ok {
 			field = f
 			found = true
 		}

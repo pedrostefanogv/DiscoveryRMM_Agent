@@ -1196,6 +1196,7 @@ func (s *Service) executeTaskAsync(ctx context.Context, agentID string, task Aut
 				s.logf("automacao: task=%s declarou nada a fazer (MDZ_SKIP): %s", strings.TrimSpace(task.TaskID), skipReason)
 			}
 		}
+		collectorResult := result
 		submitReport := s.postCollectedValues(ctx, cfg, executionID, task, collectedItems, cfCtx, correlationID)
 		if summary := FormatCollectedIssuesSummary(submitReport.Issues); summary != "" {
 			if strings.TrimSpace(result.Output) != "" {
@@ -1205,8 +1206,13 @@ func (s *Service) executeTaskAsync(ctx context.Context, agentID string, task Aut
 			}
 		}
 
-		// Tarefa coletora: grava a última linha da saída no campo configurado.
-		s.postCollectorValue(ctx, cfg, task, result, correlationID)
+		// Tarefa coletora: grava a última linha da saída limpa no campo configurado,
+		// exceto se MDZ_COLLECT já gravou com sucesso nesse mesmo campo.
+		if submitReport.HasAcceptedDefinitionID(task.CollectorFieldDefinitionID) {
+			s.logf("automacao: campo do coletor %s ja gravado via MDZ_COLLECT; postCollectorValue ignorado (task=%s)", strings.TrimSpace(task.CollectorFieldDefinitionID), task.TaskID)
+		} else {
+			s.postCollectorValue(ctx, cfg, task, collectorResult, correlationID)
+		}
 
 		// Opção "gravar saída como nota": registra o resultado no histórico do agente.
 		s.postExecutionNote(ctx, cfg, task, result, correlationID)
@@ -1521,8 +1527,19 @@ type CollectedSubmitIssue struct {
 
 // CollectedSubmitReport resume o envio dos valores MDZ_COLLECT de uma execução.
 type CollectedSubmitReport struct {
-	Accepted int                    `json:"accepted"`
-	Issues   []CollectedSubmitIssue `json:"issues,omitempty"`
+	Accepted              int                    `json:"accepted"`
+	Issues                []CollectedSubmitIssue `json:"issues,omitempty"`
+	AcceptedDefinitionIDs map[string]struct{}    `json:"-"`
+}
+
+// HasAcceptedDefinitionID informa se o definitionID já foi gravado via MDZ_COLLECT nesta execução.
+func (r CollectedSubmitReport) HasAcceptedDefinitionID(id string) bool {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	if norm == "" || len(r.AcceptedDefinitionIDs) == 0 {
+		return false
+	}
+	_, ok := r.AcceptedDefinitionIDs[norm]
+	return ok
 }
 
 // FormatCollectedIssuesSummary formata um aviso compacto (sem valores) para anexar
@@ -1614,7 +1631,7 @@ func (s *Service) postCollectedValues(ctx context.Context, cfg RuntimeConfig, ex
 			report.Issues = append(report.Issues, CollectedSubmitIssue{Field: fieldLabel, Reason: reason})
 			continue
 		}
-		_, err := s.client.CollectCustomFieldValue(ctx, cfg, items[i], correlationID)
+		resp, err := s.client.CollectCustomFieldValue(ctx, cfg, items[i], correlationID)
 		if err != nil {
 			var reason string
 			if _, isBiz := err.(*ErrCustomFieldWrite); isBiz {
@@ -1626,6 +1643,25 @@ func (s *Service) postCollectedValues(ctx context.Context, cfg RuntimeConfig, ex
 			}
 			report.Issues = append(report.Issues, CollectedSubmitIssue{Field: fieldLabel, Reason: reason})
 			continue
+		}
+		var resolvedDefID string
+		if resp != nil && strings.TrimSpace(resp.DefinitionID) != "" {
+			resolvedDefID = strings.TrimSpace(resp.DefinitionID)
+		} else if items[i].DefinitionID != nil && strings.TrimSpace(*items[i].DefinitionID) != "" {
+			resolvedDefID = strings.TrimSpace(*items[i].DefinitionID)
+		} else if cfCtx != nil && items[i].Name != nil && strings.TrimSpace(*items[i].Name) != "" {
+			rawName := strings.TrimSpace(*items[i].Name)
+			if f, ok := cfCtx.rawByName[strings.ToLower(rawName)]; ok {
+				resolvedDefID = strings.TrimSpace(f.DefinitionID)
+			} else if f, ok := cfCtx.rawByName[rawName]; ok {
+				resolvedDefID = strings.TrimSpace(f.DefinitionID)
+			}
+		}
+		if resolvedDefID != "" {
+			if report.AcceptedDefinitionIDs == nil {
+				report.AcceptedDefinitionIDs = make(map[string]struct{})
+			}
+			report.AcceptedDefinitionIDs[strings.ToLower(resolvedDefID)] = struct{}{}
 		}
 		report.Accepted++
 	}
