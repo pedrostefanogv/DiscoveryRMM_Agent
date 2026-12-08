@@ -244,7 +244,7 @@ func nativeSubtitle(subtitle, appName string) string {
 	if s := strings.TrimSpace(appName); s != "" {
 		return s
 	}
-	return "Discovery Agent"
+	return defaultBrandDisplayName
 }
 
 // clampPromptTimeout: NoWait → 0 (sem contador); sem timeout → 120s;

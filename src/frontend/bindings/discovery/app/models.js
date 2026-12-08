@@ -52,6 +52,110 @@ export const APIWorkflowState = supportmeta$0.APIWorkflowState;
  * @typedef {supportmeta$0.APIWorkflowState} APIWorkflowState
  */
 
+/**
+ * AgentBrandingPayload é o contrato exposto ao WebView (via Wails GetAgentBranding
+ * e evento "branding:updated") e trafegado via IPC entre serviço e companion UI.
+ * Todas as imagens são entregues como data-URIs para cumprir a política B13
+ * (zero requisições externas na renderização do WebView).
+ */
+export class AgentBrandingPayload {
+    /**
+     * Creates a new AgentBrandingPayload instance.
+     * @param {Partial<AgentBrandingPayload>} [$$source = {}] - The source object to create the AgentBrandingPayload.
+     */
+    constructor($$source = {}) {
+        if (!("applicationName" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["applicationName"] = "";
+        }
+        if (!("primaryColor" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["primaryColor"] = "";
+        }
+        if (!("secondaryColor" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["secondaryColor"] = "";
+        }
+        if (!("sidebarColor" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["sidebarColor"] = "";
+        }
+        if (!("headerColor" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["headerColor"] = "";
+        }
+        if (!("companyName" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["companyName"] = "";
+        }
+        if (!("companyWebsite" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["companyWebsite"] = "";
+        }
+        if (!("supportEmail" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["supportEmail"] = "";
+        }
+        if (!("logoLightDataUrl" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["logoLightDataUrl"] = "";
+        }
+        if (!("logoDarkDataUrl" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["logoDarkDataUrl"] = "";
+        }
+        if (!("logoDataUrl" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["logoDataUrl"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new AgentBrandingPayload instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {AgentBrandingPayload}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new AgentBrandingPayload(/** @type {Partial<AgentBrandingPayload>} */($$parsedSource));
+    }
+}
+
 export class AgentFileDownloadResult {
     /**
      * Creates a new AgentFileDownloadResult instance.

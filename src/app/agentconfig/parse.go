@@ -3,11 +3,14 @@ package agentconfig
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
 	"discovery/app/core/selfupdate"
 )
+
+var internalBrandingAssetPathRe = regexp.MustCompile(`^/api/v1/public/branding/assets/(logo-light|logo-dark|favicon)(\?v=[a-zA-Z0-9_-]{1,64})?$`)
 
 // ParseAgentConfiguration parses a configuration blob into a normalized AgentConfiguration.
 // Supports both:
@@ -47,6 +50,8 @@ func ParseAgentConfiguration(data []byte) (AgentConfiguration, error) {
 	}
 	// agentHomeTab é sempre normalizado (ausente/vazio/inválido → "status").
 	cfg.AgentHomeTab = NormalizeAgentHomeTab(cfg.AgentHomeTab)
+	cfg.BrandingSettings = NormalizeAgentBrandingConfig(cfg.BrandingSettings)
+	applyBrandingFallbackToNotificationBranding(&cfg)
 	return cfg, nil
 }
 
@@ -55,6 +60,15 @@ func tryParseAgentConfigV1(data []byte) (AgentConfiguration, bool) {
 	var resp AgentConfigResponse
 	if err := json.Unmarshal(data, &resp); err != nil || resp.Server == nil {
 		return AgentConfiguration{}, false
+	}
+	var topRaw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &topRaw); err == nil {
+		if bsRaw, ok := topRaw["brandingSettings"]; ok && len(bsRaw) > 0 && strings.TrimSpace(string(bsRaw)) != "null" {
+			branding := DefaultAgentBrandingConfig()
+			if err := json.Unmarshal(bsRaw, &branding); err == nil {
+				resp.BrandingSettings = &branding
+			}
+		}
 	}
 	return mergeAgentConfigResponse(&resp), true
 }
@@ -131,6 +145,17 @@ func parseLegacyAgentConfiguration(data []byte) (AgentConfiguration, error) {
 		ClientID:                          getString("clientId"),
 		ResolvedAt:                        getString("resolvedAt"),
 		AgentUpdate:                       selfupdate.DefaultPolicy(),
+		BrandingSettings:                  DefaultAgentBrandingConfig(),
+	}
+	if brandingRaw, ok := raw["brandingSettings"]; ok && brandingRaw != nil {
+		switch typed := brandingRaw.(type) {
+		case map[string]any:
+			cfg.BrandingSettings = parseAgentBrandingMap(typed)
+		case string:
+			if parsed, ok := parseAgentBrandingJSON(typed); ok {
+				cfg.BrandingSettings = parsed
+			}
+		}
 	}
 	if agentUpdateRaw, ok := raw["agentUpdate"]; ok {
 		if agentUpdateMap, ok := agentUpdateRaw.(map[string]any); ok {
@@ -485,12 +510,19 @@ func mergeAgentConfigResponse(resp *AgentConfigResponse) AgentConfiguration {
 		}
 	}
 
-	brandingJSON := srv.BrandingSettingsJSON
+	cfg.BrandingSettings = DefaultAgentBrandingConfig()
+	brandingJSON := strings.TrimSpace(srv.BrandingSettingsJSON)
 	if brandingJSON != "" {
-		var branding AgentNotificationBrandingConfig
-		if err := json.Unmarshal([]byte(brandingJSON), &branding); err == nil {
-			cfg.NotificationBranding = branding
+		var notifBranding AgentNotificationBrandingConfig
+		if err := json.Unmarshal([]byte(brandingJSON), &notifBranding); err == nil {
+			cfg.NotificationBranding = notifBranding
 		}
+		if parsed, ok := parseAgentBrandingJSON(brandingJSON); ok {
+			cfg.BrandingSettings = parsed
+		}
+	}
+	if resp.BrandingSettings != nil {
+		cfg.BrandingSettings = NormalizeAgentBrandingConfig(*resp.BrandingSettings)
 	}
 
 	// Startup throttle fields: server provides defaults; site/client can override.
@@ -1032,6 +1064,163 @@ func getIntSliceFromMap(m map[string]any, keys ...string) []int {
 		}
 	}
 	return nil
+}
+
+// NormalizeAgentBrandingConfig normalizes branding fields and enforces safe defaults.
+func NormalizeAgentBrandingConfig(in AgentBrandingConfig) AgentBrandingConfig {
+	out := DefaultAgentBrandingConfig()
+	if appName := sanitizeBrandingText(in.ApplicationName); appName != "" {
+		out.ApplicationName = appName
+	}
+	out.LogoURL = sanitizeBrandingURL(in.LogoURL, true)
+	out.LogoLightURL = sanitizeBrandingURL(in.LogoLightURL, true)
+	out.LogoDarkURL = sanitizeBrandingURL(in.LogoDarkURL, true)
+	out.FaviconURL = sanitizeBrandingURL(in.FaviconURL, true)
+	if c := normalizeBrandingHex(in.PrimaryColor); c != "" {
+		out.PrimaryColor = c
+	}
+	if c := normalizeBrandingHex(in.SecondaryColor); c != "" {
+		out.SecondaryColor = c
+	}
+	out.SidebarColor = normalizeBrandingHex(in.SidebarColor)
+	out.HeaderColor = normalizeBrandingHex(in.HeaderColor)
+	out.CompanyName = sanitizeBrandingText(in.CompanyName)
+	out.CompanyWebsite = sanitizeBrandingURL(in.CompanyWebsite, false)
+	out.SupportEmail = sanitizeBrandingText(in.SupportEmail)
+	out.LoginSubtitle = sanitizeBrandingText(in.LoginSubtitle)
+	out.LoginFooterText = sanitizeBrandingText(in.LoginFooterText)
+	out.ShowLoginFeatureCards = in.ShowLoginFeatureCards
+	return out
+}
+
+func parseAgentBrandingJSON(raw string) (AgentBrandingConfig, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return AgentBrandingConfig{}, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+		return AgentBrandingConfig{}, false
+	}
+	return parseAgentBrandingMap(m), true
+}
+
+func parseAgentBrandingMap(m map[string]any) AgentBrandingConfig {
+	cfg := DefaultAgentBrandingConfig()
+	if m == nil {
+		return cfg
+	}
+	if v := getStringFromMapIfPresent(m, "applicationName"); v != "" {
+		cfg.ApplicationName = v
+	}
+	cfg.LogoURL = getStringFromMapIfPresent(m, "logoUrl")
+	cfg.LogoLightURL = getStringFromMapIfPresent(m, "logoLightUrl")
+	cfg.LogoDarkURL = getStringFromMapIfPresent(m, "logoDarkUrl")
+	cfg.FaviconURL = getStringFromMapIfPresent(m, "faviconUrl")
+	if v := getStringFromMapIfPresent(m, "primaryColor"); v != "" {
+		cfg.PrimaryColor = v
+	}
+	if v := getStringFromMapIfPresent(m, "secondaryColor"); v != "" {
+		cfg.SecondaryColor = v
+	}
+	cfg.SidebarColor = getStringFromMapIfPresent(m, "sidebarColor")
+	cfg.HeaderColor = getStringFromMapIfPresent(m, "headerColor")
+	cfg.CompanyName = getStringFromMapIfPresent(m, "companyName")
+	cfg.CompanyWebsite = getStringFromMapIfPresent(m, "companyWebsite")
+	cfg.SupportEmail = getStringFromMapIfPresent(m, "supportEmail")
+	cfg.LoginSubtitle = getStringFromMapIfPresent(m, "loginSubtitle")
+	cfg.LoginFooterText = getStringFromMapIfPresent(m, "loginFooterText")
+	if rawShow, ok := m["showLoginFeatureCards"]; ok && rawShow != nil {
+		cfg.ShowLoginFeatureCards = ToBool(rawShow)
+	}
+	return NormalizeAgentBrandingConfig(cfg)
+}
+
+func getStringFromMapIfPresent(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+
+func sanitizeBrandingText(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func normalizeBrandingHex(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 || s[0] != '#' {
+		return ""
+	}
+	hexPart := s[1:]
+	if len(hexPart) == 3 {
+		for i := 0; i < 3; i++ {
+			if !isHexDigit(hexPart[i]) {
+				return ""
+			}
+		}
+		return strings.ToLower(fmt.Sprintf("#%c%c%c%c%c%c", hexPart[0], hexPart[0], hexPart[1], hexPart[1], hexPart[2], hexPart[2]))
+	}
+	if len(hexPart) == 6 {
+		for i := 0; i < 6; i++ {
+			if !isHexDigit(hexPart[i]) {
+				return ""
+			}
+		}
+		return strings.ToLower(s)
+	}
+	return ""
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func sanitizeBrandingURL(raw string, allowInternalAssetPath bool) string {
+	s := sanitizeBrandingText(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "\\") || strings.Contains(s, "..") || strings.HasPrefix(s, "//") {
+		return ""
+	}
+	if allowInternalAssetPath && internalBrandingAssetPathRe.MatchString(s) {
+		return s
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
+		return s
+	}
+	return ""
+}
+
+func applyBrandingFallbackToNotificationBranding(cfg *AgentConfiguration) {
+	if cfg == nil {
+		return
+	}
+	if strings.TrimSpace(cfg.NotificationBranding.CompanyName) == "" {
+		cfg.NotificationBranding.CompanyName = firstString(
+			cfg.BrandingSettings.CompanyName,
+			cfg.BrandingSettings.ApplicationName,
+		)
+	}
+	if strings.TrimSpace(cfg.NotificationBranding.LogoURL) == "" {
+		cfg.NotificationBranding.LogoURL = firstString(
+			cfg.BrandingSettings.LogoURL,
+			cfg.BrandingSettings.LogoLightURL,
+			cfg.BrandingSettings.LogoDarkURL,
+		)
+	}
 }
 
 // ToInt converte um valor para int com tolerância a tipos comuns.

@@ -312,6 +312,15 @@ func (s *consentNativeState) titleText() string {
 	return title
 }
 
+// subtitleText é o subtítulo exibido no cabeçalho do cartão de consentimento.
+func (s *consentNativeState) subtitleText() string {
+	brand := strings.TrimSpace(s.req.BrandName)
+	if brand == "" || strings.EqualFold(brand, defaultBrandAppName) || strings.EqualFold(brand, defaultBrandDisplayName) {
+		return "Acesso remoto"
+	}
+	return brand + " · Acesso remoto"
+}
+
 // messageText é a mensagem enviada pelo servidor (com o nome do operador).
 func (s *consentNativeState) messageText() string {
 	message := strings.TrimSpace(s.req.Message)
@@ -617,7 +626,7 @@ func (s *consentNativeState) paint(screenDC uintptr) {
 	notifyui.DrawGlyph(hdc, kindIcon, notifyui.GlyphDesktop, theme.Accent)
 
 	winui.DrawTextSingle(hdc, s.titleText(), title, s.fonts.title, theme.Text, winui.AlignLeft)
-	winui.DrawTextSingle(hdc, "Acesso remoto", subtitle, s.fonts.subtitle, theme.TextMuted, winui.AlignLeft)
+	winui.DrawTextSingle(hdc, s.subtitleText(), subtitle, s.fonts.subtitle, theme.TextMuted, winui.AlignLeft)
 	winui.FillRect(hdc, divider, theme.Border)
 
 	// Caixa da mensagem (mesma hierarquia do diálogo Fluent do PSADT).

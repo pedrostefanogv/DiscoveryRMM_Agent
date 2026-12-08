@@ -1270,3 +1270,32 @@ func TestCapturarMascaraRegiaoRecusaJanelaVisivelReal(t *testing.T) {
 		t.Fatal("uma máscara foi REGISTRADA a partir de uma janela visível — o cartão viraria a fonte da própria máscara")
 	}
 }
+
+func TestSessionBannerBrandingPrimaryTextAndColor(t *testing.T) {
+	b := &SessionBanner{
+		brandName: "Acme IT",
+		operator:  "Pedro",
+	}
+	if got := b.primaryText(); got != "Acme IT — Sessão remota em andamento — Pedro" {
+		t.Fatalf("primaryText() = %q, inesperado", got)
+	}
+
+	bCustom := &SessionBanner{
+		baseText:  "Atendimento em curso",
+		brandName: "Acme IT",
+		operator:  "Pedro",
+	}
+	if got := bCustom.primaryText(); got != "Atendimento em curso — Pedro" {
+		t.Fatalf("primaryText() com baseText = %q, inesperado", got)
+	}
+
+	if c, ok := parseHexColor("#112233"); !ok || c != winui.RGB(0x11, 0x22, 0x33) {
+		t.Fatalf("parseHexColor(#112233) = (%#x, %v)", c, ok)
+	}
+	if c, ok := parseHexColor("#abc"); !ok || c != winui.RGB(0xaa, 0xbb, 0xcc) {
+		t.Fatalf("parseHexColor(#abc) = (%#x, %v)", c, ok)
+	}
+	if _, ok := parseHexColor("invalid"); ok {
+		t.Fatal("parseHexColor('invalid') deveria retornar false")
+	}
+}

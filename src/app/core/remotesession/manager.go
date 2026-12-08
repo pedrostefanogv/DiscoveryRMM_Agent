@@ -585,6 +585,8 @@ func (m *Manager) handleStart(ctx context.Context, payload map[string]any) (bool
 					SessionID:       sessionID,
 					Operator:        bannerCfg.Operator,
 					Text:            bannerCfg.Text,
+					BrandName:       bannerCfg.BrandName,
+					AccentColor:     bannerCfg.AccentColor,
 					AllowDisconnect: bannerCfg.AllowDisconnect && session.tray != nil,
 					MonitorIndex:    monitorIndex,
 				})

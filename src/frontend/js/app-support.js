@@ -3863,3 +3863,81 @@ function bindSupportScrollChaining() {
   bindScrollChaining(commentsListEl);
   bindScrollChaining(supportTicketsListEl);
 }
+
+function sanitizeSupportBrandEmail(raw) {
+  var email = String(raw || '').trim();
+  if (!email || email.length > 254) return '';
+  if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email)) return '';
+  return email;
+}
+
+function sanitizeSupportBrandWebsite(raw) {
+  var trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.length > 512) return '';
+  for (var i = 0; i < trimmed.length; i += 1) {
+    if (trimmed.charCodeAt(i) < 32) return '';
+  }
+  try {
+    var parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
+    return parsed.href;
+  } catch (_) {
+    return '';
+  }
+}
+
+function updateSupportBranding(branding) {
+  var card = document.getElementById('supportBrandCard');
+  if (!card) return;
+  var data = branding && typeof branding === 'object' ? branding : {};
+  var company = String(data.companyName || '').trim();
+  var email = sanitizeSupportBrandEmail(data.supportEmail);
+  var website = sanitizeSupportBrandWebsite(data.companyWebsite);
+
+  var companyEl = document.getElementById('supportBrandCompany');
+  var emailEl = document.getElementById('supportBrandEmail');
+  var websiteEl = document.getElementById('supportBrandWebsite');
+
+  if (companyEl) {
+    companyEl.textContent = company;
+    companyEl.classList.toggle('hidden', !company);
+  }
+  if (emailEl) {
+    if (email) {
+      emailEl.textContent = email;
+      emailEl.href = 'mailto:' + encodeURI(email);
+      emailEl.classList.remove('hidden');
+    } else {
+      emailEl.textContent = '';
+      emailEl.setAttribute('href', '#');
+      emailEl.classList.add('hidden');
+    }
+  }
+  if (websiteEl) {
+    if (website) {
+      websiteEl.textContent = website.replace(/^https?:\/\//i, '').replace(/\/$/, '');
+      websiteEl.href = website;
+      websiteEl.onclick = function (ev) {
+        if (window.wails && typeof window.wails.openURL === 'function') {
+          ev.preventDefault();
+          window.wails.openURL(website);
+        }
+      };
+      websiteEl.classList.remove('hidden');
+    } else {
+      websiteEl.textContent = '';
+      websiteEl.setAttribute('href', '#');
+      websiteEl.onclick = null;
+      websiteEl.classList.add('hidden');
+    }
+  }
+
+  var hasAny = Boolean(company || email || website);
+  card.classList.toggle('hidden', !hasAny);
+}
+
+if (typeof window !== 'undefined' && window.__discoveryAgentBranding) {
+  updateSupportBranding(window.__discoveryAgentBranding);
+}

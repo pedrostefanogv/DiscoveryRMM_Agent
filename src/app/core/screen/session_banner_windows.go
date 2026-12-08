@@ -441,6 +441,8 @@ func afinidadeParaLog(hwnd uintptr) string {
 type BannerOptions struct {
 	Operator        string
 	Text            string
+	BrandName       string
+	AccentColor     string
 	AllowDisconnect bool
 	MonitorIndex    int
 }
@@ -458,15 +460,18 @@ func (f bannerFonts) release() {
 
 // SessionBanner é o cartão flutuante exibido durante a sessão de tela.
 type SessionBanner struct {
-	mu       sync.Mutex
-	hwnd     uintptr
-	start    time.Time
-	baseText string
-	operator string
-	allow    bool
-	closed   bool
-	ready    chan error
-	doneCh   chan struct{}
+	mu          sync.Mutex
+	hwnd        uintptr
+	start       time.Time
+	baseText    string
+	operator    string
+	brandName   string
+	accentColor winui.Color
+	hasAccent   bool
+	allow       bool
+	closed      bool
+	ready       chan error
+	doneCh      chan struct{}
 
 	// Estado de desenho (somente thread da janela).
 	theme winui.Theme
@@ -609,13 +614,17 @@ func NewSessionBanner(opts BannerOptions) (*SessionBanner, error) {
 		return nil, err
 	}
 
+	accentColor, hasAccent := parseHexColor(opts.AccentColor)
 	banner := &SessionBanner{
-		start:    time.Now(),
-		baseText: strings.TrimSpace(opts.Text),
-		operator: strings.TrimSpace(opts.Operator),
-		allow:    opts.AllowDisconnect,
-		ready:    make(chan error, 1),
-		doneCh:   make(chan struct{}),
+		start:       time.Now(),
+		baseText:    strings.TrimSpace(opts.Text),
+		operator:    strings.TrimSpace(opts.Operator),
+		brandName:   strings.TrimSpace(opts.BrandName),
+		accentColor: accentColor,
+		hasAccent:   hasAccent,
+		allow:       opts.AllowDisconnect,
+		ready:       make(chan error, 1),
+		doneCh:      make(chan struct{}),
 	}
 
 	go func() {
@@ -798,7 +807,11 @@ func bannerPositionForSize(monitorIndex, width, topMargin int) (x, y int) {
 func (b *SessionBanner) primaryText() string {
 	text := b.baseText
 	if text == "" {
-		text = "Sessão remota em andamento"
+		if b.brandName != "" {
+			text = b.brandName + " — Sessão remota em andamento"
+		} else {
+			text = "Sessão remota em andamento"
+		}
 	}
 	if b.operator != "" && !strings.Contains(strings.ToLower(text), strings.ToLower(b.operator)) {
 		text += " — " + b.operator
@@ -844,16 +857,21 @@ func (b *SessionBanner) paint(screenDC uintptr) {
 	card := winui.Rect{X: inset, Y: inset, W: width - 2*inset, H: height - 2*inset}
 	winui.StrokeRoundRectAA(hdc, card, radius-inset, sw(1), theme.Border)
 
+	accent := theme.Accent
+	if b.hasAccent {
+		accent = b.accentColor
+	}
+
 	// Faixa de destaque à esquerda: pílula arredondada com margem vertical.
 	// Antes ela ia de ponta a ponta e era recortada pelo canto arredondado,
 	// deixando degraus de accent (pixels "serrilhados") nos cantos.
 	accentMargin := sw(10)
 	winui.FillRoundRectAA(hdc,
 		winui.Rect{X: sw(3), Y: accentMargin, W: sw(4), H: height - 2*accentMargin},
-		sw(2), theme.Accent)
+		sw(2), accent)
 
 	// Indicador de sessão ativa.
-	winui.FillEllipseAA(hdc, winui.Rect{X: sw(24), Y: sw(28), W: sw(12), H: sw(12)}, theme.Accent)
+	winui.FillEllipseAA(hdc, winui.Rect{X: sw(24), Y: sw(28), W: sw(12), H: sw(12)}, accent)
 
 	textLeft := sw(48)
 	textWidth := width - textLeft - sw(24)
@@ -861,6 +879,45 @@ func (b *SessionBanner) paint(screenDC uintptr) {
 		winui.Rect{X: textLeft, Y: sw(12), W: textWidth, H: sw(22)}, b.fonts.primary, theme.Text, winui.AlignLeft)
 	winui.DrawTextSingle(hdc, b.secondaryText(),
 		winui.Rect{X: textLeft, Y: sw(37), W: textWidth, H: sw(18)}, b.fonts.secondary, theme.TextMuted, winui.AlignLeft)
+}
+
+// parseHexColor converte "#RRGGBB" ou "#RGB" em winui.Color (COLORREF 0x00BBGGRR).
+func parseHexColor(raw string) (winui.Color, bool) {
+	s := strings.TrimSpace(strings.TrimPrefix(raw, "#"))
+	if len(s) == 3 {
+		s = string([]byte{s[0], s[0], s[1], s[1], s[2], s[2]})
+	}
+	if len(s) != 6 {
+		return 0, false
+	}
+	parseByte := func(hi, lo byte) (uint8, bool) {
+		n1, ok1 := hexNibble(hi)
+		n2, ok2 := hexNibble(lo)
+		if !ok1 || !ok2 {
+			return 0, false
+		}
+		return (n1 << 4) | n2, true
+	}
+	r, okR := parseByte(s[0], s[1])
+	g, okG := parseByte(s[2], s[3])
+	b, okB := parseByte(s[4], s[5])
+	if !okR || !okG || !okB {
+		return 0, false
+	}
+	return winui.RGB(r, g, b), true
+}
+
+func hexNibble(ch byte) (uint8, bool) {
+	switch {
+	case ch >= '0' && ch <= '9':
+		return ch - '0', true
+	case ch >= 'a' && ch <= 'f':
+		return ch - 'a' + 10, true
+	case ch >= 'A' && ch <= 'F':
+		return ch - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 // RequestClose pede o encerramento da janela sem bloquear (idempotente): a

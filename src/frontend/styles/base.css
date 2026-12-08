@@ -135,6 +135,7 @@
   --muted: #b0a995;
   --accent: #3cc08a;
   --accent-2: #f4b36c;
+  --on-accent: #ffffff;
   --border: #4a4740;
   --danger: #e63946;
   --success: #5cbf7a;
@@ -348,6 +349,7 @@ a:hover { text-decoration: underline; }
 .sidebar.collapsed { width: 64px; min-width: 64px; }
 .sidebar.collapsed .sidebar-brand { justify-content: center; padding-left: 8px; padding-right: 8px; }
 .sidebar.collapsed .sidebar-title,
+.sidebar.collapsed .sidebar-brand-logo,
 .sidebar.collapsed .sidebar-link span,
 .sidebar.collapsed .sidebar-user-info,
 .sidebar.collapsed .sidebar-version { display: none; }
@@ -377,6 +379,16 @@ a:hover { text-decoration: underline; }
 }
 .sidebar-collapse-btn:hover { background: var(--sidebar-btn-hover-bg); border-color: var(--sidebar-btn-hover-border); }
 .sidebar-logo { flex-shrink: 0; }
+
+.sidebar-brand-logo {
+  max-height: 24px;
+  max-width: 112px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  flex-shrink: 0;
+  border-radius: 4px;
+}
 
 .sidebar-title {
   font-size: 1.1rem; font-weight: 700;
@@ -678,3 +690,43 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.65; 
 .text-xs { font-size: 0.72rem; }
 .font-mono { font-family: var(--font-mono); }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* White-label Organization Support Card */
+.support-brand-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+
+.support-brand-company {
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.support-brand-contacts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.support-brand-link {
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--accent);
+  text-decoration: none;
+  word-break: break-word;
+}
+
+.support-brand-link:hover {
+  text-decoration: underline;
+}

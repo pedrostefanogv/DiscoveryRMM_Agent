@@ -378,27 +378,51 @@ func (a *App) hydrateAgentConfigurationCompanion() {
 		return
 	}
 	resp, ok := a.ipcRequest("config:get", nil)
+	if ok {
+		data, _ := resp["data"].(map[string]any)
+		if raw, err := json.Marshal(data["configuration"]); err == nil {
+			var cfg agentconfig.AgentConfiguration
+			if err := json.Unmarshal(raw, &cfg); err == nil {
+				if strings.TrimSpace(cfg.ClientID) != "" || strings.TrimSpace(cfg.SiteID) != "" {
+					a.AgentConfigMu.Lock()
+					a.AgentConfig = cfg
+					a.AgentConfigMu.Unlock()
+					configureRemoteConsentBrand(a.effectiveBrandDisplayName())
+					a.Logs.Append("[ipc] configuração do agente adotada do serviço (config:get)")
+				}
+			}
+		}
+	}
+	a.hydrateBrandingCompanion()
+}
+
+func (a *App) getBrandingCompanion() (AgentBrandingPayload, bool) {
+	resp, ok := a.ipcRequest("branding:get", nil)
 	if !ok {
-		return
+		return AgentBrandingPayload{}, false
 	}
 	data, _ := resp["data"].(map[string]any)
-	raw, err := json.Marshal(data["configuration"])
+	raw, err := json.Marshal(data["branding"])
 	if err != nil {
+		return AgentBrandingPayload{}, false
+	}
+	var bp AgentBrandingPayload
+	if err := json.Unmarshal(raw, &bp); err != nil {
+		return AgentBrandingPayload{}, false
+	}
+	return normalizeAgentBrandingPayload(bp), true
+}
+
+func (a *App) hydrateBrandingCompanion() {
+	if a == nil || a.ipcClient == nil {
 		return
 	}
-	var cfg agentconfig.AgentConfiguration
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return
+	if bp, ok := a.getBrandingCompanion(); ok {
+		a.applyCompanionBrandingPayload(bp)
+		a.updateTrayTooltip()
+		a.EmitEvent("branding:updated", bp)
+		a.Logs.Append("[ipc] branding adotado do serviço (branding:get)")
 	}
-	if strings.TrimSpace(cfg.ClientID) == "" && strings.TrimSpace(cfg.SiteID) == "" {
-		// Serviço ainda sem config resolvida: não grava config vazia; tenta de
-		// novo na próxima reconexão.
-		return
-	}
-	a.AgentConfigMu.Lock()
-	a.AgentConfig = cfg
-	a.AgentConfigMu.Unlock()
-	a.Logs.Append("[ipc] configuração do agente adotada do serviço (config:get)")
 }
 
 // GetLocalMemoriesCompanion consulta Memory Notes via IPC quando companion.

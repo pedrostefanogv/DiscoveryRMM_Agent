@@ -416,6 +416,28 @@ func (a *App) handleCompanionSnapshotEvent(payload map[string]any) {
 	a.updateTrayTooltip()
 }
 
+// handleCompanionBrandingEvent adota um evento branding:updated vindo do
+// serviço via IPC na UI companion (atualiza estado em memória + tooltip do tray).
+func (a *App) handleCompanionBrandingEvent(payload map[string]any) {
+	if a == nil || payload == nil {
+		return
+	}
+	source := any(payload)
+	if inner, ok := payload[ipcEventRawKey]; ok && inner != nil {
+		source = inner
+	}
+	raw, err := json.Marshal(source)
+	if err != nil {
+		return
+	}
+	var bp AgentBrandingPayload
+	if err := json.Unmarshal(raw, &bp); err != nil {
+		return
+	}
+	a.applyCompanionBrandingPayload(bp)
+	a.updateTrayTooltip()
+}
+
 // storeCompanionOnboarding guarda o último estado de onboarding recebido do
 // serviço via snapshot IPC (companion mode). Nil-safe.
 func (a *App) storeCompanionOnboarding(mode string, configured bool, message string, pendingReason string) {
@@ -549,6 +571,9 @@ func (a *App) startIPCClient() {
 				// (GetAgentStatus) refletirem o core que roda no serviço.
 				if name == "agent:status_snapshot" || name == "agent:connectivity" {
 					a.handleCompanionSnapshotEvent(msg.Payload)
+				}
+				if name == "branding:updated" {
+					a.handleCompanionBrandingEvent(msg.Payload)
 				}
 				// Config de debug atualizada no serviço (SetConfig, segurança
 				// remota, bootstrap): adota a config na cópia em memória da UI

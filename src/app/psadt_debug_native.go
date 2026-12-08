@@ -136,14 +136,15 @@ func (a *App) ExecuteNativeVisualNotification(req NativeVisualNotificationReques
 	start := time.Now()
 	defer func() { result.DurationMS = time.Since(start).Milliseconds() }()
 
+	brandDisplay := a.effectiveBrandDisplayName()
 	if strings.TrimSpace(req.Title) == "" {
-		req.Title = "Discovery Agent"
+		req.Title = brandDisplay
 	}
 	if strings.TrimSpace(req.Message) == "" {
 		req.Message = "Teste de notificacao"
 	}
 	if strings.TrimSpace(req.AppName) == "" {
-		req.AppName = "Discovery Agent"
+		req.AppName = brandDisplay
 	}
 
 	return executeNativeVisualNotification(req, &result)

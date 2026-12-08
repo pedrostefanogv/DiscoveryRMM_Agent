@@ -7,6 +7,9 @@ function initColorModeSync() {
       for (var i = 0; i < mutations.length; i += 1) {
         if (mutations[i].attributeName === "data-theme") {
           syncColorMode();
+          if (window.__discoveryAgentBranding) {
+            applyAgentBranding(window.__discoveryAgentBranding);
+          }
           break;
         }
       }
@@ -15,6 +18,150 @@ function initColorModeSync() {
       attributes: true,
       attributeFilter: ["data-theme"],
     });
+  }
+}
+
+function normalizeStrictBrandHex(raw) {
+  var s = String(raw || "").trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+    return (
+      "#" +
+      s.charAt(1) +
+      s.charAt(1) +
+      s.charAt(2) +
+      s.charAt(2) +
+      s.charAt(3) +
+      s.charAt(3)
+    ).toLowerCase();
+  }
+  return "";
+}
+
+function hexRelativeLuminance(hex) {
+  var r = parseInt(hex.slice(1, 3), 16) / 255;
+  var g = parseInt(hex.slice(3, 5), 16) / 255;
+  var b = parseInt(hex.slice(5, 7), 16) / 255;
+  var lin = function (c) {
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+function computeBrandOnAccent(hex) {
+  return hexRelativeLuminance(hex) > 0.35 ? "#111827" : "#ffffff";
+}
+
+function adjustBrandAccentForTheme(hex, isDark) {
+  if (!hex) return "";
+  var lum = hexRelativeLuminance(hex);
+  var r = parseInt(hex.slice(1, 3), 16);
+  var g = parseInt(hex.slice(3, 5), 16);
+  var b = parseInt(hex.slice(5, 7), 16);
+  // Nudge extreme dark colors in dark theme and extreme bright colors in light theme
+  if (isDark && lum < 0.08) {
+    r = Math.round(r + (255 - r) * 0.35);
+    g = Math.round(g + (255 - g) * 0.35);
+    b = Math.round(b + (255 - b) * 0.35);
+  } else if (!isDark && lum > 0.82) {
+    r = Math.round(r * 0.65);
+    g = Math.round(g * 0.65);
+    b = Math.round(b * 0.65);
+  } else {
+    return hex;
+  }
+  var toHex = function (n) {
+    var h = Math.max(0, Math.min(255, n)).toString(16);
+    return h.length === 1 ? "0" + h : h;
+  };
+  return "#" + toHex(r) + toHex(g) + toHex(b);
+}
+
+function sanitizeBrandDataUrl(raw) {
+  var s = String(raw || "").trim();
+  if (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i.test(s)) {
+    return s;
+  }
+  return "";
+}
+
+function pickThemeLogoDataUrl(branding) {
+  if (!branding || typeof branding !== "object") return "";
+  var isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  var darkUrl = sanitizeBrandDataUrl(branding.logoDarkDataUrl);
+  var lightUrl = sanitizeBrandDataUrl(branding.logoLightDataUrl);
+  var legacyUrl = sanitizeBrandDataUrl(branding.logoDataUrl);
+  return isDark
+    ? darkUrl || legacyUrl || lightUrl
+    : lightUrl || legacyUrl || darkUrl;
+}
+
+function applyAgentBranding(payload) {
+  var data = payload && typeof payload === "object" ? payload : {};
+  window.__discoveryAgentBranding = data;
+
+  var appName = String(data.applicationName || "").trim() || "Discovery";
+  var isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  var primary = adjustBrandAccentForTheme(
+    normalizeStrictBrandHex(data.primaryColor),
+    isDark,
+  );
+  var secondary = adjustBrandAccentForTheme(
+    normalizeStrictBrandHex(data.secondaryColor),
+    isDark,
+  );
+
+  var root = document.documentElement;
+  if (primary) {
+    root.style.setProperty("--accent", primary);
+    root.style.setProperty("--on-accent", computeBrandOnAccent(primary));
+  } else {
+    root.style.removeProperty("--accent");
+    root.style.removeProperty("--on-accent");
+  }
+  if (secondary) {
+    root.style.setProperty("--accent-2", secondary);
+  } else {
+    root.style.removeProperty("--accent-2");
+  }
+
+  document.title = appName;
+  var titleEl = document.getElementById("sidebarBrandTitle");
+  if (titleEl) {
+    titleEl.textContent = appName;
+  }
+
+  var logoEl = document.getElementById("sidebarBrandLogo");
+  if (logoEl) {
+    var safeLogo = pickThemeLogoDataUrl(data);
+    if (safeLogo) {
+      logoEl.src = safeLogo;
+      logoEl.alt = appName;
+      logoEl.classList.remove("hidden");
+    } else {
+      logoEl.removeAttribute("src");
+      logoEl.alt = "";
+      logoEl.classList.add("hidden");
+    }
+  }
+
+  if (typeof updateSupportBranding === "function") {
+    updateSupportBranding(data);
+  }
+}
+
+async function loadAgentBranding() {
+  var api = window.go && window.go.app && window.go.app.App;
+  if (!api || typeof api.GetAgentBranding !== "function") {
+    return;
+  }
+  try {
+    var branding = await api.GetAgentBranding();
+    if (branding) {
+      applyAgentBranding(branding);
+    }
+  } catch (_) {
+    // fallback default styles remain intact
   }
 }
 
@@ -668,6 +815,13 @@ async function bootstrapApp() {
   } catch (_) {
     // ignore; a tela de status já foi carregada acima
   }
+
+  if (window.wails && typeof window.wails.on === "function") {
+    window.wails.on("branding:updated", function (payload) {
+      applyAgentBranding(payload);
+    });
+  }
+  await loadAgentBranding();
 
   loadCatalog();
   loadSidebarUser();

@@ -165,13 +165,19 @@ func mergeWorkerDebugConfigFromPayload(cfg WorkerDebugConfig, cmd map[string]any
 	return cfg
 }
 
-// mergeWorkerAgentConfigFromPayload aplica clientId/siteId do payload.
+// mergeWorkerAgentConfigFromPayload aplica clientId/siteId/brandName do payload.
 func mergeWorkerAgentConfigFromPayload(cfg WorkerAgentConfig, cmd map[string]any) WorkerAgentConfig {
 	if v := stringFromWorkerPayload(cmd, "clientId"); v != "" {
 		cfg.ClientID = v
 	}
 	if v := stringFromWorkerPayload(cmd, "siteId"); v != "" {
 		cfg.SiteID = v
+	}
+	if v := stringFromWorkerPayload(cmd, "brandName"); v != "" {
+		configureRemoteConsentBrand(v)
+	}
+	if v := stringFromWorkerPayload(cmd, "brandPrimaryColor"); v != "" {
+		configureRemoteConsentBrandColor(v)
 	}
 	return cfg
 }

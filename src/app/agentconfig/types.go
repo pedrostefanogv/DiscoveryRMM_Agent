@@ -52,6 +52,35 @@ func NormalizeNotificationBackend(raw string) string {
 	}
 }
 
+// AgentBrandingConfig defines global white-label branding settings from the API.
+type AgentBrandingConfig struct {
+	ApplicationName       string `json:"applicationName"`
+	LogoURL               string `json:"logoUrl"`
+	LogoLightURL          string `json:"logoLightUrl"`
+	LogoDarkURL           string `json:"logoDarkUrl"`
+	FaviconURL            string `json:"faviconUrl"`
+	PrimaryColor          string `json:"primaryColor"`
+	SecondaryColor        string `json:"secondaryColor"`
+	SidebarColor          string `json:"sidebarColor"`
+	HeaderColor           string `json:"headerColor"`
+	CompanyName           string `json:"companyName"`
+	CompanyWebsite        string `json:"companyWebsite"`
+	SupportEmail          string `json:"supportEmail"`
+	LoginSubtitle         string `json:"loginSubtitle"`
+	LoginFooterText       string `json:"loginFooterText"`
+	ShowLoginFeatureCards bool   `json:"showLoginFeatureCards"`
+}
+
+// DefaultAgentBrandingConfig returns canonical defaults for AgentBrandingConfig.
+func DefaultAgentBrandingConfig() AgentBrandingConfig {
+	return AgentBrandingConfig{
+		ApplicationName:       "Discovery",
+		PrimaryColor:          "#6366f1",
+		SecondaryColor:        "#ec4899",
+		ShowLoginFeatureCards: true,
+	}
+}
+
 // NotificationThemeConfig defines base colors used by notification UI.
 type NotificationThemeConfig struct {
 	Surface string `json:"surface"`
@@ -188,6 +217,7 @@ type AgentConfiguration struct {
 	AgentUpdate                   selfupdate.Policy               `json:"agentUpdate"`
 	PSADT                         AgentPSADTConfig                `json:"psadt"`
 	Notifications                 AgentNotificationsConfig        `json:"notifications"`
+	BrandingSettings              AgentBrandingConfig             `json:"brandingSettings"`
 	NotificationBranding          AgentNotificationBrandingConfig `json:"notificationBranding"`
 	NotificationPolicies          []AgentNotificationPolicy       `json:"notificationPolicies"`
 	Consolidation                 AgentConsolidationConfig        `json:"consolidation"`
@@ -357,7 +387,8 @@ type SiteConfiguration struct {
 
 // AgentConfigResponse é o wrapper completo retornado por GET /me/configuration (API v1).
 type AgentConfigResponse struct {
-	Server *ServerConfiguration `json:"server"`
-	Client *ClientConfiguration `json:"client"`
-	Site   *SiteConfiguration   `json:"site"`
+	Server           *ServerConfiguration `json:"server"`
+	Client           *ClientConfiguration `json:"client"`
+	Site             *SiteConfiguration   `json:"site"`
+	BrandingSettings *AgentBrandingConfig `json:"brandingSettings"`
 }

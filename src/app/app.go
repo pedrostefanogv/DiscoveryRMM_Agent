@@ -459,6 +459,16 @@ type App struct {
 	activeFileDownloadsMu sync.Mutex
 	activeFileDownloads   map[string]context.CancelFunc
 	lastFileDownloadDir   string
+
+	// White-label / branding cache: no ServiceMode é sincronizado com disco
+	// (ProgramData\Discovery\branding-cache); na UI companion é hidratado via IPC.
+	brandingMu         sync.RWMutex
+	brandingSyncMu     sync.Mutex
+	brandingPayload    AgentBrandingPayload
+	trayIconBytes      []byte
+	brandingReady      bool
+	brandingDiskLoaded bool
+	brandingSyncSeq    uint64
 }
 
 func (a *App) GetRuntimeFlags() RuntimeFlags {

@@ -76,7 +76,7 @@ func (a *App) nativeToastAlert(ctx context.Context, p PsadtAlertPayload) (int, s
 		Message:  strings.TrimSpace(p.Message),
 	}
 	if req.Title == "" {
-		req.Title = "Discovery Agent"
+		req.Title = a.effectiveBrandDisplayName()
 	}
 	if err := runToastAsUser(ctx, req); err != nil {
 		if a != nil {
@@ -133,7 +133,7 @@ func (a *App) nativeModalAlert(ctx context.Context, p PsadtAlertPayload) (int, s
 
 	req := notifyui.CardRequest{
 		Title:    strings.TrimSpace(p.Title),
-		Subtitle: defaultPSADTSubtitleForNative(strings.TrimSpace(p.Subtitle)),
+		Subtitle: defaultPSADTSubtitleForNative(strings.TrimSpace(p.Subtitle), a.effectiveBrandDisplayName()),
 		Message:  strings.TrimSpace(p.Message),
 		// Motivo da notificação (informação/aviso/erro/pergunta) — o glifo
 		// aparece à direita do cabeçalho do cartão.
@@ -196,7 +196,7 @@ func (a *App) nativeProgressAlert(ctx context.Context, p PsadtAlertPayload) (int
 	}
 	title := strings.TrimSpace(p.Title)
 	if title == "" {
-		title = "Discovery Agent"
+		title = a.effectiveBrandDisplayName()
 	}
 	statusText := strings.TrimSpace(p.StatusText)
 	if statusText == "" {
@@ -204,7 +204,7 @@ func (a *App) nativeProgressAlert(ctx context.Context, p PsadtAlertPayload) (int
 	}
 	req := notifyui.ProgressRequest{
 		Title:               title,
-		Subtitle:            defaultPSADTSubtitleForNative(strings.TrimSpace(p.Subtitle)),
+		Subtitle:            defaultPSADTSubtitleForNative(strings.TrimSpace(p.Subtitle), a.effectiveBrandDisplayName()),
 		StatusMessage:       statusText,
 		StatusMessageDetail: strings.TrimSpace(p.Subtitle),
 		Percent:             p.ProgressPercent,
@@ -268,11 +268,16 @@ func mapNativePromptResult(result notifyui.CardResult, p PsadtAlertPayload) stri
 
 // defaultPSADTSubtitleForNative devolve um subtítulo sempre não-vazio (o
 // cartão nativo não reserva linha em branco como o PSADT).
-func defaultPSADTSubtitleForNative(subtitle string) string {
-	if strings.TrimSpace(subtitle) == "" {
-		return "Discovery Agent"
+func defaultPSADTSubtitleForNative(subtitle string, fallbackBrand ...string) string {
+	if s := strings.TrimSpace(subtitle); s != "" {
+		return s
 	}
-	return subtitle
+	for _, b := range fallbackBrand {
+		if s := strings.TrimSpace(b); s != "" {
+			return s
+		}
+	}
+	return defaultBrandDisplayName
 }
 
 // nativePowerCountdown exibe o aviso nativo de restart/shutdown com contador e
@@ -302,7 +307,7 @@ func (a *App) nativePowerCountdown(ctx context.Context, action string, delaySeco
 
 	req := notifyui.CardRequest{
 		Title:    title,
-		Subtitle: "Discovery Agent",
+		Subtitle: defaultPSADTSubtitleForNative("", a.effectiveBrandDisplayName()),
 		Message:  body,
 		Buttons: []notifyui.Button{
 			{ID: "cancel", Label: "Cancelar"},

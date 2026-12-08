@@ -10,6 +10,7 @@ export {
 export {
     APITicket,
     APIWorkflowState,
+    AgentBrandingPayload,
     AgentFileDownloadResult,
     AgentFileItem,
     AgentInfo,

@@ -99,9 +99,24 @@ func parseWorkerOutput(out []byte, target any) error {
 	return json.Unmarshal([]byte(last), target)
 }
 
+func normalizeWorkerCardRequest(req notifyui.CardRequest) notifyui.CardRequest {
+	if strings.TrimSpace(req.Subtitle) == "" {
+		req.Subtitle = defaultBrandDisplayName
+	}
+	return req
+}
+
+func normalizeWorkerProgressRequest(req notifyui.ProgressRequest) notifyui.ProgressRequest {
+	if strings.TrimSpace(req.Subtitle) == "" {
+		req.Subtitle = defaultBrandDisplayName
+	}
+	return req
+}
+
 // runCardAsUser exibe o cartão nativo: na sessão interativa quando o processo
 // já é da sessão do usuário, ou via worker quando o chamador é o serviço.
 func runCardAsUser(ctx context.Context, req notifyui.CardRequest, timeout time.Duration) (notifyui.CardResult, bool) {
+	req = normalizeWorkerCardRequest(req)
 	if sessionIsInteractive() {
 		return notifyui.ShowCard(ctx, req)
 	}
@@ -157,6 +172,7 @@ func runToastAsUser(ctx context.Context, req notifyui.ToastRequest) error {
 
 // runProgressAsUser exibe a janela de progresso (mesma política do cartão).
 func runProgressAsUser(ctx context.Context, req notifyui.ProgressRequest) (notifyui.ProgressResult, bool) {
+	req = normalizeWorkerProgressRequest(req)
 	if sessionIsInteractive() {
 		return notifyui.ShowProgress(ctx, req)
 	}

@@ -48,6 +48,10 @@ func (a *App) trayIconForState(state int32) []byte {
 		if len(a.trayOffline) > 0 {
 			return a.trayOffline
 		}
+	default:
+		if custom := a.cachedTrayIconBytes(); len(custom) > 0 {
+			return custom
+		}
 	}
 	return a.trayIcon
 }
@@ -100,7 +104,7 @@ func (a *App) startTray() {
 	tray := a.app.SystemTray().New()
 	a.systemTray = tray
 
-	tray.SetTooltip("Discovery")
+	tray.SetTooltip(a.effectiveBrandName())
 
 	// Clique simples/duplo: mostra a janela.
 	tray.OnClick(func() {
@@ -172,6 +176,7 @@ func (a *App) startTray() {
 	a.trayReady.Store(true)
 	a.syncTrayVisualState()
 	a.updateTrayMenu()
+	a.updateTrayTooltip()
 	go a.runTrayStateLoop()
 	log.Println("[tray] pronto: icone e menu inicializados (Wails v3 nativo)")
 }
@@ -211,6 +216,23 @@ func (a *App) updateTrayMenu() {
 	})
 }
 
+func formatTrayTooltip(brand string, remoteSessions int32, connected bool) string {
+	b := strings.TrimSpace(brand)
+	if b == "" {
+		b = defaultBrandAppName
+	}
+	if remoteSessions > 0 {
+		if remoteSessions == 1 {
+			return b + " - 1 sessão remota ativa"
+		}
+		return fmt.Sprintf("%s - %d sessões remotas ativas", b, remoteSessions)
+	}
+	if connected {
+		return b + " - Online"
+	}
+	return b + " - Offline"
+}
+
 // updateTrayTooltip atualiza o tooltip do tray com o estado de conexão.
 // Mantém a indicação de sessões remotas ativas quando houver.
 //
@@ -220,13 +242,10 @@ func (a *App) updateTrayTooltip() {
 		return
 	}
 	a.safeTrayAction("tray-tooltip", func() {
+		brand := a.effectiveBrandName()
 		// Sessões remotas ativas têm prioridade na indicação.
 		if count := a.activeRemoteSessions.Load(); count > 0 {
-			if count == 1 {
-				a.systemTray.SetTooltip("Discovery - 1 sessão remota ativa")
-			} else {
-				a.systemTray.SetTooltip(fmt.Sprintf("Discovery - %d sessões remotas ativas", count))
-			}
+			a.systemTray.SetTooltip(formatTrayTooltip(brand, count, false))
 			return
 		}
 
@@ -236,11 +255,7 @@ func (a *App) updateTrayTooltip() {
 			return
 		}
 
-		if a.GetAgentStatus().Connected {
-			a.systemTray.SetTooltip("Discovery - Online")
-		} else {
-			a.systemTray.SetTooltip("Discovery - Offline")
-		}
+		a.systemTray.SetTooltip(formatTrayTooltip(brand, 0, a.GetAgentStatus().Connected))
 	})
 }
 
@@ -259,22 +274,23 @@ func (a *App) updateTrayIdleState(idle bool, supported bool) {
 	}
 
 	a.safeTrayAction("tray-idle-state", func() {
+		brand := a.effectiveBrandName()
 		if !efficiencyModeEnabled {
-			a.systemTray.SetTooltip("Discovery")
+			a.systemTray.SetTooltip(brand)
 			return
 		}
 
 		if !supported {
-			a.systemTray.SetTooltip("Discovery")
+			a.systemTray.SetTooltip(brand)
 			return
 		}
 
 		if idle {
-			a.systemTray.SetTooltip("Discovery - Modo de eficiência ativo (aguardo)")
+			a.systemTray.SetTooltip(brand + " - Modo de eficiência ativo (aguardo)")
 			return
 		}
 
-		a.systemTray.SetTooltip("Discovery - Processando")
+		a.systemTray.SetTooltip(brand + " - Processando")
 	})
 }
 
@@ -286,21 +302,16 @@ func (a *App) syncRemoteSessionTray() {
 	}
 
 	a.safeTrayAction("tray-remote-session", func() {
+		brand := a.effectiveBrandName()
 		count := a.activeRemoteSessions.Load()
 		if count <= 0 {
 			if efficiencyModeEnabled {
-				a.systemTray.SetTooltip("Discovery")
+				a.systemTray.SetTooltip(brand)
 			} else {
 				a.updateTrayTooltip()
 			}
 			return
 		}
-		tooltip := "Discovery"
-		if count == 1 {
-			tooltip = "Discovery - 1 sessão remota ativa"
-		} else {
-			tooltip = fmt.Sprintf("Discovery - %d sessões remotas ativas", count)
-		}
-		a.systemTray.SetTooltip(tooltip)
+		a.systemTray.SetTooltip(formatTrayTooltip(brand, count, false))
 	})
 }

@@ -18,6 +18,7 @@ type ConsentConfig struct {
 	Title         string
 	Message       string
 	Operator      string
+	BrandName     string
 	PolicySource  string
 }
 
@@ -26,6 +27,8 @@ type BannerConfig struct {
 	Enabled         bool
 	Text            string
 	Operator        string
+	BrandName       string
+	AccentColor     string
 	AllowDisconnect bool
 }
 
@@ -45,6 +48,7 @@ type ConsentRequest struct {
 	Title         string
 	Message       string
 	Operator      string
+	BrandName     string
 	Timeout       time.Duration
 	TimeoutAction string
 }
@@ -65,6 +69,8 @@ type BannerOptions struct {
 	SessionID       string
 	Operator        string
 	Text            string
+	BrandName       string
+	AccentColor     string
 	AllowDisconnect bool
 	MonitorIndex    int
 }
@@ -96,6 +102,10 @@ func ParseConsentConfig(payload map[string]any) *ConsentConfig {
 		return nil
 	}
 
+	brandName := strings.TrimSpace(toString(raw["brandName"]))
+	if brandName == "" {
+		brandName = strings.TrimSpace(toString(payload["brandName"]))
+	}
 	cfg := &ConsentConfig{
 		Required:      toBool(raw["required"]),
 		Mode:          strings.ToLower(strings.TrimSpace(toString(raw["mode"]))),
@@ -104,6 +114,7 @@ func ParseConsentConfig(payload map[string]any) *ConsentConfig {
 		Title:         strings.TrimSpace(toString(raw["title"])),
 		Message:       strings.TrimSpace(toString(raw["message"])),
 		Operator:      strings.TrimSpace(toString(raw["operator"])),
+		BrandName:     brandName,
 		PolicySource:  strings.TrimSpace(toString(raw["policySource"])),
 	}
 	if cfg.Timeout < 10 {
@@ -137,10 +148,20 @@ func ParseBannerConfig(payload map[string]any) *BannerConfig {
 	if !ok || raw == nil {
 		return nil
 	}
+	brandName := strings.TrimSpace(toString(raw["brandName"]))
+	if brandName == "" {
+		brandName = strings.TrimSpace(toString(payload["brandName"]))
+	}
+	accentColor := strings.TrimSpace(toString(raw["accentColor"]))
+	if accentColor == "" {
+		accentColor = strings.TrimSpace(toString(payload["brandPrimaryColor"]))
+	}
 	return &BannerConfig{
 		Enabled:         toBool(raw["enabled"]),
 		Text:            strings.TrimSpace(toString(raw["text"])),
 		Operator:        strings.TrimSpace(toString(raw["operator"])),
+		BrandName:       brandName,
+		AccentColor:     accentColor,
 		AllowDisconnect: toBool(raw["allowDisconnect"]),
 	}
 }
@@ -172,6 +193,7 @@ func (c *ConsentConfig) PromptRequest(sessionID string) ConsentRequest {
 		Title:         c.Title,
 		Message:       c.Message,
 		Operator:      c.Operator,
+		BrandName:     c.BrandName,
 		Timeout:       timeout,
 		TimeoutAction: c.TimeoutAction,
 	}

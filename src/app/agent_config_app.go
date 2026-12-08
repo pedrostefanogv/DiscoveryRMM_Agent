@@ -19,6 +19,9 @@ func (a *App) setAgentConfiguration(cfg agentconfig.AgentConfiguration) {
 	a.AgentConfigMu.Unlock()
 	a.persistAgentRoutingContext(cfg)
 	a.applyAgentConfiguration(cfg)
+	configureRemoteConsentBrand(a.effectiveBrandDisplayName())
+	configureRemoteConsentBrandColor(cfg.BrandingSettings.PrimaryColor)
+	a.applyBrandingFromAgentConfig(cfg.BrandingSettings)
 	clientChanged := strings.TrimSpace(previous.ClientID) != strings.TrimSpace(cfg.ClientID)
 	siteChanged := strings.TrimSpace(previous.SiteID) != strings.TrimSpace(cfg.SiteID)
 	// Transferência de site/cliente: descarta a identidade resolvida do suporte.

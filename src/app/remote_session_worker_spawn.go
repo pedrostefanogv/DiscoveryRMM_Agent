@@ -159,6 +159,12 @@ func injectWorkerRuntimeHints(a *App, payload map[string]any) {
 		if v := strings.TrimSpace(agentCfg.SiteID); v != "" {
 			payload["siteId"] = v
 		}
+		if v := strings.TrimSpace(a.effectiveBrandDisplayName()); v != "" {
+			payload["brandName"] = v
+		}
+		if v := strings.TrimSpace(agentCfg.BrandingSettings.PrimaryColor); v != "" {
+			payload["brandPrimaryColor"] = v
+		}
 	}
 	if until := workerConptyBlockedUntil(); until.After(time.Now()) {
 		payload["conptyBlockedUntil"] = until.UTC().Format(time.RFC3339)

@@ -7,6 +7,8 @@ import "fmt"
 type BannerOptions struct {
 	Operator        string
 	Text            string
+	BrandName       string
+	AccentColor     string
 	AllowDisconnect bool
 	MonitorIndex    int
 }

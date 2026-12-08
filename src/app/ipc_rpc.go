@@ -51,6 +51,8 @@ func (a *App) handleIPCRequest(ctx context.Context, payload map[string]any) map[
 		return a.ipcRPCConfigGet()
 	case "config:set":
 		return a.ipcRPCConfigSet(payload)
+	case "branding:get":
+		return a.ipcRPCBrandingGet()
 	case "debug:get":
 		return a.ipcRPCDebugGet()
 	case "debug:set":
@@ -270,6 +272,11 @@ func (a *App) ipcRPCRuntimeDiag() map[string]any {
 func (a *App) ipcRPCConfigGet() map[string]any {
 	cfg := a.GetAgentConfiguration()
 	return map[string]any{"ok": true, "data": map[string]any{"configuration": cfg}}
+}
+
+// ipcRPCBrandingGet devolve o payload de branding (com logos data-URI já em cache no serviço).
+func (a *App) ipcRPCBrandingGet() map[string]any {
+	return map[string]any{"ok": true, "data": map[string]any{"branding": a.GetAgentBranding()}}
 }
 
 // ipcRPCInventorySnapshot devolve o último inventário em cache.

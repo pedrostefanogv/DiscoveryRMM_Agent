@@ -61,10 +61,32 @@
 
   // Cria um proxy que intercepta chamadas a window.go.app.App.*
   function createGoBridge() {
+    var explicitMethods = {
+      GetAgentBranding: function () {
+        var headers = { 'Content-Type': 'application/json' };
+        if (debugAuthToken) {
+          headers['Authorization'] = 'Bearer ' + debugAuthToken;
+          headers['X-Discovery-Debug-Token'] = debugAuthToken;
+        }
+        return fetch(API_BASE + 'GetAgentBranding', { method: 'GET', headers: headers })
+          .then(function (response) {
+            if (!response.ok) {
+              return response.json().then(function (err) {
+                throw new Error((err && err.error) || 'HTTP ' + response.status);
+              });
+            }
+            return response.json();
+          });
+      }
+    };
+
     var handler = {
       get: function (target, methodName) {
         if (typeof methodName !== 'string') {
           return target[methodName];
+        }
+        if (Object.prototype.hasOwnProperty.call(explicitMethods, methodName)) {
+          return explicitMethods[methodName];
         }
 
         // Retorna uma função que faz a chamada HTTP
@@ -151,6 +173,11 @@
         var parsed = JSON.parse(msg.data);
         var eventType = parsed.event;
         var eventData = parsed.data;
+        if (eventType === 'branding:updated' && typeof eventData === 'string') {
+          try {
+            eventData = JSON.parse(eventData);
+          } catch (_) {}
+        }
         var callbacks = sseListeners[eventType];
         if (callbacks && callbacks.length > 0) {
           for (var i = 0; i < callbacks.length; i++) {

@@ -22,10 +22,12 @@ import (
 // ── Prompt de consentimento (PSADT primário, nativo como fallback) ─────────
 
 var (
-	remoteConsentRuntimeMu sync.Mutex
-	remoteConsentAPI       string
-	remoteConsentToken     string
-	remoteConsentAgentID   string
+	remoteConsentRuntimeMu  sync.Mutex
+	remoteConsentAPI        string
+	remoteConsentToken      string
+	remoteConsentAgentID    string
+	remoteConsentBrand      string
+	remoteConsentBrandColor string
 )
 
 // configureRemoteConsentRuntime injeta endpoint/token/agentId VIVOS do processo
@@ -37,6 +39,32 @@ func configureRemoteConsentRuntime(apiBase, token, agentID string) {
 	remoteConsentAPI = strings.TrimSpace(apiBase)
 	remoteConsentToken = strings.TrimSpace(token)
 	remoteConsentAgentID = strings.TrimSpace(agentID)
+}
+
+func configureRemoteConsentBrand(brand string) {
+	remoteConsentRuntimeMu.Lock()
+	defer remoteConsentRuntimeMu.Unlock()
+	remoteConsentBrand = strings.TrimSpace(brand)
+}
+
+func effectiveRemoteConsentBrand() string {
+	remoteConsentRuntimeMu.Lock()
+	brand := remoteConsentBrand
+	remoteConsentRuntimeMu.Unlock()
+	return strings.TrimSpace(brand)
+}
+
+func configureRemoteConsentBrandColor(color string) {
+	remoteConsentRuntimeMu.Lock()
+	defer remoteConsentRuntimeMu.Unlock()
+	remoteConsentBrandColor = strings.TrimSpace(color)
+}
+
+func effectiveRemoteConsentBrandColor() string {
+	remoteConsentRuntimeMu.Lock()
+	color := remoteConsentBrandColor
+	remoteConsentRuntimeMu.Unlock()
+	return strings.TrimSpace(color)
 }
 
 // remoteConsentPrompt abre o prompt de consentimento do desktop. Ordem:
@@ -60,6 +88,10 @@ func remoteConsentPrompt(ctx context.Context, req remotesession.ConsentRequest) 
 			PromptBackend: "none",
 			DecidedAt:     time.Now().UTC(),
 		}
+	}
+
+	if strings.TrimSpace(req.BrandName) == "" {
+		req.BrandName = effectiveRemoteConsentBrand()
 	}
 
 	if decision, ok := nativeConsentPrompt(ctx, req); ok {
@@ -156,9 +188,19 @@ func wireRemoteConsentManager(mgr *remotesession.Manager) {
 	mgr.SetSessionStatusFetcher(fetchRemoteSessionStatus)
 	// Banner: informativo e click-through (não captura cliques do app em uso).
 	mgr.SetBannerFactory(func(opts remotesession.BannerOptions) (remotesession.SessionBanner, error) {
+		brandName := strings.TrimSpace(opts.BrandName)
+		if brandName == "" {
+			brandName = effectiveRemoteConsentBrand()
+		}
+		accentColor := strings.TrimSpace(opts.AccentColor)
+		if accentColor == "" {
+			accentColor = effectiveRemoteConsentBrandColor()
+		}
 		return screen.NewSessionBanner(screen.BannerOptions{
 			Operator:        opts.Operator,
 			Text:            opts.Text,
+			BrandName:       brandName,
+			AccentColor:     accentColor,
 			AllowDisconnect: opts.AllowDisconnect,
 			MonitorIndex:    opts.MonitorIndex,
 		})

@@ -208,7 +208,7 @@ func (a *App) showNativePowerCountdown(action string, delaySeconds int, message 
 
 	req := notifyui.CardRequest{
 		Title:            title,
-		Subtitle:         "Discovery Agent",
+		Subtitle:         defaultPSADTSubtitleForNative("", a.effectiveBrandDisplayName()),
 		Message:          body,
 		Buttons:          buttons,
 		DefaultButtonID:  "proceed",

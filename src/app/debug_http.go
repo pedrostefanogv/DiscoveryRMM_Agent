@@ -562,6 +562,11 @@ func (a *App) serveDebugAPI(w http.ResponseWriter, r *http.Request, srv *debught
 		return
 	}
 
+	if methodName == "GetAgentBranding" {
+		a.writeAPIJSON(w, http.StatusOK, a.GetAgentBranding())
+		return
+	}
+
 	// Use reflection to call the method on App
 	v := reflect.ValueOf(a)
 	m := v.MethodByName(methodName)

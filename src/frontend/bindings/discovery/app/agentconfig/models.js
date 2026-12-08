@@ -11,6 +11,135 @@ import { Create as $Create } from "/wails/runtime.js";
 import * as selfupdate$0 from "../core/selfupdate/models.js";
 
 /**
+ * AgentBrandingConfig defines global white-label branding settings from the API.
+ */
+export class AgentBrandingConfig {
+    /**
+     * Creates a new AgentBrandingConfig instance.
+     * @param {Partial<AgentBrandingConfig>} [$$source = {}] - The source object to create the AgentBrandingConfig.
+     */
+    constructor($$source = {}) {
+        if (!("applicationName" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["applicationName"] = "";
+        }
+        if (!("logoUrl" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["logoUrl"] = "";
+        }
+        if (!("logoLightUrl" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["logoLightUrl"] = "";
+        }
+        if (!("logoDarkUrl" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["logoDarkUrl"] = "";
+        }
+        if (!("faviconUrl" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["faviconUrl"] = "";
+        }
+        if (!("primaryColor" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["primaryColor"] = "";
+        }
+        if (!("secondaryColor" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["secondaryColor"] = "";
+        }
+        if (!("sidebarColor" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["sidebarColor"] = "";
+        }
+        if (!("headerColor" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["headerColor"] = "";
+        }
+        if (!("companyName" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["companyName"] = "";
+        }
+        if (!("companyWebsite" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["companyWebsite"] = "";
+        }
+        if (!("supportEmail" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["supportEmail"] = "";
+        }
+        if (!("loginSubtitle" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["loginSubtitle"] = "";
+        }
+        if (!("loginFooterText" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["loginFooterText"] = "";
+        }
+        if (!("showLoginFeatureCards" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["showLoginFeatureCards"] = false;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new AgentBrandingConfig instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {AgentBrandingConfig}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new AgentBrandingConfig(/** @type {Partial<AgentBrandingConfig>} */($$parsedSource));
+    }
+}
+
+/**
  * AgentConfiguration defines the configuration schema returned by /api/v1/agent-auth/me/configuration.
  * It is used to control what features should be enabled on the agent.
  */
@@ -241,6 +370,13 @@ export class AgentConfiguration {
              */
             this["notifications"] = (new AgentNotificationsConfig());
         }
+        if (!("brandingSettings" in $$source)) {
+            /**
+             * @member
+             * @type {AgentBrandingConfig}
+             */
+            this["brandingSettings"] = (new AgentBrandingConfig());
+        }
         if (!("notificationBranding" in $$source)) {
             /**
              * @member
@@ -358,11 +494,12 @@ export class AgentConfiguration {
         const $$createField29_0 = $$createType1;
         const $$createField30_0 = $$createType2;
         const $$createField31_0 = $$createType3;
-        const $$createField32_0 = $$createType5;
+        const $$createField32_0 = $$createType4;
         const $$createField33_0 = $$createType6;
         const $$createField34_0 = $$createType7;
-        const $$createField41_0 = $$createType9;
-        const $$createField42_0 = $$createType11;
+        const $$createField35_0 = $$createType8;
+        const $$createField42_0 = $$createType10;
+        const $$createField43_0 = $$createType12;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("agentUpdate" in $$parsedSource) {
             $$parsedSource["agentUpdate"] = $$createField28_0($$parsedSource["agentUpdate"]);
@@ -373,23 +510,26 @@ export class AgentConfiguration {
         if ("notifications" in $$parsedSource) {
             $$parsedSource["notifications"] = $$createField30_0($$parsedSource["notifications"]);
         }
+        if ("brandingSettings" in $$parsedSource) {
+            $$parsedSource["brandingSettings"] = $$createField31_0($$parsedSource["brandingSettings"]);
+        }
         if ("notificationBranding" in $$parsedSource) {
-            $$parsedSource["notificationBranding"] = $$createField31_0($$parsedSource["notificationBranding"]);
+            $$parsedSource["notificationBranding"] = $$createField32_0($$parsedSource["notificationBranding"]);
         }
         if ("notificationPolicies" in $$parsedSource) {
-            $$parsedSource["notificationPolicies"] = $$createField32_0($$parsedSource["notificationPolicies"]);
+            $$parsedSource["notificationPolicies"] = $$createField33_0($$parsedSource["notificationPolicies"]);
         }
         if ("consolidation" in $$parsedSource) {
-            $$parsedSource["consolidation"] = $$createField33_0($$parsedSource["consolidation"]);
+            $$parsedSource["consolidation"] = $$createField34_0($$parsedSource["consolidation"]);
         }
         if ("rollout" in $$parsedSource) {
-            $$parsedSource["rollout"] = $$createField34_0($$parsedSource["rollout"]);
+            $$parsedSource["rollout"] = $$createField35_0($$parsedSource["rollout"]);
         }
         if ("maintenanceWindow" in $$parsedSource) {
-            $$parsedSource["maintenanceWindow"] = $$createField41_0($$parsedSource["maintenanceWindow"]);
+            $$parsedSource["maintenanceWindow"] = $$createField42_0($$parsedSource["maintenanceWindow"]);
         }
         if ("mcpToolPolicy" in $$parsedSource) {
-            $$parsedSource["mcpToolPolicy"] = $$createField42_0($$parsedSource["mcpToolPolicy"]);
+            $$parsedSource["mcpToolPolicy"] = $$createField43_0($$parsedSource["mcpToolPolicy"]);
         }
         return new AgentConfiguration(/** @type {Partial<AgentConfiguration>} */($$parsedSource));
     }
@@ -428,7 +568,7 @@ export class AgentConsolidationConfig {
      * @returns {AgentConsolidationConfig}
      */
     static createFrom($$source = {}) {
-        const $$createField1_0 = $$createType13;
+        const $$createField1_0 = $$createType14;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("policies" in $$parsedSource) {
             $$parsedSource["policies"] = $$createField1_0($$parsedSource["policies"]);
@@ -567,7 +707,7 @@ export class AgentNotificationBrandingConfig {
      * @returns {AgentNotificationBrandingConfig}
      */
     static createFrom($$source = {}) {
-        const $$createField3_0 = $$createType14;
+        const $$createField3_0 = $$createType15;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("theme" in $$parsedSource) {
             $$parsedSource["theme"] = $$createField3_0($$parsedSource["theme"]);
@@ -637,8 +777,8 @@ export class AgentNotificationPolicy {
      * @returns {AgentNotificationPolicy}
      */
     static createFrom($$source = {}) {
-        const $$createField4_0 = $$createType15;
-        const $$createField5_0 = $$createType17;
+        const $$createField4_0 = $$createType16;
+        const $$createField5_0 = $$createType18;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("styleOverride" in $$parsedSource) {
             $$parsedSource["styleOverride"] = $$createField4_0($$parsedSource["styleOverride"]);
@@ -838,9 +978,9 @@ export class AgentPSADTConfig {
      * @returns {AgentPSADTConfig}
      */
     static createFrom($$source = {}) {
-        const $$createField8_0 = $$createType18;
-        const $$createField9_0 = $$createType18;
-        const $$createField10_0 = $$createType18;
+        const $$createField8_0 = $$createType19;
+        const $$createField9_0 = $$createType19;
+        const $$createField10_0 = $$createType19;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("successExitCodes" in $$parsedSource) {
             $$parsedSource["successExitCodes"] = $$createField8_0($$parsedSource["successExitCodes"]);
@@ -930,8 +1070,8 @@ export class AgentRolloutConfig {
      * @returns {AgentRolloutConfig}
      */
     static createFrom($$source = {}) {
-        const $$createField6_0 = $$createType19;
-        const $$createField7_0 = $$createType19;
+        const $$createField6_0 = $$createType20;
+        const $$createField7_0 = $$createType20;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("allowedNotificationEventTypes" in $$parsedSource) {
             $$parsedSource["allowedNotificationEventTypes"] = $$createField6_0($$parsedSource["allowedNotificationEventTypes"]);
@@ -978,7 +1118,7 @@ export class MCPToolPolicyConfig {
      * @returns {MCPToolPolicyConfig}
      */
     static createFrom($$source = {}) {
-        const $$createField1_0 = $$createType19;
+        const $$createField1_0 = $$createType20;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("allow" in $$parsedSource) {
             $$parsedSource["allow"] = $$createField1_0($$parsedSource["allow"]);
@@ -1068,7 +1208,7 @@ export class MaintenanceWindowConfig {
      * @returns {MaintenanceWindowConfig}
      */
     static createFrom($$source = {}) {
-        const $$createField1_0 = $$createType18;
+        const $$createField1_0 = $$createType19;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("daysOfWeek" in $$parsedSource) {
             $$parsedSource["daysOfWeek"] = $$createField1_0($$parsedSource["daysOfWeek"]);
@@ -1147,20 +1287,21 @@ export class NotificationThemeConfig {
 const $$createType0 = selfupdate$0.Policy.createFrom;
 const $$createType1 = AgentPSADTConfig.createFrom;
 const $$createType2 = AgentNotificationsConfig.createFrom;
-const $$createType3 = AgentNotificationBrandingConfig.createFrom;
-const $$createType4 = AgentNotificationPolicy.createFrom;
-const $$createType5 = $Create.Array($$createType4);
-const $$createType6 = AgentConsolidationConfig.createFrom;
-const $$createType7 = AgentRolloutConfig.createFrom;
-const $$createType8 = MaintenanceWindowConfig.createFrom;
-const $$createType9 = $Create.Nullable($$createType8);
-const $$createType10 = MCPToolPolicyConfig.createFrom;
-const $$createType11 = $Create.Nullable($$createType10);
-const $$createType12 = AgentConsolidationPolicy.createFrom;
-const $$createType13 = $Create.Array($$createType12);
-const $$createType14 = NotificationThemeConfig.createFrom;
-const $$createType15 = AgentNotificationStyleOverride.createFrom;
-const $$createType16 = AgentNotificationAction.createFrom;
-const $$createType17 = $Create.Array($$createType16);
-const $$createType18 = $Create.Array($Create.Any);
+const $$createType3 = AgentBrandingConfig.createFrom;
+const $$createType4 = AgentNotificationBrandingConfig.createFrom;
+const $$createType5 = AgentNotificationPolicy.createFrom;
+const $$createType6 = $Create.Array($$createType5);
+const $$createType7 = AgentConsolidationConfig.createFrom;
+const $$createType8 = AgentRolloutConfig.createFrom;
+const $$createType9 = MaintenanceWindowConfig.createFrom;
+const $$createType10 = $Create.Nullable($$createType9);
+const $$createType11 = MCPToolPolicyConfig.createFrom;
+const $$createType12 = $Create.Nullable($$createType11);
+const $$createType13 = AgentConsolidationPolicy.createFrom;
+const $$createType14 = $Create.Array($$createType13);
+const $$createType15 = NotificationThemeConfig.createFrom;
+const $$createType16 = AgentNotificationStyleOverride.createFrom;
+const $$createType17 = AgentNotificationAction.createFrom;
+const $$createType18 = $Create.Array($$createType17);
 const $$createType19 = $Create.Array($Create.Any);
+const $$createType20 = $Create.Array($Create.Any);
