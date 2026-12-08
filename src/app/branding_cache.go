@@ -61,6 +61,7 @@ type AgentBrandingPayload struct {
 	LogoLightDataURL string `json:"logoLightDataUrl"`
 	LogoDarkDataURL  string `json:"logoDarkDataUrl"`
 	LogoDataURL      string `json:"logoDataUrl"`
+	FaviconDataURL   string `json:"faviconDataUrl,omitempty"`
 }
 
 type brandingManifestSlot struct {
@@ -110,6 +111,9 @@ func brandingPayloadFromConfig(cfg agentconfig.AgentBrandingConfig, prev AgentBr
 	if norm.LogoURL != "" {
 		out.LogoDataURL = prev.LogoDataURL
 	}
+	if norm.FaviconURL != "" {
+		out.FaviconDataURL = prev.FaviconDataURL
+	}
 	return out
 }
 
@@ -142,6 +146,9 @@ func normalizeAgentBrandingPayload(in AgentBrandingPayload) AgentBrandingPayload
 	if isSafeBrandingDataURI(in.LogoDataURL) {
 		out.LogoDataURL = in.LogoDataURL
 	}
+	if _, ok := decodeBrandingTrayIconDataURI(in.FaviconDataURL); ok {
+		out.FaviconDataURL = strings.TrimSpace(in.FaviconDataURL)
+	}
 	return out
 }
 
@@ -168,6 +175,30 @@ func isSafeBrandingDataURI(raw string) bool {
 	return strings.HasPrefix(s, "data:image/png;base64,") ||
 		strings.HasPrefix(s, "data:image/jpeg;base64,") ||
 		strings.HasPrefix(s, "data:image/webp;base64,")
+}
+
+func decodeBrandingTrayIconDataURI(raw string) ([]byte, bool) {
+	s := strings.TrimSpace(raw)
+	var b64 string
+	switch {
+	case strings.HasPrefix(s, "data:image/png;base64,"):
+		b64 = strings.TrimPrefix(s, "data:image/png;base64,")
+	case strings.HasPrefix(s, "data:image/x-icon;base64,"):
+		b64 = strings.TrimPrefix(s, "data:image/x-icon;base64,")
+	default:
+		return nil, false
+	}
+	if b64 == "" || base64.StdEncoding.DecodedLen(len(b64)) > maxBrandingFaviconBytes+4 {
+		return nil, false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(decoded) == 0 || len(decoded) > maxBrandingFaviconBytes {
+		return nil, false
+	}
+	if !isTrayCompatibleIconMagic(decoded) {
+		return nil, false
+	}
+	return decoded, true
 }
 
 func brandingCacheDir() string {
@@ -315,11 +346,22 @@ func (a *App) applyCompanionBrandingPayload(rawPayload AgentBrandingPayload) {
 		return
 	}
 	payload := normalizeAgentBrandingPayload(rawPayload)
+	var nextTrayIcon []byte
+	if decoded, ok := decodeBrandingTrayIconDataURI(payload.FaviconDataURL); ok {
+		nextTrayIcon = decoded
+	}
 
 	a.brandingMu.Lock()
+	trayChanged := !bytes.Equal(a.trayIconBytes, nextTrayIcon)
 	a.brandingPayload = payload
+	a.trayIconBytes = nextTrayIcon
 	a.brandingReady = true
 	a.brandingMu.Unlock()
+
+	if trayChanged {
+		a.trayIconState.Store(trayIconStateUnknown)
+		a.syncTrayVisualState()
+	}
 
 	a.AgentConfigMu.Lock()
 	a.AgentConfig.BrandingSettings.ApplicationName = payload.ApplicationName
@@ -368,8 +410,9 @@ func (a *App) loadBrandingCacheFromDisk() {
 			loadedPayload.LogoDataURL = loadCachedBrandingSlotDataURI(dir, slot)
 		}
 		if slot, exists := manifest.Slots[brandingSlotFavicon]; exists {
-			if rawFav, _, okFav := loadCachedBrandingSlotBytes(dir, slot, maxBrandingFaviconBytes, true); okFav && isTrayCompatibleIconMagic(rawFav) {
+			if rawFav, favMime, okFav := loadCachedBrandingSlotBytes(dir, slot, maxBrandingFaviconBytes, true); okFav && isTrayCompatibleIconMagic(rawFav) {
 				loadedTrayIcon = rawFav
+				loadedPayload.FaviconDataURL = encodeBrandingDataURI(favMime, rawFav)
 			}
 		}
 		loadedPayload = normalizeAgentBrandingPayload(loadedPayload)
@@ -529,6 +572,7 @@ func (a *App) syncBrandingAssets(ctx context.Context, rawCfg agentconfig.AgentBr
 				if isFavicon {
 					if isTrayCompatibleIconMagic(cachedBytes) {
 						nextTrayIconBytes = cachedBytes
+						slotDataURIs[slotName] = encodeBrandingDataURI(mimeType, cachedBytes)
 					}
 				} else {
 					slotDataURIs[slotName] = encodeBrandingDataURI(mimeType, cachedBytes)
@@ -550,6 +594,7 @@ func (a *App) syncBrandingAssets(ctx context.Context, rawCfg agentconfig.AgentBr
 					if isFavicon {
 						if isTrayCompatibleIconMagic(cachedBytes) {
 							nextTrayIconBytes = cachedBytes
+							slotDataURIs[slotName] = encodeBrandingDataURI(prevMime, cachedBytes)
 						}
 					} else {
 						slotDataURIs[slotName] = encodeBrandingDataURI(prevMime, cachedBytes)
@@ -577,6 +622,7 @@ func (a *App) syncBrandingAssets(ctx context.Context, rawCfg agentconfig.AgentBr
 		if isFavicon {
 			if isTrayCompatibleIconMagic(imgBytes) {
 				nextTrayIconBytes = imgBytes
+				slotDataURIs[slotName] = encodeBrandingDataURI(mimeType, imgBytes)
 			}
 		} else {
 			slotDataURIs[slotName] = encodeBrandingDataURI(mimeType, imgBytes)
@@ -608,6 +654,7 @@ func (a *App) syncBrandingAssets(ctx context.Context, rawCfg agentconfig.AgentBr
 		LogoLightDataURL: slotDataURIs[brandingSlotLogoLight],
 		LogoDarkDataURL:  slotDataURIs[brandingSlotLogoDark],
 		LogoDataURL:      slotDataURIs[brandingSlotLogo],
+		FaviconDataURL:   slotDataURIs[brandingSlotFavicon],
 	})
 
 	a.brandingMu.Lock()

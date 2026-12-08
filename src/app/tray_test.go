@@ -251,4 +251,39 @@ func TestTrayIconForStateUsesCachedFaviconOnlyForNormalState(t *testing.T) {
 	if got := a.trayIconForState(trayIconStateNormal); string(got) != string(defaultNormal) {
 		t.Fatalf("without custom favicon normal state should fallback to embedded icon, got %x", got)
 	}
+
+	// Companion mode receiving branding:updated with faviconDataUrl must update tray icon live.
+	compTray := &stubSystemTray{}
+	compApp := &App{
+		CoreAgent: coreagent.CoreAgent{
+			RuntimeFlags: RuntimeFlags{ServiceMode: false},
+		},
+		ipcClient:        &IPCClient{},
+		systemTray:       compTray,
+		trayIcon:         defaultNormal,
+		trayProvisioning: provIcon,
+		trayOffline:      offlineIcon,
+	}
+	compApp.trayReady.Store(true)
+	prevCreds := hasServerCredentials
+	hasServerCredentials = func() bool { return true }
+	t.Cleanup(func() { hasServerCredentials = prevCreds })
+	compApp.handleCompanionSnapshotEvent(map[string]any{
+		"name":                 "agent:status_snapshot",
+		"connected":            true,
+		"transportConnected":   true,
+		"onboardingMode":       "normal",
+		"onboardingConfigured": true,
+	})
+
+	compApp.handleCompanionBrandingEvent(map[string]any{
+		"applicationName": "Live Brand",
+		"faviconDataUrl":  encodeBrandingDataURI("image/x-icon", customFavicon),
+	})
+	if string(compApp.trayIconForState(trayIconStateNormal)) != string(customFavicon) {
+		t.Fatalf("companion tray icon was not updated from faviconDataUrl")
+	}
+	if compApp.trayIconState.Load() != trayIconStateNormal {
+		t.Fatalf("trayIconState = %d, want normal (%d)", compApp.trayIconState.Load(), trayIconStateNormal)
+	}
 }

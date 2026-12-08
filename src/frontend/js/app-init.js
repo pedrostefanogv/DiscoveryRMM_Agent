@@ -125,6 +125,23 @@ function applyAgentBranding(payload) {
     root.style.removeProperty("--accent-2");
   }
 
+  var sidebarHex = isDark ? normalizeStrictBrandHex(data.sidebarColor) : "";
+  if (sidebarHex) {
+    root.style.setProperty("--sidebar-bg", sidebarHex);
+  } else {
+    root.style.removeProperty("--sidebar-bg");
+  }
+
+  var activeAccent = isDark ? (secondary || primary) : primary;
+  if (activeAccent) {
+    root.style.setProperty(
+      "--sidebar-active",
+      "color-mix(in srgb, " + activeAccent + " " + (isDark ? "15%" : "12%") + ", transparent)",
+    );
+  } else {
+    root.style.removeProperty("--sidebar-active");
+  }
+
   document.title = appName;
   var titleEl = document.getElementById("sidebarBrandTitle");
   if (titleEl) {
