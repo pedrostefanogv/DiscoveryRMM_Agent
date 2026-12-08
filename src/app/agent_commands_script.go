@@ -154,8 +154,15 @@ func (a *App) handleScriptCommand(parent context.Context, payload any) (bool, in
 	applied := false
 	if !req.DryRun && a != nil && a.AutomationSvc != nil {
 		if len(collectedItems) > 0 {
-			accepted := a.AutomationSvc.SubmitCollectedValues(execCtx, execID, req.ScriptID, collectedItems, cfCtx, "")
-			applied = accepted > 0
+			submitReport := a.AutomationSvc.SubmitCollectedValuesWithReport(execCtx, execID, req.ScriptID, collectedItems, cfCtx, "")
+			applied = submitReport.Accepted > 0
+			if summary := automation.FormatCollectedIssuesSummary(submitReport.Issues); summary != "" {
+				if strings.TrimSpace(result.Output) != "" {
+					result.Output += "\n\n" + summary
+				} else {
+					result.Output = summary
+				}
+			}
 		}
 		if req.WriteOutputToNote {
 			a.AutomationSvc.SubmitScriptNote(execCtx, req.ScriptName, result, "")

@@ -1196,7 +1196,14 @@ func (s *Service) executeTaskAsync(ctx context.Context, agentID string, task Aut
 				s.logf("automacao: task=%s declarou nada a fazer (MDZ_SKIP): %s", strings.TrimSpace(task.TaskID), skipReason)
 			}
 		}
-		s.postCollectedValues(ctx, cfg, executionID, task, collectedItems, cfCtx, correlationID)
+		submitReport := s.postCollectedValues(ctx, cfg, executionID, task, collectedItems, cfCtx, correlationID)
+		if summary := FormatCollectedIssuesSummary(submitReport.Issues); summary != "" {
+			if strings.TrimSpace(result.Output) != "" {
+				result.Output += "\n\n" + summary
+			} else {
+				result.Output = summary
+			}
+		}
 
 		// Tarefa coletora: grava a última linha da saída no campo configurado.
 		s.postCollectorValue(ctx, cfg, task, result, correlationID)
@@ -1505,11 +1512,57 @@ func (s *Service) ClearCustomFieldCtx(executionID string) {
 	s.clearCustomFieldCtx(executionID)
 }
 
+// CollectedSubmitIssue descreve um campo MDZ_COLLECT que não pôde ser persistido
+// (bloqueado localmente pelo runtime cache ou rejeitado pelo servidor).
+type CollectedSubmitIssue struct {
+	Field  string `json:"field"`
+	Reason string `json:"reason"`
+}
+
+// CollectedSubmitReport resume o envio dos valores MDZ_COLLECT de uma execução.
+type CollectedSubmitReport struct {
+	Accepted int                    `json:"accepted"`
+	Issues   []CollectedSubmitIssue `json:"issues,omitempty"`
+}
+
+// FormatCollectedIssuesSummary formata um aviso compacto (sem valores) para anexar
+// à saída da execução quando campos MDZ_COLLECT são bloqueados ou rejeitados.
+func FormatCollectedIssuesSummary(issues []CollectedSubmitIssue) string {
+	if len(issues) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[MDZ_COLLECT] %d campo(s) nao gravado(s):", len(issues))
+	for _, iss := range issues {
+		field := strings.TrimSpace(iss.Field)
+		if field == "" {
+			field = "(sem nome)"
+		}
+		fmt.Fprintf(&sb, "\n  - %s: %s", field, strings.TrimSpace(iss.Reason))
+	}
+	return sb.String()
+}
+
+func collectedFieldLabel(item CollectedValueRequest) string {
+	if item.Name != nil && strings.TrimSpace(*item.Name) != "" {
+		return strings.TrimSpace(*item.Name)
+	}
+	if item.DefinitionID != nil && strings.TrimSpace(*item.DefinitionID) != "" {
+		return strings.TrimSpace(*item.DefinitionID)
+	}
+	return "(sem nome)"
+}
+
 // SubmitCollectedValues valida e envia valores MDZ_COLLECT para execução direta de script.
 // Retorna quantos valores foram aceitos pelo servidor.
 func (s *Service) SubmitCollectedValues(ctx context.Context, executionID, scriptID string, items []CollectedValueRequest, cfCtx *ExecutionCustomFieldCtx, correlationID string) int {
+	return s.SubmitCollectedValuesWithReport(ctx, executionID, scriptID, items, cfCtx, correlationID).Accepted
+}
+
+// SubmitCollectedValuesWithReport valida e envia valores MDZ_COLLECT retornando o resumo de aceitos e falhas.
+func (s *Service) SubmitCollectedValuesWithReport(ctx context.Context, executionID, scriptID string, items []CollectedValueRequest, cfCtx *ExecutionCustomFieldCtx, correlationID string) CollectedSubmitReport {
 	if s == nil || len(items) == 0 {
-		return 0
+		return CollectedSubmitReport{}
 	}
 	cfg := s.getConfig()
 	return s.postCollectedValues(ctx, cfg, executionID, AutomationTask{ScriptID: scriptID}, items, cfCtx, correlationID)
@@ -1536,11 +1589,11 @@ func (s *Service) clearCustomFieldCtx(executionID string) {
 }
 
 // postCollectedValues valida localmente e posta cada valor coletado pelo script.
-func (s *Service) postCollectedValues(ctx context.Context, cfg RuntimeConfig, executionID string, task AutomationTask, items []CollectedValueRequest, cfCtx *ExecutionCustomFieldCtx, correlationID string) int {
+func (s *Service) postCollectedValues(ctx context.Context, cfg RuntimeConfig, executionID string, task AutomationTask, items []CollectedValueRequest, cfCtx *ExecutionCustomFieldCtx, correlationID string) CollectedSubmitReport {
 	if len(items) == 0 {
-		return 0
+		return CollectedSubmitReport{}
 	}
-	accepted := 0
+	var report CollectedSubmitReport
 	taskID := strings.TrimSpace(task.TaskID)
 	scriptID := strings.TrimSpace(task.ScriptID)
 	for i := range items {
@@ -1553,23 +1606,30 @@ func (s *Service) postCollectedValues(ctx context.Context, cfg RuntimeConfig, ex
 			id := scriptID
 			items[i].ScriptID = &id
 		}
+		fieldLabel := collectedFieldLabel(items[i])
 		// Validação local fail-fast.
 		if err := validateCollectedWrite(cfCtx, items[i]); err != nil {
-			s.logf("automacao: campo coletado bloqueado (execucao=%s): %s", executionID, sanitizeCustomFieldErrForLog(err))
+			reason := sanitizeCustomFieldErrForLog(err)
+			s.logf("automacao: campo coletado bloqueado (execucao=%s): %s", executionID, reason)
+			report.Issues = append(report.Issues, CollectedSubmitIssue{Field: fieldLabel, Reason: reason})
 			continue
 		}
 		_, err := s.client.CollectCustomFieldValue(ctx, cfg, items[i], correlationID)
 		if err != nil {
+			var reason string
 			if _, isBiz := err.(*ErrCustomFieldWrite); isBiz {
-				s.logf("automacao: coleta rejeitada pelo servidor (execucao=%s): %s", executionID, sanitizeCustomFieldErrForLog(err))
+				reason = sanitizeCustomFieldErrForLog(err)
+				s.logf("automacao: coleta rejeitada pelo servidor (execucao=%s): %s", executionID, reason)
 			} else {
+				reason = "falha de comunicacao com o servidor"
 				s.logf("automacao: falha de transporte ao postar campo coletado (execucao=%s): %v", executionID, err)
 			}
+			report.Issues = append(report.Issues, CollectedSubmitIssue{Field: fieldLabel, Reason: reason})
 			continue
 		}
-		accepted++
+		report.Accepted++
 	}
-	return accepted
+	return report
 }
 
 func (s *Service) rebuildRecurringSchedules(ctx context.Context, previous, current []AutomationTask) {
