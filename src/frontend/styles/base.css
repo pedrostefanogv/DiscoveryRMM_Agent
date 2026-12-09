@@ -309,10 +309,10 @@ a:hover { text-decoration: underline; }
 /* ================================================================
    AMBIENT BACKGROUND SHAPES
    ================================================================ */
-.bg-shape { position: fixed; z-index: -1; pointer-events: none; filter: blur(96px); opacity: 0.06; }
-.bg-shape-a { top: -16%; right: -12%; width: 38vw; height: 38vw; max-width: 440px; max-height: 440px; background: radial-gradient(circle, var(--accent-2) 0%, transparent 70%); border-radius: 50%; }
-.bg-shape-b { bottom: -18%; left: -6%; width: 34vw; height: 34vw; max-width: 380px; max-height: 380px; background: radial-gradient(circle, var(--accent) 0%, transparent 70%); border-radius: 50%; }
-[data-theme="dark"] .bg-shape { opacity: 0.05; }
+.bg-shape { position: fixed; z-index: -1; pointer-events: none; filter: blur(80px); opacity: 0.15; }
+.bg-shape-a { top: -14%; right: -10%; width: 40vw; height: 40vw; max-width: 480px; max-height: 480px; background: radial-gradient(circle, var(--accent-2) 0%, var(--accent-2) 25%, transparent 72%); border-radius: 50%; }
+.bg-shape-b { bottom: -16%; left: -6%; width: 36vw; height: 36vw; max-width: 420px; max-height: 420px; background: radial-gradient(circle, var(--accent) 0%, var(--accent) 25%, transparent 72%); border-radius: 50%; }
+[data-theme="dark"] .bg-shape { opacity: 0.10; }
 
 /* ================================================================
    APP SHELL

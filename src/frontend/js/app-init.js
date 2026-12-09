@@ -136,7 +136,7 @@ function applyAgentBranding(payload) {
   if (activeAccent) {
     root.style.setProperty(
       "--sidebar-active",
-      "color-mix(in srgb, " + activeAccent + " " + (isDark ? "12%" : "9%") + ", transparent)",
+      "color-mix(in srgb, " + activeAccent + " " + (isDark ? "14%" : "11%") + ", transparent)",
     );
   } else {
     root.style.removeProperty("--sidebar-active");
