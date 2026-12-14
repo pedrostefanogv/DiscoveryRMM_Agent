@@ -48,6 +48,13 @@ func ParseAgentConfiguration(data []byte) (AgentConfiguration, error) {
 		filesTab := true
 		cfg.FilesTabEnabled = &filesTab
 	}
+	if cfg.MaintenanceBannerEnabled == nil {
+		bannerEnabled := true
+		cfg.MaintenanceBannerEnabled = &bannerEnabled
+	}
+	if strings.TrimSpace(cfg.MaintenanceBannerMessage) == "" {
+		cfg.MaintenanceBannerMessage = "Este computador está em manutenção pela equipe de TI."
+	}
 	// agentHomeTab é sempre normalizado (ausente/vazio/inválido → "status").
 	cfg.AgentHomeTab = NormalizeAgentHomeTab(cfg.AgentHomeTab)
 	cfg.BrandingSettings = NormalizeAgentBrandingConfig(cfg.BrandingSettings)
@@ -133,6 +140,10 @@ func parseLegacyAgentConfiguration(data []byte) (AgentConfiguration, error) {
 		AppStoreEnabled:                   getBoolPtr("appStoreEnabled"),
 		UpdatesTabEnabled:                 getBoolPtr("updatesTabEnabled"),
 		FilesTabEnabled:                   getBoolPtr("filesTabEnabled"),
+		MaintenanceEnabled:                ToBool(getAny("maintenanceEnabled")),
+		MaintenanceReason:                 getString("maintenanceReason"),
+		MaintenanceBannerEnabled:          getBoolPtr("maintenanceBannerEnabled"),
+		MaintenanceBannerMessage:          getString("maintenanceBannerMessage"),
 		AutomationP2PWingetInstallEnabled: getBoolPtr("automationP2pWingetInstallEnabled"),
 		AgentHomeTab:                      NormalizeAgentHomeTab(getString("agentHomeTab")),
 		InventoryIntervalHours:            getIntPtr("inventoryIntervalHours"),
@@ -146,6 +157,15 @@ func parseLegacyAgentConfiguration(data []byte) (AgentConfiguration, error) {
 		ResolvedAt:                        getString("resolvedAt"),
 		AgentUpdate:                       selfupdate.DefaultPolicy(),
 		BrandingSettings:                  DefaultAgentBrandingConfig(),
+	}
+	if untilRaw := getString("maintenanceUntilUtc"); untilRaw != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, untilRaw); err == nil {
+			utc := parsed.UTC()
+			cfg.MaintenanceUntilUtc = &utc
+		} else if parsed, err := time.Parse(time.RFC3339, untilRaw); err == nil {
+			utc := parsed.UTC()
+			cfg.MaintenanceUntilUtc = &utc
+		}
 	}
 	if brandingRaw, ok := raw["brandingSettings"]; ok && brandingRaw != nil {
 		switch typed := brandingRaw.(type) {
@@ -466,6 +486,25 @@ func mergeAgentConfigResponse(resp *AgentConfigResponse) AgentConfiguration {
 		boolFromPtr(cli, func(c *ClientConfiguration) *bool { return c.FilesTabEnabled }),
 		serverFilesTab,
 	))
+
+	serverMaintBanner := true
+	if srv.MaintenanceBannerEnabled != nil {
+		serverMaintBanner = *srv.MaintenanceBannerEnabled
+	}
+	cfg.MaintenanceBannerEnabled = boolPtr(resolveBool(
+		boolFromPtr(site, func(s *SiteConfiguration) *bool { return s.MaintenanceBannerEnabled }),
+		boolFromPtr(cli, func(c *ClientConfiguration) *bool { return c.MaintenanceBannerEnabled }),
+		serverMaintBanner,
+	))
+	if srv.MaintenanceBannerMessage != nil && strings.TrimSpace(*srv.MaintenanceBannerMessage) != "" {
+		cfg.MaintenanceBannerMessage = strings.TrimSpace(*srv.MaintenanceBannerMessage)
+	}
+	if cli != nil && cli.MaintenanceBannerMessage != nil && strings.TrimSpace(*cli.MaintenanceBannerMessage) != "" {
+		cfg.MaintenanceBannerMessage = strings.TrimSpace(*cli.MaintenanceBannerMessage)
+	}
+	if site != nil && site.MaintenanceBannerMessage != nil && strings.TrimSpace(*site.MaintenanceBannerMessage) != "" {
+		cfg.MaintenanceBannerMessage = strings.TrimSpace(*site.MaintenanceBannerMessage)
+	}
 
 	// Int fields
 	cfg.InventoryIntervalHours = resolveIntPtr(

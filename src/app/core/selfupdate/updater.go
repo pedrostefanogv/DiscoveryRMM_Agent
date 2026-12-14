@@ -89,7 +89,8 @@ type Updater struct {
 	GetApiServer func() string
 	TempDir      string
 	Logf         func(string, ...any)
-	InvalidateCh <-chan bool
+	InvalidateCh  <-chan bool
+	IsMaintenance func() bool
 
 	// InstallerLogPath é o caminho para o log do instalador NSIS.
 	// Ex.: C:\ProgramData\Discovery\logs\installer.log
@@ -361,6 +362,8 @@ func (u *Updater) Run(ctx context.Context, checkInterval time.Duration) {
 			var err error
 			if !policy.Enabled {
 				u.logf("self-update agendado ignorado: policy disabled")
+			} else if u.IsMaintenance != nil && u.IsMaintenance() {
+				u.logf("self-update agendado ignorado: agente em modo de manutencao")
 			} else if startupPending {
 				err = u.CheckAndUpdate(ctx, false)
 			} else if policy.CheckPeriodically {
@@ -391,6 +394,9 @@ func (u *Updater) Run(ctx context.Context, checkInterval time.Duration) {
 			policy := u.policy()
 			if !policy.Enabled {
 				u.logf("self-update invalidado ignorado: policy disabled")
+				delay = u.nextDelay(checkInterval, startupPending)
+			} else if !force && u.IsMaintenance != nil && u.IsMaintenance() {
+				u.logf("self-update invalidado ignorado: agente em modo de manutencao")
 				delay = u.nextDelay(checkInterval, startupPending)
 			} else if !force && !policy.CheckOnSyncManifest {
 				u.logf("self-update invalidado ignorado: sync-manifest trigger disabled")

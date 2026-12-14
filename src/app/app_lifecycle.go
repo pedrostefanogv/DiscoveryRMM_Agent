@@ -266,6 +266,10 @@ func (a *App) runStagedStartup(ctx context.Context) {
 			log.Println("[startup] inventory-startup: ignorado (agente não provisionado)")
 			return
 		}
+		if a.IsMaintenanceMode() {
+			log.Println("[startup] inventory-startup: ignorado (agente em modo de manutencao)")
+			return
+		}
 
 		done := a.beginActivity("inventario inicial")
 		defer done()

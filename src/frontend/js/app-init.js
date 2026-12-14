@@ -829,6 +829,7 @@ async function bootstrapApp() {
       // Ensure the active tab is visible (fallback to status)
       ensureActiveTabVisible();
     }
+    applyMaintenanceBannerFromConfig(window.__discoveryAgentConfig);
   } catch (_) {
     // ignore; a tela de status já foi carregada acima
   }
@@ -836,6 +837,9 @@ async function bootstrapApp() {
   if (window.wails && typeof window.wails.on === "function") {
     window.wails.on("branding:updated", function (payload) {
       applyAgentBranding(payload);
+    });
+    window.wails.on("maintenance:changed", function (payload) {
+      applyMaintenanceBanner(payload);
     });
   }
   await loadAgentBranding();
@@ -1084,6 +1088,64 @@ function applyAgentHomeTab() {
     loadStatusOverview();
   }
   return "status";
+}
+
+function applyMaintenanceBannerFromConfig(cfg) {
+  if (!cfg || typeof cfg !== "object") {
+    applyMaintenanceBanner({ enabled: false });
+    return;
+  }
+  var bannerEnabled = cfg.maintenanceBannerEnabled !== false;
+  applyMaintenanceBanner({
+    enabled: cfg.maintenanceEnabled === true,
+    reason: cfg.maintenanceReason || "",
+    untilUtc: cfg.maintenanceUntilUtc || "",
+    bannerEnabled: bannerEnabled,
+    bannerMessage:
+      cfg.maintenanceBannerMessage ||
+      "Este computador está em manutenção pela equipe de TI.",
+  });
+}
+
+function applyMaintenanceBanner(state) {
+  var id = "discoveryMaintenanceBanner";
+  var existing = document.getElementById(id);
+  var show =
+    state && state.enabled === true && state.bannerEnabled !== false;
+  if (!show) {
+    if (existing) existing.remove();
+    return;
+  }
+
+  var msg =
+    (state.bannerMessage && String(state.bannerMessage).trim()) ||
+    "Este computador está em manutenção pela equipe de TI.";
+
+  if (!existing) {
+    existing = document.createElement("div");
+    existing.id = id;
+    existing.setAttribute("role", "status");
+    existing.style.cssText =
+      "display:flex;align-items:center;gap:10px;padding:10px 16px;margin:0 0 12px 0;" +
+      "border-radius:10px;border:1px solid rgba(245,158,11,0.35);" +
+      "background:rgba(245,158,11,0.12);color:#fbbf24;font-size:13px;font-weight:500;";
+    var host =
+      document.getElementById("mainMount") ||
+      document.querySelector(".main-content") ||
+      document.body;
+    host.insertBefore(existing, host.firstChild);
+  }
+
+  var extra = "";
+  if (state.untilUtc) {
+    try {
+      var d = new Date(state.untilUtc);
+      if (!isNaN(d.getTime())) {
+        extra = " (até " + d.toLocaleString() + ")";
+      }
+    } catch (_) {}
+  }
+  existing.textContent = "⚠ " + msg + extra;
 }
 
 bootstrapApp();

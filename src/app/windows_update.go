@@ -143,6 +143,9 @@ func (a *App) windowsUpdatesReady() bool {
 // Nunca panica: erros são logados (o loop não pode morrer por causa de uma
 // máquina sem WUA).
 func (a *App) runWindowsUpdateScan(ctx context.Context) {
+	if a.IsMaintenanceMode() {
+		return
+	}
 	if !a.windowsUpdatesReady() {
 		return
 	}
@@ -174,6 +177,9 @@ func (a *App) windowsUpdateSignaturesOfScan(ctx context.Context) (string, string
 // runWindowsUpdateStateProbe roda UM ciclo da sonda barata. Quando a
 // assinatura muda, o InventorySvc dispara scan + upload (trigger=change).
 func (a *App) runWindowsUpdateStateProbe(ctx context.Context) {
+	if a.IsMaintenanceMode() {
+		return
+	}
 	if !a.windowsUpdatesReady() {
 		return
 	}
@@ -212,7 +218,7 @@ func (a *App) reportPendingReboot(ctx context.Context) {
 // ultimo upload e, quando muda, dispara scan+upload com trigger "change"
 // (WU-19/WU-20). Nunca falha o ciclo: erro so loga.
 func (a *App) runThirdPartyInventoryProbe(ctx context.Context) {
-	if a == nil || a.InventorySvc == nil {
+	if a == nil || a.InventorySvc == nil || a.IsMaintenanceMode() {
 		return
 	}
 	changed, err := a.InventorySvc.ThirdPartyInventoryChanged(ctx)

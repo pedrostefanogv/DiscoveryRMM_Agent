@@ -146,6 +146,9 @@ type Service struct {
 	// sem gate: tasks antigas (TaskRespectMaintenanceWindow=false) e agentes
 	// sem config não mudam de comportamento.
 	maintenanceWindowSource MaintenanceWindowSource
+	// maintenanceModeSource, quando configurado, informa se o agente está em
+	// modo de manutenção (pausa todas as tarefas/políticas automáticas).
+	maintenanceModeSource func() bool
 	// deferRetryHook, quando configurado (observabilidade/testes), intercepta
 	// o agendamento do defer de janela feito por deferPackageActionToWindow —
 	// registra o instante agendado sem mudar a API pública. Nil na produção:
@@ -299,6 +302,20 @@ func (s *Service) SetMaintenanceWindowSource(source MaintenanceWindowSource) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.maintenanceWindowSource = source
+}
+
+// SetMaintenanceModeSource injeta a fonte do modo de manutenção do agente.
+func (s *Service) SetMaintenanceModeSource(source func() bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maintenanceModeSource = source
+}
+
+func (s *Service) isMaintenanceMode() bool {
+	s.mu.RLock()
+	fn := s.maintenanceModeSource
+	s.mu.RUnlock()
+	return fn != nil && fn()
 }
 
 // maintenanceWindow devolve a janela efetiva configurada (Window{Enabled:false}
@@ -847,6 +864,9 @@ func (s *Service) triggerImmediate(ctx context.Context, agentID, fingerprint str
 // marcador SQLite — protege contra chamadas repetidas em pouco tempo (ex.: restarts).
 // Chamado pelo App quando o inventário completo é coletado e sincronizado.
 func (s *Service) TriggerAgentCheckInTasks(ctx context.Context) {
+	if s.isMaintenanceMode() {
+		return
+	}
 	cfg := s.getConfig()
 	agentID := strings.TrimSpace(cfg.AgentID)
 	if agentID == "" {
@@ -977,7 +997,7 @@ func (s *Service) prefetchPackageArtifact(ctx context.Context, packages PackageM
 // armar no enfileiramento deixaria a task MUDA se o processo reiniciasse antes
 // de a execução criar a linha (não haveria nada para o watchdog reconciliar).
 func (s *Service) executeTaskAsync(ctx context.Context, agentID string, task AutomationTask, sourceType AutomationExecutionSourceType, triggerType TriggerType, onStart func(), onComplete func(success bool)) bool {
-	if agentID == "" {
+	if agentID == "" || s.isMaintenanceMode() {
 		return false
 	}
 	activeKey := strings.TrimSpace(task.TaskID) + "|" + string(triggerType)

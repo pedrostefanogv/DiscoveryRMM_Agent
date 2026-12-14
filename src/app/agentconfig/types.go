@@ -4,6 +4,7 @@ package agentconfig
 
 import (
 	"strings"
+	"time"
 
 	"discovery/app/core/selfupdate"
 )
@@ -208,6 +209,11 @@ type AgentConfiguration struct {
 	// valor resolvido — o default existe só para payload antigo/incompleto.
 	UpdatesTabEnabled             *bool                           `json:"updatesTabEnabled"`
 	FilesTabEnabled               *bool                           `json:"filesTabEnabled"`
+	MaintenanceEnabled            bool                            `json:"maintenanceEnabled"`
+	MaintenanceReason             string                          `json:"maintenanceReason"`
+	MaintenanceUntilUtc           *time.Time                      `json:"maintenanceUntilUtc"`
+	MaintenanceBannerEnabled      *bool                           `json:"maintenanceBannerEnabled"`
+	MaintenanceBannerMessage      string                          `json:"maintenanceBannerMessage"`
 	AgentHomeTab                  string                          `json:"agentHomeTab"`
 	InventoryIntervalHours        *int                            `json:"inventoryIntervalHours"`
 	AgentHeartbeatIntervalSeconds *int                            `json:"agentHeartbeatIntervalSeconds"`
@@ -272,6 +278,8 @@ type ServerConfiguration struct {
 	// Kill switch da aba "Atualizações". nil = habilitada (default true).
 	UpdatesTabEnabled             *bool  `json:"updatesTabEnabled"`
 	FilesTabEnabled               *bool  `json:"filesTabEnabled"`
+	MaintenanceBannerEnabled      *bool  `json:"maintenanceBannerEnabled"`
+	MaintenanceBannerMessage      *string `json:"maintenanceBannerMessage"`
 	AgentHomeTab                  string `json:"agentHomeTab"`
 	InventoryIntervalHours        int    `json:"inventoryIntervalHours"`
 	AgentUpdatePolicyJSON         string `json:"agentUpdatePolicyJson"`
@@ -323,6 +331,8 @@ type ClientConfiguration struct {
 	// Kill switch da aba "Atualizações". nil = herda o nível superior.
 	UpdatesTabEnabled                *bool                    `json:"updatesTabEnabled"`
 	FilesTabEnabled                  *bool                    `json:"filesTabEnabled"`
+	MaintenanceBannerEnabled         *bool                    `json:"maintenanceBannerEnabled"`
+	MaintenanceBannerMessage         *string                  `json:"maintenanceBannerMessage"`
 	AgentHomeTab                     *string                  `json:"agentHomeTab"`
 	AIIntegrationSettingsJSON        *string                  `json:"aiIntegrationSettingsJson"`
 	InventoryIntervalHours           *int                     `json:"inventoryIntervalHours"`
@@ -362,6 +372,8 @@ type SiteConfiguration struct {
 	// Kill switch da aba "Atualizações". nil = herda o nível superior.
 	UpdatesTabEnabled                *bool                    `json:"updatesTabEnabled"`
 	FilesTabEnabled                  *bool                    `json:"filesTabEnabled"`
+	MaintenanceBannerEnabled         *bool                    `json:"maintenanceBannerEnabled"`
+	MaintenanceBannerMessage         *string                  `json:"maintenanceBannerMessage"`
 	AgentHomeTab                     *string                  `json:"agentHomeTab"`
 	AIIntegrationSettingsJSON        *string                  `json:"aiIntegrationSettingsJson"`
 	InventoryIntervalHours           *int                     `json:"inventoryIntervalHours"`

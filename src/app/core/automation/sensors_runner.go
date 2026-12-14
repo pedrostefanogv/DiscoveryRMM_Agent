@@ -701,6 +701,9 @@ func (s *Service) runSensorsLoop(ctx context.Context, onBeat func()) {
 
 // dispatchDueSensors dispara as coletas devidas respeitando o semáforo.
 func (s *Service) dispatchDueSensors(ctx context.Context) {
+	if s.isMaintenanceMode() {
+		return
+	}
 	sensors, lastRun, disabled := s.sensorStateSnapshot()
 	if disabled || len(sensors) == 0 {
 		return

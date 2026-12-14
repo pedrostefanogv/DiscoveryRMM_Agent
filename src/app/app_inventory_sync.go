@@ -16,6 +16,10 @@ func (a *App) runPeriodicInventorySync(ctx context.Context) {
 	if a == nil {
 		return
 	}
+	if a.IsMaintenanceMode() {
+		log.Printf("[inventory] coleta periodica ignorada: agente em modo de manutencao")
+		return
+	}
 	if !a.isInventoryProvisioned() {
 		log.Printf("[inventory] coleta periodica ignorada: agente nao provisionado")
 		return

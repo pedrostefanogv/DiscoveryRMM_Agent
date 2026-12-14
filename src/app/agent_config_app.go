@@ -37,6 +37,71 @@ func (a *App) setAgentConfiguration(cfg agentconfig.AgentConfiguration) {
 			a.AgentConn.Reload()
 		}
 	}
+	if previous.MaintenanceEnabled != cfg.MaintenanceEnabled {
+		if cfg.MaintenanceEnabled {
+			a.Logs.Append(fmt.Sprintf("[maintenance] modo de manutencao ATIVADO (motivo=%q)", cfg.MaintenanceReason))
+		} else {
+			a.Logs.Append("[maintenance] modo de manutencao DESATIVADO")
+		}
+	}
+	a.EmitEvent("maintenance:changed", a.GetMaintenanceState())
+}
+
+// MaintenanceState representa o estado atual do modo de manutenção para a UI local.
+type MaintenanceState struct {
+	Enabled       bool   `json:"enabled"`
+	Reason        string `json:"reason"`
+	UntilUtc      string `json:"untilUtc,omitempty"`
+	BannerEnabled bool   `json:"bannerEnabled"`
+	BannerMessage string `json:"bannerMessage"`
+}
+
+// IsMaintenanceMode retorna true se o agente estiver em modo de manutenção ativo
+// (respeitando eventual expiração local por MaintenanceUntilUtc quando offline).
+func (a *App) IsMaintenanceMode() bool {
+	if a == nil {
+		return false
+	}
+	a.AgentConfigMu.RLock()
+	cfg := a.AgentConfig
+	a.AgentConfigMu.RUnlock()
+	if !cfg.MaintenanceEnabled {
+		return false
+	}
+	if cfg.MaintenanceUntilUtc != nil && time.Now().UTC().After(*cfg.MaintenanceUntilUtc) {
+		return false
+	}
+	return true
+}
+
+// GetMaintenanceState retorna o estado completo do modo de manutenção para a UI local.
+func (a *App) GetMaintenanceState() MaintenanceState {
+	if a == nil {
+		return MaintenanceState{}
+	}
+	a.AgentConfigMu.RLock()
+	cfg := a.AgentConfig
+	a.AgentConfigMu.RUnlock()
+	enabled := cfg.MaintenanceEnabled
+	if enabled && cfg.MaintenanceUntilUtc != nil && time.Now().UTC().After(*cfg.MaintenanceUntilUtc) {
+		enabled = false
+	}
+	bannerEnabled := cfg.MaintenanceBannerEnabled == nil || *cfg.MaintenanceBannerEnabled
+	bannerMsg := strings.TrimSpace(cfg.MaintenanceBannerMessage)
+	if bannerMsg == "" {
+		bannerMsg = "Este computador está em manutenção pela equipe de TI."
+	}
+	untilStr := ""
+	if cfg.MaintenanceUntilUtc != nil {
+		untilStr = cfg.MaintenanceUntilUtc.UTC().Format(time.RFC3339)
+	}
+	return MaintenanceState{
+		Enabled:       enabled,
+		Reason:        strings.TrimSpace(cfg.MaintenanceReason),
+		UntilUtc:      untilStr,
+		BannerEnabled: bannerEnabled,
+		BannerMessage: bannerMsg,
+	}
 }
 
 func (a *App) persistAgentRoutingContext(cfg agentconfig.AgentConfiguration) {

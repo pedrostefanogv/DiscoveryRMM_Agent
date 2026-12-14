@@ -324,6 +324,8 @@ type Deps struct {
 	RunInterval  time.Duration
 	RunJitterMax time.Duration
 	StartDelay   time.Duration
+	// IsMaintenance, quando configurado, pausa o ciclo automático enquanto o agente estiver em manutenção.
+	IsMaintenance func() bool
 }
 
 // Service orquestra os ciclos de auto-update da Loja.
@@ -393,6 +395,10 @@ func (s *Service) minSpacing() time.Duration {
 // Nunca reinicia o agente; erro de política/varredura encerra o ciclo com log.
 func (s *Service) RunOnce(ctx context.Context) error {
 	if s == nil {
+		return nil
+	}
+	if s.deps.IsMaintenance != nil && s.deps.IsMaintenance() {
+		s.logf("modo de manutenção ativo — auto-update pausado")
 		return nil
 	}
 	// Defensivo: chamador sem contexto não pode panica.
