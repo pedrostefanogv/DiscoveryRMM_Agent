@@ -340,8 +340,11 @@ func executeProcessWithEnv(parent context.Context, executable string, args []str
 	cmd := exec.CommandContext(ctx, executable, args...)
 	processutil.HideWindow(cmd)
 	processutil.ApplyUserContext(ctx, cmd)
+	baseEnv := winget.EnvWithWingetPath(os.Environ())
 	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
+		cmd.Env = append(baseEnv, extraEnv...)
+	} else {
+		cmd.Env = baseEnv
 	}
 	output, err := cmd.CombinedOutput()
 	text := truncateOutput(string(output))

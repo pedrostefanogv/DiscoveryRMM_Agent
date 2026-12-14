@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"discovery/app/core/processutil"
+	"discovery/app/core/winget"
 )
 
 func executeCommand(parent context.Context, cmdType string, payload any) (int, string, string) {
@@ -67,6 +68,14 @@ func executeCommand(parent context.Context, cmdType string, payload any) (int, s
 		// PATH-hijacking and clarify to static analysis that the input is validated.
 		resolved, err := exec.LookPath(command)
 		if err != nil {
+			if strings.EqualFold(command, "winget") || strings.EqualFold(command, "winget.exe") {
+				if exe, _ := winget.ResolveExecutable(); strings.TrimSpace(exe) != "" {
+					resolved = exe
+					err = nil
+				}
+			}
+		}
+		if err != nil {
 			// If not in PATH, accept only absolute or relative-with-extension paths.
 			if !filepath.IsAbs(command) && filepath.Ext(command) == "" {
 				return 2, "", fmt.Sprintf("executavel nao encontrado: %s", command)
@@ -81,6 +90,7 @@ func executeCommand(parent context.Context, cmdType string, payload any) (int, s
 		return 2, "", fmt.Sprintf("tipo de comando desconhecido: %s", cmdType)
 	}
 
+	cmd.Env = winget.EnvWithWingetPath(os.Environ())
 	out, err := cmd.CombinedOutput()
 	output := string(out)
 	if err == nil {
@@ -328,6 +338,7 @@ func executeRestartOrShutdown(_ context.Context, action string, payload any) (in
 
 	// shutdown.exe does not need ctx — it schedules and returns immediately
 	cmd := processutil.HideCommand(shutdownExe, args...)
+	cmd.Env = winget.EnvWithWingetPath(os.Environ())
 	out, err := cmd.CombinedOutput()
 	output := string(out)
 
@@ -344,6 +355,7 @@ func executeRestartOrShutdown(_ context.Context, action string, payload any) (in
 // executeAbortShutdown cancels any scheduled system restart or shutdown.
 func executeAbortShutdown(ctx context.Context) (int, string, string) {
 	cmd := processutil.HideCommandContext(ctx, resolveShutdownExe(), "/a")
+	cmd.Env = winget.EnvWithWingetPath(os.Environ())
 	out, err := cmd.CombinedOutput()
 	output := string(out)
 

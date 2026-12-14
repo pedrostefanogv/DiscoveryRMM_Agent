@@ -97,6 +97,55 @@ func ResolveExecutable() (string, string) {
 	return wingetPath, wingetOrigin
 }
 
+// EnvWithWingetPath devolve uma cópia de baseEnv garantindo que o diretório do
+// winget.exe (quando resolvido fora do PATH, ex.: WindowsApps sob SYSTEM)
+// esteja presente em PATH para processos filhos (PowerShell/cmd/scripts).
+func EnvWithWingetPath(baseEnv []string) []string {
+	exe, _ := ResolveExecutable()
+	if strings.TrimSpace(exe) == "" {
+		return baseEnv
+	}
+	return WithDirInPath(baseEnv, filepath.Dir(exe))
+}
+
+// WithDirInPath garante que dir esteja incluído em PATH na lista de variáveis
+// de ambiente (case-insensitive para a chave PATH e deduplicado).
+func WithDirInPath(baseEnv []string, dir string) []string {
+	trimmedDir := strings.TrimSpace(dir)
+	if trimmedDir == "" || trimmedDir == "." {
+		return baseEnv
+	}
+	out := make([]string, 0, len(baseEnv)+1)
+	foundPath := false
+	for _, entry := range baseEnv {
+		eq := strings.IndexByte(entry, '=')
+		if eq > 0 && strings.EqualFold(entry[:eq], "PATH") {
+			foundPath = true
+			current := entry[eq+1:]
+			already := false
+			for _, part := range strings.Split(current, string(os.PathListSeparator)) {
+				if strings.EqualFold(strings.TrimSpace(part), trimmedDir) {
+					already = true
+					break
+				}
+			}
+			if already {
+				out = append(out, entry)
+			} else if strings.TrimSpace(current) == "" {
+				out = append(out, entry[:eq+1]+trimmedDir)
+			} else {
+				out = append(out, entry[:eq+1]+current+string(os.PathListSeparator)+trimmedDir)
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !foundPath {
+		out = append(out, "PATH="+trimmedDir)
+	}
+	return out
+}
+
 // InvalidateResolvedExecutable descarta o cache (após instalar/atualizar o
 // winget). Seguro para uso concorrente com ResolveExecutable.
 func InvalidateResolvedExecutable() {

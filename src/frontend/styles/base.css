@@ -284,6 +284,30 @@ a:hover { text-decoration: underline; }
   opacity: 1;
 }
 
+.window-chrome-meta .window-meta-maintenance {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 22px; padding: 0 9px; border-radius: 999px;
+  font-size: 0.68rem; font-weight: 600; line-height: 1;
+  max-width: min(460px, calc(100vw - 420px));
+  flex-shrink: 1; min-width: 0;
+  background: #fef3c7;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  color: #92400e;
+  --wails-draggable: no-drag;
+  -webkit-app-region: no-drag;
+}
+[data-theme="dark"] .window-chrome-meta .window-meta-maintenance {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.38);
+  color: #fcd34d;
+}
+.window-meta-maintenance-icon {
+  width: 12px; height: 12px; flex: 0 0 auto;
+}
+.window-meta-maintenance-text {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
 .window-chrome-actions {
   display: flex; align-items: center; gap: 2px;
   position: relative; z-index: 1;

@@ -1121,21 +1121,6 @@ function applyMaintenanceBanner(state) {
     (state.bannerMessage && String(state.bannerMessage).trim()) ||
     "Este computador está em manutenção pela equipe de TI.";
 
-  if (!existing) {
-    existing = document.createElement("div");
-    existing.id = id;
-    existing.setAttribute("role", "status");
-    existing.style.cssText =
-      "display:flex;align-items:center;gap:10px;padding:10px 16px;margin:0 0 12px 0;" +
-      "border-radius:10px;border:1px solid rgba(245,158,11,0.35);" +
-      "background:rgba(245,158,11,0.12);color:#fbbf24;font-size:13px;font-weight:500;";
-    var host =
-      document.getElementById("mainMount") ||
-      document.querySelector(".main-content") ||
-      document.body;
-    host.insertBefore(existing, host.firstChild);
-  }
-
   var extra = "";
   if (state.untilUtc) {
     try {
@@ -1145,7 +1130,33 @@ function applyMaintenanceBanner(state) {
       }
     } catch (_) {}
   }
-  existing.textContent = "⚠ " + msg + extra;
+
+  var fullText = msg + extra;
+  var host =
+    document.getElementById("windowChromeMeta") ||
+    document.getElementById("windowChrome");
+  if (!host) return;
+
+  if (!existing) {
+    existing = document.createElement("span");
+    existing.id = id;
+    existing.className = "window-meta-maintenance";
+    existing.setAttribute("role", "status");
+    existing.innerHTML =
+      '<svg class="window-meta-maintenance-icon" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true">' +
+      '<path d="M756-120 537-339l84-84 219 219-84 84Zm-552 0-84-84 276-276-68-68-28 28-51-51v82l-28 28-121-121 28-28h82l-50-50 142-142q20-20 43-29t47-9q24 0 47 9t43 29l-92 92 50 50-28 28 68 68 90-90q-4-11-6.5-23t-2.5-24q0-59 40.5-99.5T701-841q15 0 28.5 3t27.5 9l-99 99 72 72 99-99q7 14 9.5 27.5T841-701q0 59-40.5 99.5T701-561q-12 0-24-2t-23-7L204-120Z"/>' +
+      '</svg>' +
+      '<span class="window-meta-maintenance-text"></span>';
+    host.appendChild(existing);
+  }
+
+  var textEl = existing.querySelector(".window-meta-maintenance-text");
+  if (textEl) {
+    textEl.textContent = fullText;
+  } else {
+    existing.textContent = fullText;
+  }
+  existing.title = fullText;
 }
 
 bootstrapApp();
