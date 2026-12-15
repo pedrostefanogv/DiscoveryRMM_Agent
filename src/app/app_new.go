@@ -458,8 +458,10 @@ func (a *App) initAutomationWiring() {
 				continue
 			}
 			items = append(items, p2pPreloadPackage{
-				PackageID:  packageID,
-				ActionType: string(pkg.ActionType),
+				PackageID:        packageID,
+				ActionType:       string(pkg.ActionType),
+				InstallationType: string(pkg.InstallationType),
+				Version:          strings.TrimSpace(pkg.Version),
 			})
 		}
 		if len(items) == 0 {

@@ -111,8 +111,10 @@ type PolicySyncResponse struct {
 
 // PreloadPackage é um item de PreloadPackages do policy-sync.
 type PreloadPackage struct {
-	PackageID  string                   `json:"PackageId"`
-	ActionType AutomationTaskActionType `json:"ActionType"`
+	PackageID        string                   `json:"PackageId"`
+	ActionType       AutomationTaskActionType `json:"ActionType"`
+	InstallationType AppInstallationType      `json:"InstallationType,omitempty"`
+	Version          string                   `json:"Version,omitempty"`
 }
 
 type AutomationTask struct {

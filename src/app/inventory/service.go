@@ -1351,6 +1351,40 @@ func (s *Service) prepareCustomInstallerAsset(
 	return installerPath, workDir, nil
 }
 
+// PreloadCustomInstallerForP2P baixa o instalador de um app custom (sem extrair
+// ZIP e sem executar instalação) e o publica no cache P2P para o site.
+func (s *Service) PreloadCustomInstallerForP2P(ctx context.Context, item appstore.Item, packageID string) error {
+	packageID = strings.TrimSpace(packageID)
+	if packageID == "" {
+		return fmt.Errorf("packageId vazio para preload custom")
+	}
+
+	if s.customInstallerFromP2P != nil {
+		if path, ok := s.customInstallerFromP2P(ctx, packageID, item.Version); ok && strings.TrimSpace(path) != "" {
+			s.logf(fmt.Sprintf("[p2p][custom] preload: instalador já disponível localmente ou na rede packageId=%s", packageID))
+			return nil
+		}
+	}
+
+	if strings.TrimSpace(item.FileURL) == "" {
+		return fmt.Errorf("fileUrl vazio para preload do app custom %q", packageID)
+	}
+
+	path, err := s.downloadCustomAsset(ctx, item, packageID)
+	if err != nil {
+		return err
+	}
+	s.scheduleCustomAssetCleanup(filepath.Dir(path))
+
+	if s.publishCustomInstallerForP2P == nil {
+		return fmt.Errorf("publicação P2P indisponível neste agent")
+	}
+	if _, pubErr := s.publishCustomInstallerForP2P(ctx, packageID, item.Version, path); pubErr != nil {
+		return pubErr
+	}
+	return nil
+}
+
 // runCustomShellCommand executa um comando de texto livre de pacote custom via
 // cmd /C, com janela oculta e timeout (compatibilidade: equivale ao tipo
 // Command). Comando vazio é rejeitado.
