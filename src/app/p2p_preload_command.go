@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -126,15 +127,49 @@ func cancelPreloads(packages []p2pPreloadPackage) int {
 	return cancelled
 }
 
+// decodeP2pPreloadPayload decodifica o payload vindo do servidor.
+// O roteador de comandos pode entregar string JSON, []byte, json.RawMessage ou
+// map[string]any; chamar json.Marshal sobre uma string JSON escapava as aspas
+// e quebrava o json.Unmarshal ("cannot unmarshal string into Go value").
+func decodeP2pPreloadPayload(payload any) (p2pPreloadPayload, error) {
+	var raw []byte
+	switch v := payload.(type) {
+	case string:
+		raw = []byte(strings.TrimSpace(v))
+	case []byte:
+		raw = bytes.TrimSpace(v)
+	case json.RawMessage:
+		raw = bytes.TrimSpace(v)
+	default:
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return p2pPreloadPayload{}, err
+		}
+		raw = b
+	}
+
+	var req p2pPreloadPayload
+	if err := json.Unmarshal(raw, &req); err != nil {
+		// Defesa extra: string JSON duplamente encodada ("\"{\\\"action\\\":...}\"").
+		var nested string
+		if strErr := json.Unmarshal(raw, &nested); strErr == nil {
+			nested = strings.TrimSpace(nested)
+			if nested != "" {
+				if err2 := json.Unmarshal([]byte(nested), &req); err2 == nil {
+					return req, nil
+				}
+			}
+		}
+		return p2pPreloadPayload{}, err
+	}
+	return req, nil
+}
+
 // handleP2pPreloadCommand processa o comando de pré-carga.
 // Retorna (handled=true, exitCode, output, errText).
 func (a *App) handleP2pPreloadCommand(parent context.Context, payload any) (bool, int, string, string) {
-	raw, err := json.Marshal(payload)
+	req, err := decodeP2pPreloadPayload(payload)
 	if err != nil {
-		return true, 2, "", fmt.Sprintf("p2ppreload: payload invalido: %v", err)
-	}
-	var req p2pPreloadPayload
-	if err := json.Unmarshal(raw, &req); err != nil {
 		return true, 2, "", fmt.Sprintf("p2ppreload: payload invalido: %v", err)
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))

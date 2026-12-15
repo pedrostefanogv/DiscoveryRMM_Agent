@@ -105,3 +105,38 @@ func TestPinnedArtifactSurvivesTTLCleanup(t *testing.T) {
 		t.Fatalf("expected pinnedFile to be unpinned")
 	}
 }
+
+func TestDecodeP2pPreloadPayload_StringAndMap(t *testing.T) {
+	jsonStr := `{"action":"preload","packages":[{"packageId":"google.chrome","installationType":"winget","version":"159.0"}]}`
+	req, err := decodeP2pPreloadPayload(jsonStr)
+	if err != nil {
+		t.Fatalf("string payload failed: %v", err)
+	}
+	if req.Action != "preload" || len(req.Packages) != 1 || req.Packages[0].PackageID != "google.chrome" {
+		t.Fatalf("unexpected decoded string payload: %+v", req)
+	}
+
+	// Duplamente encodada
+	doubleEncoded := `"` + `{\"action\":\"preload\",\"packages\":[{\"packageId\":\"7zip.7zip\"}]}` + `"`
+	req2, err := decodeP2pPreloadPayload([]byte(doubleEncoded))
+	if err != nil {
+		t.Fatalf("double-encoded payload failed: %v", err)
+	}
+	if req2.Action != "preload" || len(req2.Packages) != 1 || req2.Packages[0].PackageID != "7zip.7zip" {
+		t.Fatalf("unexpected decoded double payload: %+v", req2)
+	}
+
+	// Map
+	req3, err := decodeP2pPreloadPayload(map[string]any{
+		"action": "pin",
+		"packages": []map[string]any{
+			{"packageId": "AnyDesk.AnyDesk", "pin": true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("map payload failed: %v", err)
+	}
+	if req3.Action != "pin" || len(req3.Packages) != 1 || !req3.Packages[0].Pin {
+		t.Fatalf("unexpected decoded map payload: %+v", req3)
+	}
+}
