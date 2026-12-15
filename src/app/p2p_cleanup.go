@@ -39,6 +39,19 @@ func (a *App) cleanupExpiredP2PTempArtifacts(now time.Time) (int, error) {
 	cfg := a.GetP2PConfig()
 	ttl := time.Duration(cfg.TempTTLHours) * time.Hour
 	dir := a.p2pTempDir()
+	removed, err := cleanupExpiredP2PTempDir(dir, ttl, now, func(line string) {
+		a.Logs.Append(line)
+	})
+	if err != nil {
+		return removed, err
+	}
+	if a.P2PCoord != nil {
+		a.P2PCoord.SetLastCleanupUTC(now)
+	}
+	return removed, nil
+}
+
+func cleanupExpiredP2PTempDir(dir string, ttl time.Duration, now time.Time, logf func(string)) (int, error) {
 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return 0, err
@@ -70,7 +83,9 @@ func (a *App) cleanupExpiredP2PTempArtifacts(now time.Time) (int, error) {
 			}
 			if err := os.RemoveAll(path); err == nil {
 				removed++
-				a.Logs.Append(fmt.Sprintf("[p2p] limpeza: diretorio de chunks orfao removido: %s", d.Name()))
+				if logf != nil {
+					logf(fmt.Sprintf("[p2p] limpeza: diretorio de chunks orfao removido: %s", d.Name()))
+				}
 			}
 			return nil
 		}
@@ -89,7 +104,9 @@ func (a *App) cleanupExpiredP2PTempArtifacts(now time.Time) (int, error) {
 			}
 			if err := os.Remove(path); err == nil {
 				removed++
-				a.Logs.Append(fmt.Sprintf("[p2p] limpeza: partial orfao removido: %s", d.Name()))
+				if logf != nil {
+					logf(fmt.Sprintf("[p2p] limpeza: partial orfao removido: %s", d.Name()))
+				}
 			}
 			return nil
 		}
@@ -102,13 +119,18 @@ func (a *App) cleanupExpiredP2PTempArtifacts(now time.Time) (int, error) {
 			}
 			if err := os.Remove(path); err == nil {
 				removed++
-				a.Logs.Append(fmt.Sprintf("[p2p] limpeza: importing orfao removido: %s", d.Name()))
+				if logf != nil {
+					logf(fmt.Sprintf("[p2p] limpeza: importing orfao removido: %s", d.Name()))
+				}
 			}
 			return nil
 		}
 
 		info, err := d.Info()
 		if err != nil {
+			return nil
+		}
+		if isArtifactPinned(path) {
 			return nil
 		}
 		if now.Sub(info.ModTime()) < ttl {
@@ -134,12 +156,8 @@ func (a *App) cleanupExpiredP2PTempArtifacts(now time.Time) (int, error) {
 		}
 	}
 
-	if a.P2PCoord != nil {
-		a.P2PCoord.SetLastCleanupUTC(now)
-	}
-
-	if removed > 0 {
-		a.Logs.Append(fmt.Sprintf("[p2p] limpeza de temp concluida: %d item(ns) removido(s)", removed))
+	if removed > 0 && logf != nil {
+		logf(fmt.Sprintf("[p2p] limpeza de temp concluida: %d item(ns) removido(s)", removed))
 	}
 	return removed, nil
 }
@@ -179,4 +197,50 @@ func (a *App) clearAllP2PTempArtifacts(now time.Time) (int, error) {
 	}
 
 	return removed, nil
+}
+
+const artifactPinSuffix = ".pin"
+
+func artifactPinPath(artifactPath string) string {
+	return strings.TrimSpace(artifactPath) + artifactPinSuffix
+}
+
+// isArtifactPinned verifica se um arquivo no cache P2P (ou seu arquivo base,
+// no caso de sidecars .meta/.meta.json/.manifest.json) está fixado para não
+// expirar no cleanup por TTL.
+func isArtifactPinned(path string) bool {
+	if strings.HasSuffix(path, artifactPinSuffix) {
+		return true
+	}
+	if _, err := os.Stat(artifactPinPath(path)); err == nil {
+		return true
+	}
+	for _, suffix := range []string{".meta.json", ".meta", ".manifest.json"} {
+		if strings.HasSuffix(path, suffix) {
+			base := strings.TrimSuffix(path, suffix)
+			if _, err := os.Stat(artifactPinPath(base)); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pinArtifactFile(artifactPath string) error {
+	artifactPath = strings.TrimSpace(artifactPath)
+	if artifactPath == "" {
+		return fmt.Errorf("caminho do artifact vazio")
+	}
+	if _, err := os.Stat(artifactPath); err != nil {
+		return err
+	}
+	return os.WriteFile(artifactPinPath(artifactPath), []byte(time.Now().UTC().Format(time.RFC3339)), 0o644)
+}
+
+func unpinArtifactFile(artifactPath string) error {
+	pinPath := artifactPinPath(artifactPath)
+	if err := os.Remove(pinPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }

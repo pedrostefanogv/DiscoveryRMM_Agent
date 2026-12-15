@@ -659,13 +659,14 @@ func handleStreamArtifactManifest(s network.Stream, transfer *TransferServer) {
 	// em andamento) e sidecars .meta — não devem gerar nem servir manifest,
 	// assim como o /artifact/get rejeita. Evita servir um manifest com
 	// offsets/hashes de um arquivo parcial.
-	if strings.HasSuffix(req.ArtifactName, ".importing") ||
-		strings.HasSuffix(req.ArtifactName, ".partial") ||
-		strings.HasSuffix(req.ArtifactName, ".meta") ||
-		strings.HasSuffix(req.ArtifactName, ".meta.json") {
-		_ = json.NewEncoder(s).Encode(libp2pErrorResponse{Error: "artifact em andamento"})
-		return
-	}
+		if strings.HasSuffix(req.ArtifactName, ".importing") ||
+			strings.HasSuffix(req.ArtifactName, ".partial") ||
+			strings.HasSuffix(req.ArtifactName, ".meta") ||
+			strings.HasSuffix(req.ArtifactName, ".meta.json") ||
+			strings.HasSuffix(req.ArtifactName, ".pin") {
+			_ = json.NewEncoder(s).Encode(libp2pErrorResponse{Error: "artifact em andamento"})
+			return
+		}
 
 	path := filepath.Join(tempDir, req.ArtifactName)
 	info, err := os.Stat(path)
@@ -783,13 +784,14 @@ func handleStreamArtifactGet(s network.Stream, transfer *TransferServer) {
 	// B12: também rejeita .partial (montagem em andamento — o peer consumiria
 	// um arquivo incompleto) e os sidecars .meta/.meta.json (metadados internos,
 	// não são payload para transferência).
-	if strings.HasSuffix(req.ArtifactName, ".importing") ||
-		strings.HasSuffix(req.ArtifactName, ".partial") ||
-		strings.HasSuffix(req.ArtifactName, ".meta") ||
-		strings.HasSuffix(req.ArtifactName, ".meta.json") {
-		_ = json.NewEncoder(s).Encode(libp2pErrorResponse{Error: "artifact em andamento"})
-		return
-	}
+		if strings.HasSuffix(req.ArtifactName, ".importing") ||
+			strings.HasSuffix(req.ArtifactName, ".partial") ||
+			strings.HasSuffix(req.ArtifactName, ".meta") ||
+			strings.HasSuffix(req.ArtifactName, ".meta.json") ||
+			strings.HasSuffix(req.ArtifactName, ".pin") {
+			_ = json.NewEncoder(s).Encode(libp2pErrorResponse{Error: "artifact em andamento"})
+			return
+		}
 
 	path := filepath.Join(tempDir, req.ArtifactName)
 	info, err := os.Stat(path)

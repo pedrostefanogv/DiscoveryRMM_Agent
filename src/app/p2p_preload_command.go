@@ -46,15 +46,17 @@ const (
 
 // p2pPreloadPackage é um item do payload do comando p2ppreload.
 type p2pPreloadPackage struct {
-	PackageID        string `json:"packageId"`
-	ActionType       string `json:"actionType,omitempty"`
-	InstallationType string `json:"installationType,omitempty"`
-	Version          string `json:"version,omitempty"`
-	FileURL          string `json:"fileUrl,omitempty"`
-	FileName         string `json:"fileName,omitempty"`
-	FileChecksum     string `json:"fileChecksum,omitempty"`
-	FileSizeBytes    int64  `json:"fileSizeBytes,omitempty"`
-	Force            bool   `json:"force,omitempty"`
+	PackageID                string `json:"packageId"`
+	ActionType               string `json:"actionType,omitempty"`
+	InstallationType         string `json:"installationType,omitempty"`
+	Version                  string `json:"version,omitempty"`
+	FileURL                  string `json:"fileUrl,omitempty"`
+	FileName                 string `json:"fileName,omitempty"`
+	FileChecksum             string `json:"fileChecksum,omitempty"`
+	FileSizeBytes            int64  `json:"fileSizeBytes,omitempty"`
+	Force                    bool   `json:"force,omitempty"`
+	Pin                      bool   `json:"pin,omitempty"`
+	RespectMaintenanceWindow bool   `json:"respectMaintenanceWindow,omitempty"`
 }
 
 type p2pPreloadPayload struct {
@@ -135,9 +137,17 @@ func (a *App) handleP2pPreloadCommand(parent context.Context, payload any) (bool
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return true, 2, "", fmt.Sprintf("p2ppreload: payload invalido: %v", err)
 	}
-	if strings.EqualFold(strings.TrimSpace(req.Action), "cancel") {
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "cancel" {
 		cancelled := cancelPreloads(req.Packages)
 		return true, 0, fmt.Sprintf("p2ppreload: cancelamento aplicado (%d em andamento cancelado(s))", cancelled), ""
+	}
+	if action == "pin" || action == "unpin" {
+		if len(req.Packages) == 0 {
+			return true, 2, "", fmt.Sprintf("p2ppreload: payload sem packages para %s", action)
+		}
+		updated := a.applyPreloadPinAction(action == "pin", req.Packages)
+		return true, 0, fmt.Sprintf("p2ppreload: %s aplicado em %d artifact(s) local(is)", action, updated), ""
 	}
 	if len(req.Packages) == 0 {
 		return true, 2, "", "p2ppreload: payload sem packages"
@@ -156,7 +166,14 @@ func (a *App) handleP2pPreloadCommand(parent context.Context, payload any) (bool
 
 // runP2pPreload executa a pré-carga com stagger por score.
 func (a *App) runP2pPreload(parent context.Context, packages []p2pPreloadPackage) {
-	ctx, cancel := context.WithTimeout(parent, 30*time.Minute)
+	timeout := 30 * time.Minute
+	for _, pkg := range packages {
+		if pkg.RespectMaintenanceWindow {
+			timeout = 24 * time.Hour
+			break
+		}
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	for _, pkg := range packages {
@@ -200,6 +217,13 @@ func (a *App) preloadPackage(ctx context.Context, pkg p2pPreloadPackage) {
 		// Se já está no cache local na versão esperada, não precisa baixar.
 		if a.localP2PArtifactPathByID(artifactID, pkg.Version) != "" {
 			a.Logs.Append(fmt.Sprintf("[p2p][preload][custom] artifact já presente localmente packageId=%s", packageID))
+			if pkg.Pin {
+				a.pinArtifactByID(artifactID, pkg.Version)
+			}
+			return
+		}
+
+		if pkg.RespectMaintenanceWindow && !a.waitMaintenanceWindowForPreload(pkgCtx, packageID) {
 			return
 		}
 
@@ -208,6 +232,9 @@ func (a *App) preloadPackage(ctx context.Context, pkg p2pPreloadPackage) {
 		}
 
 		a.preloadCustomPackageForP2P(pkgCtx, pkg)
+		if pkg.Pin {
+			a.pinArtifactByID(artifactID, pkg.Version)
+		}
 		return
 	}
 
@@ -220,11 +247,84 @@ func (a *App) preloadPackage(ctx context.Context, pkg p2pPreloadPackage) {
 		return
 	}
 
+	if pkg.RespectMaintenanceWindow && !a.waitMaintenanceWindowForPreload(pkgCtx, packageID) {
+		return
+	}
+
 	if !a.waitPreloadTurnForArtifact(pkgCtx, artifactID, packageID) {
 		return
 	}
 
 	a.packageManagerRouter.PreloadPackageForP2P(pkgCtx, packageID)
+	if pkg.Pin {
+		a.pinArtifactByID(artifactID, pkg.Version)
+	}
+}
+
+func (a *App) applyPreloadPinAction(pin bool, packages []p2pPreloadPackage) int {
+	count := 0
+	for _, pkg := range packages {
+		pkgID := strings.TrimSpace(pkg.PackageID)
+		if pkgID == "" {
+			continue
+		}
+		candidates := []string{preloadArtifactID(pkg)}
+		if strings.TrimSpace(pkg.InstallationType) == "" {
+			key := normalizePackageLookupKey(pkgID)
+			candidates = []string{"winget:" + key, customArtifactID(pkgID, pkg.Version)}
+		}
+		for _, artifactID := range candidates {
+			path := a.localP2PArtifactPathByID(artifactID, pkg.Version)
+			if path == "" {
+				continue
+			}
+			var err error
+			if pin {
+				err = pinArtifactFile(path)
+			} else {
+				err = unpinArtifactFile(path)
+			}
+			if err == nil {
+				count++
+				a.Logs.Append(fmt.Sprintf("[p2p][preload] pin=%v aplicado packageId=%s artifactID=%s", pin, pkgID, artifactID))
+			}
+		}
+	}
+	return count
+}
+
+func (a *App) pinArtifactByID(artifactID, version string) {
+	if path := a.localP2PArtifactPathByID(artifactID, version); path != "" {
+		if err := pinArtifactFile(path); err != nil {
+			a.Logs.Append(fmt.Sprintf("[p2p][preload] aviso: falha ao fixar artifactID=%s: %v", artifactID, err))
+		} else {
+			a.Logs.Append(fmt.Sprintf("[p2p][preload] artifact fixado sem TTL artifactID=%s", artifactID))
+		}
+	}
+}
+
+func (a *App) waitMaintenanceWindowForPreload(ctx context.Context, packageID string) bool {
+	win, _ := a.GetAgentConfiguration().MaintenanceWindow.Effective()
+	if !win.Enabled || win.Contains(time.Now()) {
+		return true
+	}
+	next := win.NextStart(time.Now())
+	if next.IsZero() {
+		return true
+	}
+	wait := time.Until(next)
+	if wait <= 0 {
+		return true
+	}
+	a.Logs.Append(fmt.Sprintf("[p2p][preload] aguardando janela de manutencao (%s) packageId=%s", wait.Round(time.Second), packageID))
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (a *App) preloadCustomPackageForP2P(ctx context.Context, pkg p2pPreloadPackage) {

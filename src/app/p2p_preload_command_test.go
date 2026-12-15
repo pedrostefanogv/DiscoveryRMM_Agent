@@ -2,7 +2,10 @@ package app
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestPreloadFlightKeyAndArtifactID(t *testing.T) {
@@ -52,5 +55,53 @@ func TestCancelPreloadsCancelsMatchingContext(t *testing.T) {
 	}
 	if ctx2.Err() == nil {
 		t.Fatalf("expected ctx2 to be cancelled")
+	}
+}
+
+func TestPinnedArtifactSurvivesTTLCleanup(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	pinnedFile := filepath.Join(tmpDir, "erp-setup.exe")
+	pinnedMeta := pinnedFile + ".meta"
+	unpinnedFile := filepath.Join(tmpDir, "old-temp.exe")
+
+	for _, f := range []string{pinnedFile, pinnedMeta, unpinnedFile} {
+		if err := os.WriteFile(f, []byte("data"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+		old := time.Now().Add(-48 * time.Hour)
+		if err := os.Chtimes(f, old, old); err != nil {
+			t.Fatalf("chtimes %s: %v", f, err)
+		}
+	}
+
+	if err := pinArtifactFile(pinnedFile); err != nil {
+		t.Fatalf("pinArtifactFile: %v", err)
+	}
+	oldPin := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(artifactPinPath(pinnedFile), oldPin, oldPin)
+
+	removed, err := cleanupExpiredP2PTempDir(tmpDir, 1*time.Hour, time.Now(), nil)
+	if err != nil {
+		t.Fatalf("cleanupExpiredP2PTempDir: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected 1 removed (only unpinned), got %d", removed)
+	}
+	if _, err := os.Stat(pinnedFile); err != nil {
+		t.Fatalf("pinned file should survive cleanup: %v", err)
+	}
+	if _, err := os.Stat(pinnedMeta); err != nil {
+		t.Fatalf("pinned sidecar .meta should survive cleanup: %v", err)
+	}
+	if _, err := os.Stat(unpinnedFile); !os.IsNotExist(err) {
+		t.Fatalf("unpinned expired file should be removed")
+	}
+
+	if err := unpinArtifactFile(pinnedFile); err != nil {
+		t.Fatalf("unpinArtifactFile: %v", err)
+	}
+	if isArtifactPinned(pinnedFile) {
+		t.Fatalf("expected pinnedFile to be unpinned")
 	}
 }
