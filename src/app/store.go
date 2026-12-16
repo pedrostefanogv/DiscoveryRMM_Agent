@@ -52,7 +52,7 @@ func (a *App) getCatalogFromAppStore(ctx context.Context) (models.Catalog, error
 	if err != nil {
 		return catalog, err
 	}
-	return a.markCustomInstalledInCatalog(ctx, catalog), nil
+	return a.markCustomInstalledInCatalogFast(ctx, catalog), nil
 }
 
 // refreshCatalogFromAppStore força um fetch novo da app-store antes de montar o
@@ -82,6 +82,21 @@ func (a *App) markCustomInstalledInCatalog(ctx context.Context, catalog models.C
 		return catalog
 	}
 	return a.InventorySvc.MarkCatalogInstalled(ctx, catalog)
+}
+
+// markCustomInstalledInCatalogFast marca os instalados usando apenas cache em
+// memória para que a primeira abertura da Loja não trave em "winget list" ou
+// scan de Registro; se o cache estiver frio, aquece em background e notifica.
+func (a *App) markCustomInstalledInCatalogFast(ctx context.Context, catalog models.Catalog) models.Catalog {
+	if a == nil || a.InventorySvc == nil {
+		return catalog
+	}
+	return a.InventorySvc.MarkCatalogInstalledCached(ctx, catalog, func() {
+		a.EmitEvent("store:catalog-updated", map[string]any{
+			"source": "installed-warmup",
+			"silent": true,
+		})
+	})
 }
 
 // findAllowedPackage valida se um pacote está autorizado para o agent.

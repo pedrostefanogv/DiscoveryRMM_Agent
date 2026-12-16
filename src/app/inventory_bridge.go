@@ -26,7 +26,14 @@ func (a *App) GetCatalog() (models.Catalog, error) {
 // É o que o botão "atualizar" da loja chama: sem ele, o catálogo vinha apenas
 // do cache de política (memória/SQLite) e um pacote custom recém-cadastrado
 // podia demorar até o próximo sync de background para aparecer.
+func (a *App) invalidatePackageActionsCache() {
+	if a != nil && a.UpdatesSvc != nil {
+		a.UpdatesSvc.InvalidatePackageActionsCache()
+	}
+}
+
 func (a *App) RefreshCatalog() (models.Catalog, error) {
+	a.invalidatePackageActionsCache()
 	if catalog, ok := a.refreshStoreCatalogCompanion(); ok {
 		return catalog, nil
 	}
@@ -62,6 +69,7 @@ func (a *App) packageActionLocalAllowed() bool {
 // O caminho local sobrevive apenas como retrocompatibilidade para processo
 // elevado (UI antiga standalone/serviço antigo) — nunca para usuário comum.
 func (a *App) Install(id string) (string, error) {
+	defer a.invalidatePackageActionsCache()
 	if out, handled, err := a.packageActionViaService("store:install", id); handled {
 		return out, err
 	}
@@ -75,6 +83,7 @@ func (a *App) Install(id string) (string, error) {
 }
 
 func (a *App) Uninstall(id string) (string, error) {
+	defer a.invalidatePackageActionsCache()
 	if out, handled, err := a.packageActionViaService("store:uninstall", id); handled {
 		return out, err
 	}
@@ -88,6 +97,7 @@ func (a *App) Uninstall(id string) (string, error) {
 }
 
 func (a *App) Upgrade(id string) (string, error) {
+	defer a.invalidatePackageActionsCache()
 	if out, handled, err := a.packageActionViaService("store:upgrade", id); handled {
 		return out, err
 	}
@@ -101,6 +111,7 @@ func (a *App) Upgrade(id string) (string, error) {
 }
 
 func (a *App) UpgradeAll() (string, error) {
+	defer a.invalidatePackageActionsCache()
 	if out, handled, err := a.packageActionViaService("store:upgrade_all", ""); handled {
 		return out, err
 	}

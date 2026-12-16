@@ -94,6 +94,12 @@ type Deps struct {
 	// liberação do servidor" (server_authorization.go) — assim a Loja mostra a
 	// tela de espera em vez do erro cru. Opcional (nil-safe).
 	NoteAuthorizationRefusal func(resp *http.Response, body []byte)
+	// OnPolicyUpdated é chamado quando uma revalidação em background conclui
+	// com uma política atualizada/fresca da API. Opcional (nil-safe).
+	OnPolicyUpdated func(policy EffectivePolicy)
+	// BackgroundCtx fornece o contexto de ciclo de vida para goroutines de
+	// revalidação em background. Opcional (default: context.Background()).
+	BackgroundCtx func() context.Context
 }
 
 // AgentConfiguration é uma visão mínima da configuração do agente.
@@ -110,12 +116,17 @@ type Service struct {
 	db                       func() *database.DB
 	cache                    *PolicyCache
 	noteAuthorizationRefusal func(resp *http.Response, body []byte)
+	onPolicyUpdated          func(EffectivePolicy)
+	backgroundCtx            func() context.Context
 
 	// fetchMu serializa o fetch remoto: quando o cache expira, múltiplas
 	// goroutines (catálogo, validação de pacote, etc.) podem disparar
 	// LoadEffectivePolicy ao mesmo tempo. Sem serialização, cada uma faria
 	// seu próprio download (stampede), sobrecarregando o servidor API.
 	fetchMu sync.Mutex
+
+	// revalidating garante no máximo uma revalidação em background por vez.
+	revalidating atomic.Bool
 
 	// persistedHash identifica a revisão do cache persistido que está residente
 	// em memória (ver CacheKeyMeta).
@@ -142,6 +153,8 @@ func New(deps Deps) *Service {
 		db:                       deps.DB,
 		cache:                    deps.Cache,
 		noteAuthorizationRefusal: deps.NoteAuthorizationRefusal,
+		onPolicyUpdated:          deps.OnPolicyUpdated,
+		backgroundCtx:            deps.BackgroundCtx,
 	}
 }
 
@@ -339,11 +352,6 @@ func (s *Service) LoadEffectivePolicy(ctx context.Context, forceRefresh bool) (E
 		return EffectivePolicy{}, fmt.Errorf("app store desabilitada pela configuração do agente")
 	}
 
-	// Política persistida expirada (lida uma única vez nesta chamada): guarda
-	// como candidato a fallback stale caso o fetch remoto falhe. A leitura usa
-	// CacheGetStale (não deleta a entrada) — ler com CacheGetJSON apagaria a
-	// entrada expirada e tornaria o fallback stale impossível.
-	var expiredPersisted *EffectivePolicy
 	if !forceRefresh {
 		if cached, ok := s.cache.Get(MemoryCacheTTL); ok && s.scopeMatches(cached.Scope) {
 			return cached, nil
@@ -353,8 +361,13 @@ func (s *Service) LoadEffectivePolicy(ctx context.Context, forceRefresh bool) (E
 				s.cache.Set(persisted)
 				return persisted, nil
 			}
-			expired := persisted
-			expiredPersisted = &expired
+			// Stale-While-Revalidate: devolve imediatamente o cache local
+			// expirado para não travar a abertura da Loja e revalida na API
+			// em background. Se houver atualização, onPolicyUpdated notifica a UI.
+			persisted.Stale = true
+			s.cache.Set(persisted)
+			s.triggerBackgroundRevalidate(s.residentHash())
+			return persisted, nil
 		}
 	}
 
@@ -377,14 +390,6 @@ func (s *Service) LoadEffectivePolicy(ctx context.Context, forceRefresh bool) (E
 		// no SQLite MESMO expirada — a loja continua utilizável offline em vez
 		// de quebrar. A entrada stale não é apagada nem estendida; o próximo
 		// fetch bem-sucedido a substitui normalmente.
-		if expiredPersisted != nil {
-			staleCopy := *expiredPersisted
-			staleCopy.Stale = true
-			s.logf(fmt.Sprintf("aviso: fetch da app-store falhou (%v); servindo cache stale do SQLite: %d item(ns), fetchedAt=%s",
-				fetchErr, len(staleCopy.Items), staleCopy.FetchedAt))
-			s.cache.Set(staleCopy)
-			return staleCopy, nil
-		}
 		if stale, found := s.readPersistedPolicy(); found && s.scopeMatches(stale.Scope) {
 			stale.Stale = true
 			s.logf(fmt.Sprintf("aviso: fetch da app-store falhou (%v); servindo cache stale do SQLite: %d item(ns), fetchedAt=%s",
@@ -395,6 +400,41 @@ func (s *Service) LoadEffectivePolicy(ctx context.Context, forceRefresh bool) (E
 		return EffectivePolicy{}, fetchErr
 	}
 	return policy, nil
+}
+
+// triggerBackgroundRevalidate dispara uma atualização assíncrona da política
+// quando o cache persistido está expirado (stale-while-revalidate).
+func (s *Service) triggerBackgroundRevalidate(_ string) {
+	if !s.revalidating.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.revalidating.Store(false)
+
+		baseCtx := context.Background()
+		if s.backgroundCtx != nil {
+			if ctx := s.backgroundCtx(); ctx != nil {
+				baseCtx = ctx
+			}
+		}
+		if baseCtx.Err() != nil {
+			return
+		}
+		bgCtx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
+		defer cancel()
+
+		s.fetchMu.Lock()
+		policy, err := s.fetchEffectivePolicy(bgCtx)
+		s.fetchMu.Unlock()
+
+		if err != nil {
+			s.logf(fmt.Sprintf("aviso: revalidacao em background da app-store falhou: %v", err))
+			return
+		}
+		if s.onPolicyUpdated != nil {
+			s.onPolicyUpdated(policy)
+		}
+	}()
 }
 
 // setResidentHash registra qual revisão do cache persistido está residente.

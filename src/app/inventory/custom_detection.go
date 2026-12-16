@@ -145,15 +145,8 @@ func (s *Service) MarkCatalogInstalled(ctx context.Context, catalog models.Catal
 			s.customDetectionLogf("[store] aviso: deteccao por inventario indisponivel: %v", err)
 		} else {
 			software = append([]models.SoftwareItem(nil), software...)
-			detector := newInventoryDetector(software)
-			for i := range catalog.Packages {
-				pkg := &catalog.Packages[i]
-				if !isCustomInventoryLinkPackage(*pkg) {
-					continue
-				}
-				installed, _ := detector.Match(pkg.DetectionName, pkg.DetectionPublisher, pkg.DetectionMinVersion)
-				pkg.Installed = installed
-			}
+			s.setCachedCustomSoftware(software)
+			applyCustomInventoryInstalled(&catalog, software)
 		}
 	}
 
@@ -162,6 +155,120 @@ func (s *Service) MarkCatalogInstalled(ctx context.Context, catalog models.Catal
 	}
 
 	return catalog
+}
+
+// MarkCatalogInstalledCached marca AppItem.Installed usando apenas dados já
+// presentes em cache na memória, sem bloquear na primeira abertura da Loja.
+// Quando algum cache está frio/expirado, dispara o aquecimento em background
+// (deduplicado) e chama onWarmupComplete ao concluir.
+func (s *Service) MarkCatalogInstalledCached(ctx context.Context, catalog models.Catalog, onWarmupComplete func()) models.Catalog {
+	if s == nil || len(catalog.Packages) == 0 {
+		return catalog
+	}
+
+	if s.inventory != nil && catalogNeedsInventoryDetection(catalog) {
+		software, loaded, fresh := s.cachedCustomSoftware()
+		if loaded && len(software) > 0 {
+			applyCustomInventoryInstalled(&catalog, software)
+		}
+		if !fresh && s.customSoftwareWarming.CompareAndSwap(false, true) {
+			go func() {
+				defer s.customSoftwareWarming.Store(false)
+				bgCtx, cancel := s.warmupBackgroundCtx()
+				defer cancel()
+				items, err := s.inventory.CollectSoftware(bgCtx)
+				if err != nil {
+					s.customDetectionLogf("[store] aviso: warmup de inventario indisponivel: %v", err)
+					return
+				}
+				items = append([]models.SoftwareItem(nil), items...)
+				s.setCachedCustomSoftware(items)
+				if len(items) > 0 && onWarmupComplete != nil {
+					onWarmupComplete()
+				}
+			}()
+		}
+	}
+
+	if s.installedPackages != nil && catalogNeedsInstalledPackages(catalog) {
+		items, loaded, fresh := s.cachedInstalledPackages()
+		if loaded && len(items) > 0 {
+			s.applyMarketplaceInstalled(&catalog, items)
+		}
+		if !fresh && s.installedPackagesWarming.CompareAndSwap(false, true) {
+			go func() {
+				defer s.installedPackagesWarming.Store(false)
+				bgCtx, cancel := s.warmupBackgroundCtx()
+				defer cancel()
+				items := s.loadInstalledPackages(bgCtx)
+				if len(items) > 0 && onWarmupComplete != nil {
+					onWarmupComplete()
+				}
+			}()
+		}
+	}
+
+	return catalog
+}
+
+func (s *Service) warmupBackgroundCtx() (context.Context, context.CancelFunc) {
+	base := context.Background()
+	if s != nil {
+		if s.lifecycleCtx != nil {
+			base = s.lifecycleCtx
+		} else if s.ctx != nil {
+			if c := s.ctx(); c != nil {
+				base = c
+			}
+		}
+	}
+	return context.WithTimeout(base, 2*time.Minute)
+}
+
+func (s *Service) cachedCustomSoftware() (items []models.SoftwareItem, loaded bool, fresh bool) {
+	if s == nil {
+		return nil, false, false
+	}
+	s.customSoftwareMu.Lock()
+	cached := s.customSoftwareLast
+	cachedAt := s.customSoftwareLastAt
+	isLoaded := s.customSoftwareLoaded
+	s.customSoftwareMu.Unlock()
+	if isLoaded {
+		return cached, true, time.Since(cachedAt) < installedPackagesCacheTTL
+	}
+	if s.cache != nil {
+		if report, ok := s.cache.Get(); ok && len(report.Software) > 0 {
+			return report.Software, true, false
+		}
+	}
+	return nil, false, false
+}
+
+func (s *Service) setCachedCustomSoftware(items []models.SoftwareItem) {
+	if s == nil {
+		return
+	}
+	s.customSoftwareMu.Lock()
+	s.customSoftwareLast = items
+	s.customSoftwareLastAt = time.Now()
+	s.customSoftwareLoaded = true
+	s.customSoftwareMu.Unlock()
+}
+
+func applyCustomInventoryInstalled(catalog *models.Catalog, software []models.SoftwareItem) {
+	if catalog == nil || len(software) == 0 {
+		return
+	}
+	detector := newInventoryDetector(software)
+	for i := range catalog.Packages {
+		pkg := &catalog.Packages[i]
+		if !isCustomInventoryLinkPackage(*pkg) {
+			continue
+		}
+		installed, _ := detector.Match(pkg.DetectionName, pkg.DetectionPublisher, pkg.DetectionMinVersion)
+		pkg.Installed = installed
+	}
 }
 
 // markMarketplacePackagesInstalled preenche Installed dos itens Winget/Chocolatey
@@ -187,7 +294,13 @@ func (s *Service) markMarketplacePackagesInstalled(ctx context.Context, catalog 
 		s.customDetectionLogf("[store] aviso: lista de pacotes instalados vazia; itens da loja ficam como nao instalados")
 		return
 	}
+	s.applyMarketplaceInstalled(catalog, items)
+}
 
+func (s *Service) applyMarketplaceInstalled(catalog *models.Catalog, items []models.InstalledPackage) {
+	if s == nil || catalog == nil || len(items) == 0 {
+		return
+	}
 	index := newStoreInstalledIndex(items)
 	marked := 0
 	for i := range catalog.Packages {

@@ -1,6 +1,8 @@
 "use strict";
 
 var storeCatalogDirty = false;
+var storeCatalogLoadSeq = 0;
+var storeCheckingFeedbackPending = false;
 var lastStoreUpdateToastAt = 0;
 var storeQuickFilter = 'all';
 var runningStoreActions = Object.create(null);
@@ -23,12 +25,19 @@ function handleStoreTabActivated() {
 
 function onStoreCatalogUpdated(data) {
   storeCatalogDirty = true;
+  var silent = !!(data && data.silent);
 
   if (activeTab === 'store' && !window.__discoveryUISuspended && !document.hidden) {
     storeCatalogDirty = false;
-    loadCatalog();
-    showToast(translate('store.synced', { variant: data && data.variant ? ' (' + data.variant + ')' : '' }), 'info');
-    lastStoreUpdateToastAt = Date.now();
+    loadCatalog(false, { silent: silent });
+    if (!silent) {
+      showToast(translate('store.synced', { variant: data && data.variant ? ' (' + data.variant + ')' : '' }), 'info');
+      lastStoreUpdateToastAt = Date.now();
+    }
+    return;
+  }
+
+  if (silent) {
     return;
   }
 
@@ -448,9 +457,11 @@ function renderStoreStaleBanner(catalog) {
   banner.classList.remove('hidden');
 }
 
-function applyFilter() {
+function applyFilter(opts) {
   var terms = getStoreSearchTerms();
-  catalogPage = 1;
+  if (!(opts && opts.preservePage)) {
+    catalogPage = 1;
+  }
 
   state.filtered = state.allPackages.filter(function (pkg) {
     return packageMatchesQuickFilter(pkg, storeQuickFilter) && packageMatchesSearchTerms(pkg, terms);
@@ -474,28 +485,58 @@ function goHome() {
   applyFilter();
 }
 
-// loadCatalog(forceRefresh) carrega o catálogo da loja. Com forceRefresh=true
-// (botão "atualizar") faz um fetch novo no servidor — necessário para um pacote
-// custom recém-cadastrado/aprovado aparecer sem esperar o próximo sync de
-// background. Sem o parâmetro, usa o cache de política do serviço.
-async function loadCatalog(forceRefresh) {
-  if (reloadBtn) reloadBtn.classList.add('loading');
+// loadCatalog(forceRefresh, opts) carrega o catálogo da loja. Com
+// forceRefresh=true (botão "atualizar") faz um fetch novo no servidor. Sem o
+// parâmetro, usa o cache local primeiro (stale-while-revalidate) e renderiza os
+// cards imediatamente, atualizando ações/instalados em background.
+async function loadCatalog(forceRefresh, opts) {
+  var silent = !!(opts && opts.silent);
+  var seq = ++storeCatalogLoadSeq;
+  var hasExistingPackages = Array.isArray(state.allPackages) && state.allPackages.length > 0;
+  var showLoadingState = !silent || !hasExistingPackages;
+  if (showLoadingState && reloadBtn) reloadBtn.classList.add('loading');
   try {
-    showFeedback(translate(forceRefresh ? 'store.catalogRefreshing' : 'store.catalogLoading'));
+    if (showLoadingState) {
+      showFeedback(translate(forceRefresh ? 'store.catalogRefreshing' : 'store.catalogLoading'));
+    }
     var api = appApi();
     var catalog = forceRefresh && typeof api.RefreshCatalog === 'function'
       ? await api.RefreshCatalog()
       : await api.GetCatalog();
+    if (seq !== storeCatalogLoadSeq) return;
     renderStoreStaleBanner(catalog);
     state.allPackages = prepareCatalogPackages(catalog.packages || []);
-    await loadPackageActions(api);
     renderStoreFilterBar();
-    applyFilter();
-    showFeedback(translate('store.catalogLoaded'));
+    applyFilter({ preservePage: silent });
+    if (!silent) {
+      storeCheckingFeedbackPending = true;
+      showFeedback(translate('store.checkingInstalled'));
+    }
+    loadPackageActions(api).then(function () {
+      if (seq !== storeCatalogLoadSeq) return;
+      renderStoreFilterBar();
+      applyFilter({ preservePage: true });
+      if (storeModalPackageId) {
+        var updatedPkg = (state.allPackages || []).find(function (p) {
+          return String(p.id || '').toLowerCase() === storeModalPackageId.toLowerCase();
+        });
+        if (updatedPkg) openAppDetailModal(updatedPkg);
+      }
+      if (!silent || storeCheckingFeedbackPending) {
+        storeCheckingFeedbackPending = false;
+        showFeedback(translate('store.catalogLoaded'));
+      }
+    });
   } catch (error) {
+    if (!silent) {
+      storeCheckingFeedbackPending = false;
+    }
     // Falha ao carregar: marca dirty para que reativar a aba da loja tente de
     // novo (antes o erro ficava travado na tela até fechar e abrir o agente).
     storeCatalogDirty = true;
+    if (silent && hasExistingPackages) {
+      return;
+    }
     renderStoreStaleBanner(null);
     // Agente provisionado aguardando liberação do servidor: NÃO é falha da
     // loja. Troca o erro cru ("RuntimeError: app-store (Winget) retornou HTTP
@@ -575,7 +616,9 @@ function showServerAuthPendingStore() {
 })();
 
 async function loadPackageActions(api) {
-  state.packageActions = {};
+  if (!state.packageActions || typeof state.packageActions !== 'object') {
+    state.packageActions = {};
+  }
   try {
     var actions = await (api || appApi()).GetPackageActionsJSON();
     if (actions && typeof actions === 'object') {

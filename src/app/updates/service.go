@@ -3,6 +3,7 @@ package updates
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -38,12 +39,19 @@ type Service struct {
 	logf          func(string)
 	now           func() time.Time
 	ctx           func() context.Context
+
+	actionsMu      sync.Mutex
+	actionsFetchMu sync.Mutex
+	actionsLast    map[string]string
+	actionsLastAt  time.Time
+	actionsLoaded  bool
 }
 
 const (
 	packageActionInstall   = "install"
 	packageActionUninstall = "uninstall"
 	packageActionUpgrade   = "upgrade"
+	packageActionsCacheTTL = 5 * time.Minute
 )
 
 // NewService builds a updates service.
@@ -413,9 +421,47 @@ func parseInstalledListOutput(raw string) []models.InstalledPackage {
 	return items
 }
 
+// InvalidatePackageActionsCache limpa o cache em memória de GetPackageActions
+// (chamado após Install/Uninstall/Upgrade ou RefreshCatalog manual).
+func (s *Service) InvalidatePackageActionsCache() {
+	if s == nil {
+		return
+	}
+	s.actionsMu.Lock()
+	s.actionsLoaded = false
+	s.actionsMu.Unlock()
+}
+
+func clonePackageActionsMap(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
 // GetPackageActions returns a contextual action map keyed by package id.
 // Values: install, uninstall, upgrade.
 func (s *Service) GetPackageActions() (map[string]string, error) {
+	s.actionsMu.Lock()
+	if s.actionsLoaded && s.now().Sub(s.actionsLastAt) < packageActionsCacheTTL {
+		cached := clonePackageActionsMap(s.actionsLast)
+		s.actionsMu.Unlock()
+		return cached, nil
+	}
+	s.actionsMu.Unlock()
+
+	s.actionsFetchMu.Lock()
+	defer s.actionsFetchMu.Unlock()
+
+	s.actionsMu.Lock()
+	if s.actionsLoaded && s.now().Sub(s.actionsLastAt) < packageActionsCacheTTL {
+		cached := clonePackageActionsMap(s.actionsLast)
+		s.actionsMu.Unlock()
+		return cached, nil
+	}
+	s.actionsMu.Unlock()
+
 	done := s.beginActivity("contexto de pacotes")
 	if done != nil {
 		defer done()
@@ -464,6 +510,12 @@ func (s *Service) GetPackageActions() (map[string]string, error) {
 			}
 		}
 	}
+
+	s.actionsMu.Lock()
+	s.actionsLast = clonePackageActionsMap(actions)
+	s.actionsLastAt = s.now()
+	s.actionsLoaded = true
+	s.actionsMu.Unlock()
 
 	return actions, nil
 }

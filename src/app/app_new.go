@@ -231,6 +231,21 @@ func (a *App) initCoreServices(
 		NoteAuthorizationRefusal: func(resp *http.Response, body []byte) {
 			a.noteServerAuthorizationRefusal(resp, body, nil)
 		},
+		BackgroundCtx: func() context.Context {
+			if a.ctx != nil {
+				return a.ctx
+			}
+			return context.Background()
+		},
+		OnPolicyUpdated: func(policy appstore.EffectivePolicy) {
+			a.EmitEvent("store:catalog-updated", map[string]any{
+				"resource":  "appstore",
+				"source":    "background-revalidate",
+				"itemCount": len(policy.Items),
+				"updatedAt": policy.FetchedAt,
+				"silent":    true,
+			})
+		},
 	})
 	a.SupportSvc = appsupport.NewService(appsupport.Options{
 		Logf:        a.Logs.Append,

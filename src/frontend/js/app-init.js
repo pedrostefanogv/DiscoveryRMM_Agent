@@ -842,9 +842,11 @@ async function bootstrapApp() {
       applyMaintenanceBanner(payload);
     });
   }
+  // Dispara o catálogo em paralelo com branding/módulos para que a Loja já
+  // esteja pronta (ou quase pronta) na primeira abertura.
+  loadCatalog();
   await loadAgentBranding();
 
-  loadCatalog();
   loadSidebarUser();
   initChat();
   initSupport();

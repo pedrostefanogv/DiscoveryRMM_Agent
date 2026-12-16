@@ -1353,6 +1353,23 @@ func (s *Service) safeLogf(message string) {
 	s.logf(message)
 }
 
+// cachedInstalledPackages retorna a lista de pacotes instalados já presente em
+// memória sem disparar comandos externos (winget/choco).
+func (s *Service) cachedInstalledPackages() (items []models.InstalledPackage, loaded bool, fresh bool) {
+	if s == nil {
+		return nil, false, false
+	}
+	s.installedPackagesMu.Lock()
+	cached := s.installedPackagesLast
+	cachedAt := s.installedPackagesLastAt
+	isLoaded := s.installedPackagesLoaded
+	s.installedPackagesMu.Unlock()
+	if !isLoaded {
+		return nil, false, false
+	}
+	return cached, true, time.Since(cachedAt) < installedPackagesCacheTTL
+}
+
 // loadInstalledPackages consulta o "winget list" de forma best-effort e com
 // cache curto, reutilizando a última lista em falha transitória (indexar o
 // inventário com uma lista vazia perderia a correlação pelo Id do winget).

@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"discovery/app/appstore"
@@ -187,6 +188,12 @@ type Service struct {
 	installedPackagesLoaded      bool
 	// installedPackagesGoodAt: idem, para o "winget list".
 	installedPackagesGoodAt          time.Time
+	installedPackagesWarming         atomic.Bool
+	customSoftwareMu                 sync.Mutex
+	customSoftwareLast               []models.SoftwareItem
+	customSoftwareLastAt             time.Time
+	customSoftwareLoaded             bool
+	customSoftwareWarming            atomic.Bool
 	catalogChocoMu                   sync.Mutex
 	catalogChocoLast                 map[string]string
 	catalogChocoAt                   time.Time
@@ -919,6 +926,10 @@ func (s *Service) invalidatePendingUpdates() {
 	s.installedPackagesMu.Lock()
 	s.installedPackagesLastAt = time.Time{}
 	s.installedPackagesMu.Unlock()
+
+	s.customSoftwareMu.Lock()
+	s.customSoftwareLastAt = time.Time{}
+	s.customSoftwareMu.Unlock()
 
 	s.catalogChocoMu.Lock()
 	s.catalogChocoLoaded = false
