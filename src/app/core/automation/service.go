@@ -149,6 +149,10 @@ type Service struct {
 	// maintenanceModeSource, quando configurado, informa se o agente está em
 	// modo de manutenção (pausa todas as tarefas/políticas automáticas).
 	maintenanceModeSource func() bool
+	// meteredNetworkSource, quando configurado, informa se a rede atual é limitada.
+	meteredNetworkSource func() (bool, string)
+	meteredMu            sync.Mutex
+	meteredDeferred      map[string]meteredDeferredEntry
 	// deferRetryHook, quando configurado (observabilidade/testes), intercepta
 	// o agendamento do defer de janela feito por deferPackageActionToWindow —
 	// registra o instante agendado sem mudar a API pública. Nil na produção:
@@ -309,6 +313,112 @@ func (s *Service) SetMaintenanceModeSource(source func() bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.maintenanceModeSource = source
+}
+
+type meteredDeferredEntry struct {
+	AgentID     string
+	Task        AutomationTask
+	SourceType  AutomationExecutionSourceType
+	TriggerType TriggerType
+}
+
+// SetMeteredNetworkSource injeta o detector de rede limitada para adiamento de
+// downloads de pacotes automáticos.
+func (s *Service) SetMeteredNetworkSource(source func() (bool, string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.meteredNetworkSource = source
+}
+
+// MeteredDeferredCount retorna quantas tasks de pacote estão adiadas por rede limitada.
+func (s *Service) MeteredDeferredCount() int {
+	if s == nil {
+		return 0
+	}
+	s.meteredMu.Lock()
+	defer s.meteredMu.Unlock()
+	return len(s.meteredDeferred)
+}
+
+// ResumeMeteredDeferredTasks drena e reexecuta as tasks adiadas por rede limitada
+// assim que a máquina retorna para uma rede ilimitada.
+func (s *Service) ResumeMeteredDeferredTasks() {
+	if s == nil {
+		return
+	}
+	s.meteredMu.Lock()
+	if len(s.meteredDeferred) == 0 {
+		s.meteredMu.Unlock()
+		return
+	}
+	entries := make([]meteredDeferredEntry, 0, len(s.meteredDeferred))
+	for _, entry := range s.meteredDeferred {
+		entries = append(entries, entry)
+	}
+	s.meteredDeferred = make(map[string]meteredDeferredEntry)
+	s.meteredMu.Unlock()
+
+	s.logf("automacao: retomando %d tarefa(s) adiada(s) apos retorno a rede ilimitada", len(entries))
+	ctx := context.Background()
+	for _, entry := range entries {
+		e := entry
+		go func() {
+			if s.isMaintenanceMode() {
+				return
+			}
+			if s.deferPackageActionToWindow(e.AgentID, e.Task, e.SourceType, e.TriggerType) {
+				return
+			}
+			if s.deferPackageActionOnMetered(e.AgentID, e.Task, e.SourceType, e.TriggerType) {
+				return
+			}
+			s.executeTaskAsync(ctx, e.AgentID, e.Task, e.SourceType, e.TriggerType, nil, nil)
+		}()
+	}
+}
+
+func isPackageDownloadAction(actionType AutomationTaskActionType) bool {
+	switch actionType {
+	case ActionInstallPackage, ActionUpdatePackage, ActionUpdateOrInstallPackage:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) deferPackageActionOnMetered(agentID string, task AutomationTask, sourceType AutomationExecutionSourceType, triggerType TriggerType) bool {
+	if !isPackageDownloadAction(task.ActionType) {
+		return false
+	}
+	s.mu.RLock()
+	fn := s.meteredNetworkSource
+	s.mu.RUnlock()
+	if fn == nil {
+		return false
+	}
+	metered, reason := fn()
+	if !metered {
+		return false
+	}
+	taskID := strings.TrimSpace(task.TaskID)
+	if taskID != "" {
+		s.meteredMu.Lock()
+		if s.meteredDeferred == nil {
+			s.meteredDeferred = make(map[string]meteredDeferredEntry)
+		}
+		s.meteredDeferred[taskID] = meteredDeferredEntry{
+			AgentID:     agentID,
+			Task:        task,
+			SourceType:  sourceType,
+			TriggerType: triggerType,
+		}
+		s.meteredMu.Unlock()
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "rede limitada"
+	}
+	s.logf("automacao: task=%s adiada por rede limitada (%s, trigger=%s)", taskID, reason, string(triggerType))
+	return true
 }
 
 func (s *Service) isMaintenanceMode() bool {
@@ -526,6 +636,9 @@ func (s *Service) triggerUserLoginTasks(ctx context.Context, sessionID uint32) {
 		// Gate de janela: task de pacote adiada não executa agora (o timer do
 		// defer cobre o retry na janela).
 		if s.deferPackageActionToWindow(agentID, task, sourceForTrigger(TriggerTypeUserLogin), TriggerTypeUserLogin) {
+			continue
+		}
+		if s.deferPackageActionOnMetered(agentID, task, sourceForTrigger(TriggerTypeUserLogin), TriggerTypeUserLogin) {
 			continue
 		}
 		s.executeTaskAsync(ctx, agentID, task, sourceForTrigger(TriggerTypeUserLogin), TriggerTypeUserLogin, nil, nil)
@@ -810,6 +923,9 @@ func (s *Service) triggerImmediate(ctx context.Context, agentID, fingerprint str
 	if s.deferPackageActionToWindow(agentID, task, sourceForTrigger(TriggerTypeImmediate), TriggerTypeImmediate) {
 		return
 	}
+	if s.deferPackageActionOnMetered(agentID, task, sourceForTrigger(TriggerTypeImmediate), TriggerTypeImmediate) {
+		return
+	}
 	if s.db == nil || agentID == "" || fingerprint == "" {
 		if dec, skip := s.shouldSkipTriggeredPackageTask(ctx, task); skip {
 			s.logf("automacao: task=%s dispensada no gatilho immediate (%s) - execucao nao criada", strings.TrimSpace(task.TaskID), dec.Reason)
@@ -891,6 +1007,9 @@ func (s *Service) TriggerAgentCheckInTasks(ctx context.Context) {
 		if s.deferPackageActionToWindow(agentID, task, sourceForTrigger(TriggerTypeAgentCheckIn), TriggerTypeAgentCheckIn) {
 			continue
 		}
+		if s.deferPackageActionOnMetered(agentID, task, sourceForTrigger(TriggerTypeAgentCheckIn), TriggerTypeAgentCheckIn) {
+			continue
+		}
 		if s.db != nil {
 			markerKey := "checkin:cycle:" + taskID
 			if raw, found, err := s.db.GetAutomationMarker(agentID, markerKey); err == nil && found {
@@ -913,6 +1032,9 @@ func (s *Service) triggerOnAgentCheckIn(ctx context.Context, agentID, fingerprin
 	// Gate de janela de manutenção ANTES do dedup de marcador (mesmo padrão
 	// do triggerImmediate, cobrindo AMBOS os ramos).
 	if s.deferPackageActionToWindow(agentID, task, sourceForTrigger(TriggerTypeAgentCheckIn), TriggerTypeAgentCheckIn) {
+		return
+	}
+	if s.deferPackageActionOnMetered(agentID, task, sourceForTrigger(TriggerTypeAgentCheckIn), TriggerTypeAgentCheckIn) {
 		return
 	}
 	if s.db == nil || agentID == "" || fingerprint == "" {
@@ -1736,6 +1858,9 @@ func (s *Service) rebuildRecurringSchedules(ctx context.Context, previous, curre
 			// Gate de janela de manutenção ANTES do dedup de marcador (cooldown):
 			// fora da janela, adia para o NextStart e sai sem tocar em markers.
 			if s.deferPackageActionToWindow(agentID, taskCopy, sourceForTrigger(TriggerTypeRecurring), TriggerTypeRecurring) {
+				return
+			}
+			if s.deferPackageActionOnMetered(agentID, taskCopy, sourceForTrigger(TriggerTypeRecurring), TriggerTypeRecurring) {
 				return
 			}
 			// Dedup persistente: evita reexecucao apos crash do agente no mesmo intervalo do cron.

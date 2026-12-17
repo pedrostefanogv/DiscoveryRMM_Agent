@@ -5,6 +5,7 @@ package windowsupdate
 import (
 	"golang.org/x/sys/windows"
 
+	"discovery/app/core/netcost"
 	"discovery/app/core/power"
 )
 
@@ -38,15 +39,18 @@ func freeDiskBytes() int64 {
 }
 
 // gatherPreflightInput coleta os sinais para o preflight.
-func gatherPreflightInput(requiredDiskBytes int64, blockOnBattery bool) PreflightInput {
+func gatherPreflightInput(requiredDiskBytes int64, blockOnBattery, blockOnMetered bool) PreflightInput {
 	if requiredDiskBytes <= 0 {
 		requiredDiskBytes = preflightDiskFloorBytes
 	}
+	metered, _ := netcost.IsMetered()
 	return PreflightInput{
 		ServiceState:      windowsUpdateServiceState(),
 		FreeDiskBytes:     freeDiskBytes(),
 		RequiredDiskBytes: requiredDiskBytes,
 		OnBattery:         onBattery(),
 		BlockOnBattery:    blockOnBattery,
+		MeteredNetwork:    metered,
+		BlockOnMetered:    blockOnMetered,
 	}
 }

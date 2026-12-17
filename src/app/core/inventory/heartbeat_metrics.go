@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"discovery/app/core/agentconn"
+	"discovery/app/core/netcost"
 	"discovery/app/core/power"
 	"discovery/app/core/processutil"
 )
@@ -180,6 +181,18 @@ func collectHeartbeatMetricsWindows(ctx context.Context, metrics *agentconn.Agen
 		metrics.BatteryOnAc = st.OnAC
 		metrics.BatteryCharging = st.Charging
 		metrics.BatteryPercent = st.Percent
+	}
+
+	// Custo da rede (rede limitada / metered): leitura nativa via COM (core/netcost).
+	if st, ok := netcost.Read(); ok && st.Known {
+		metered := st.Metered
+		roaming := st.Roaming
+		overLimit := st.OverDataLimit
+		metrics.NetworkMetered = &metered
+		metrics.NetworkCostType = st.CostType
+		metrics.NetworkRoaming = &roaming
+		metrics.NetworkOverDataLimit = &overLimit
+		metrics.NetworkCostSeverity = st.Severity
 	}
 
 	// Usuário logado (sessão de console ativa) — reportado no heartbeat para

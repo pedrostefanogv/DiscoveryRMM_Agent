@@ -51,6 +51,12 @@ type Overview struct {
 	UpdateLaunchOKCount        int64 `json:"updateLaunchOkCount"`
 	UpdateLaunchFailCount      int64 `json:"updateLaunchFailCount"`
 	UpdateInstallCompleteCount int64 `json:"updateInstallCompleteCount"`
+	// Rede limitada (metered network)
+	NetworkMetered       bool   `json:"networkMetered"`
+	NetworkCostType      string `json:"networkCostType,omitempty"`
+	NetworkCostSeverity  string `json:"networkCostSeverity,omitempty"`
+	NetworkCostReason    string `json:"networkCostReason,omitempty"`
+	MeteredDeferredCount int    `json:"meteredDeferredCount,omitempty"`
 }
 
 // RealtimeStatus é uma visão mínima do status realtime.

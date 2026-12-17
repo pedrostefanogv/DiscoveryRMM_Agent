@@ -194,6 +194,9 @@ func (a *App) handleP2pPreloadCommand(parent context.Context, payload any) (bool
 	// Executa em background — o comando retorna imediatamente (o download
 	// pode demorar minutos; o outbox de resultados registra o ack/resultado
 	// deste retorno, o progresso vai por log/telemetria).
+	if metered, reason := a.meteredNetworkCheckFn(); metered {
+		a.Logs.Append(fmt.Sprintf("[p2p][preload] aviso: executando p2ppreload manual em rede limitada (%s)", reason))
+	}
 	go a.runP2pPreload(parent, req.Packages)
 
 	return true, 0, "p2ppreload: agendado (execucao em background com stagger por score)", ""

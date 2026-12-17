@@ -42,12 +42,20 @@ const (
 	// porque a janela do agente está aberta/em uso (não minimizada). Evita
 	// fechar/reabrir o agente enquanto o usuário está interagindo com ele.
 	windowBusyRetryDelay = 5 * time.Minute
+	// meteredRetryDelay é o intervalo de fallback quando o update é adiado por
+	// rede limitada (o watcher de rede também acorda o loop imediatamente ao voltar
+	// para rede ilimitada).
+	meteredRetryDelay = 15 * time.Minute
 )
 
 // ErrWindowBusy indica que o update foi adiado porque a janela do agente
 // está aberta e em uso (não minimizada/oculta no tray). O ciclo periódico
 // retenta automaticamente quando a janela for minimizada.
 var ErrWindowBusy = errors.New("janela do agente em uso — update adiado até minimizar/ocultar")
+
+// ErrMeteredNetwork indica que o download do self-update foi adiado porque
+// a máquina está em uma rede limitada (metered).
+var ErrMeteredNetwork = errors.New("rede limitada ativa — download do update adiado")
 
 type Policy struct {
 	Enabled                    bool   `json:"enabled"`
@@ -80,15 +88,15 @@ func NormalizePolicy(policy Policy) Policy {
 }
 
 type Updater struct {
-	ApiScheme    string
-	ApiServer    string
-	GetToken     func() string
-	GetAgentID   func() string
-	GetPolicy    func() Policy
-	GetApiScheme func() string
-	GetApiServer func() string
-	TempDir      string
-	Logf         func(string, ...any)
+	ApiScheme     string
+	ApiServer     string
+	GetToken      func() string
+	GetAgentID    func() string
+	GetPolicy     func() Policy
+	GetApiScheme  func() string
+	GetApiServer  func() string
+	TempDir       string
+	Logf          func(string, ...any)
 	InvalidateCh  <-chan bool
 	IsMaintenance func() bool
 
@@ -135,6 +143,11 @@ type Updater struct {
 	// próximo ciclo. Se nil, o update nunca é adiado por estado de janela.
 	CanInstallNow func() bool
 
+	// IsMeteredNetwork é um callback opcional que informa se a rede atual é
+	// limitada (metered). Quando retorna true e force=false, o check/download
+	// é adiado (ErrMeteredNetwork) até voltar para rede ilimitada.
+	IsMeteredNetwork func() (bool, string)
+
 	// installing é um flag atômico que previne execuções concorrentes de
 	// CheckAndUpdate. Quando true, um instalador já foi lançado e o processo
 	// está aguardando o NSIS fazer taskkill. Chamadas concorrentes (ex.:
@@ -157,12 +170,13 @@ type Updater struct {
 	// pendingTargetVersion armazena a versão alvo do pending state atual.
 	pendingTargetVersion atomic.Value // string
 
-	// ── Estado de adiamento (janela em uso) ──
+	// ── Estado de adiamento (janela em uso / rede limitada) ──
 	// deferred é true quando o último check foi adiado porque a janela do
-	// agente estava aberta/em uso. Exposto no status para o frontend e admin.
-	deferred         atomic.Bool
-	deferredReason   atomic.Value // string
-	deferredSinceUTC atomic.Value // time.Time
+	// agente estava aberta/em uso ou porque a rede está limitada.
+	deferred          atomic.Bool
+	deferredByMetered atomic.Bool
+	deferredReason    atomic.Value // string
+	deferredSinceUTC  atomic.Value // time.Time
 
 	// ── Contadores de telemetria (Fase 3.1) ──
 	// downloadOK: downloads concluídos com sucesso.
@@ -192,13 +206,30 @@ func (u *Updater) markDeferred() {
 
 // clearDeferred limpa o estado de adiamento (janela liberada).
 func (u *Updater) clearDeferred() {
+	u.deferredByMetered.Store(false)
 	if u.deferred.Swap(false) {
-		u.logf("[selfupdate] janela liberada — update volta a ser elegivel")
+		u.logf("[selfupdate] adiamento liberado — update volta a ser elegivel")
 	}
 }
 
-// IsDeferred retorna true se o último check foi adiado por janela em uso.
+// markDeferredByMetered registra que o update foi adiado por rede limitada.
+func (u *Updater) markDeferredByMetered(reason string) {
+	if strings.TrimSpace(reason) == "" {
+		reason = ErrMeteredNetwork.Error()
+	}
+	u.deferredByMetered.Store(true)
+	if !u.deferred.Swap(true) {
+		u.deferredSinceUTC.Store(time.Now().UTC())
+		u.logf("[selfupdate] update adiado por rede limitada (%s)", reason)
+	}
+	u.deferredReason.Store(reason)
+}
+
+// IsDeferred retorna true se o último check foi adiado por janela em uso ou rede limitada.
 func (u *Updater) IsDeferred() bool { return u.deferred.Load() }
+
+// IsDeferredByMetered retorna true se o último check foi adiado por rede limitada.
+func (u *Updater) IsDeferredByMetered() bool { return u.deferredByMetered.Load() }
 
 // DeferredReason retorna o motivo do adiamento (string vazia se não adiado).
 func (u *Updater) DeferredReason() string {
@@ -376,6 +407,10 @@ func (u *Updater) Run(ctx context.Context, checkInterval time.Duration) {
 				failures = 0
 				delay = windowBusyRetryDelay
 				u.logf("update adiado (janela em uso); retry em %s", delay)
+			} else if errors.Is(err, ErrMeteredNetwork) {
+				failures = 0
+				delay = meteredRetryDelay
+				u.logf("update adiado (rede limitada); retry em %s", delay)
 			} else if err != nil {
 				failures++
 				delay = backoffForFailures(failures)
@@ -415,6 +450,10 @@ func (u *Updater) Run(ctx context.Context, checkInterval time.Duration) {
 					failures = 0
 					delay = windowBusyRetryDelay
 					u.logf("update adiado (janela em uso); retry em %s", delay)
+				} else if errors.Is(err, ErrMeteredNetwork) {
+					failures = 0
+					delay = meteredRetryDelay
+					u.logf("update adiado (rede limitada); retry em %s", delay)
 				} else if err != nil {
 					failures++
 					delay = backoffForFailures(failures)
@@ -479,6 +518,16 @@ func (u *Updater) CheckAndUpdate(ctx context.Context, force bool) error {
 	if !force && u.windowBusy() {
 		u.markDeferred()
 		return ErrWindowBusy
+	}
+
+	if u.IsMeteredNetwork != nil {
+		if metered, reason := u.IsMeteredNetwork(); metered {
+			if !force {
+				u.markDeferredByMetered(reason)
+				return ErrMeteredNetwork
+			}
+			u.logf("[selfupdate] aviso: executando update forcado em rede limitada (%s)", reason)
+		}
 	}
 	u.clearDeferred()
 

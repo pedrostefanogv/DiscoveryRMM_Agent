@@ -251,6 +251,9 @@ type AgentConfiguration struct {
 	// (registro/log/serviço, sem WUA) que dispara o scan quando a assinatura
 	// muda. nil = default (5 min, mínimo 30s — abaixo de 1 min é arredondado).
 	WindowsUpdateStateIntervalMinutes *int `json:"windowsUpdateStateIntervalMinutes"`
+	// DeferDownloadsOnMeteredNetwork adia downloads automáticos/em segundo plano
+	// quando o Windows estiver em uma rede limitada (metered). nil = true (ativo por padrão).
+	DeferDownloadsOnMeteredNetwork *bool `json:"deferDownloadsOnMeteredNetwork"`
 	// MaintenanceWindow: janela de manutenção (nil = desligada).
 	MaintenanceWindow *MaintenanceWindowConfig `json:"maintenanceWindow"`
 	// MCPToolPolicy: allowlist de tools MCP por tenant (nil = mode "all").
@@ -276,29 +279,29 @@ type ServerConfiguration struct {
 	AppStorePolicy                    string `json:"appStorePolicy"`
 	AutomationP2PWingetInstallEnabled *bool  `json:"automationP2pWingetInstallEnabled"`
 	// Kill switch da aba "Atualizações". nil = habilitada (default true).
-	UpdatesTabEnabled             *bool  `json:"updatesTabEnabled"`
-	FilesTabEnabled               *bool  `json:"filesTabEnabled"`
-	MaintenanceBannerEnabled      *bool  `json:"maintenanceBannerEnabled"`
+	UpdatesTabEnabled             *bool   `json:"updatesTabEnabled"`
+	FilesTabEnabled               *bool   `json:"filesTabEnabled"`
+	MaintenanceBannerEnabled      *bool   `json:"maintenanceBannerEnabled"`
 	MaintenanceBannerMessage      *string `json:"maintenanceBannerMessage"`
-	AgentHomeTab                  string `json:"agentHomeTab"`
-	InventoryIntervalHours        int    `json:"inventoryIntervalHours"`
-	AgentUpdatePolicyJSON         string `json:"agentUpdatePolicyJson"`
-	AgentHeartbeatIntervalSeconds int    `json:"agentHeartbeatIntervalSeconds"`
-	AgentOnlineGraceSeconds       int    `json:"agentOnlineGraceSeconds"`
-	BrandingSettingsJSON          string `json:"brandingSettingsJson"`
-	AIIntegrationSettingsJSON     string `json:"aiIntegrationSettingsJson"`
-	NatsEnabled                   bool   `json:"natsEnabled"`
-	NatsAuthEnabled               bool   `json:"natsAuthEnabled"`
-	NatsAgentJwtTtlMinutes        int    `json:"natsAgentJwtTtlMinutes"`
-	NatsUserJwtTtlMinutes         int    `json:"natsUserJwtTtlMinutes"`
-	NatsServerHostInternal        string `json:"natsServerHostInternal"`
-	NatsServerHostExternal        string `json:"natsServerHostExternal"`
-	NatsUseWssExternal            bool   `json:"natsUseWssExternal"`
-	ReportingSettingsJSON         string `json:"reportingSettingsJson"`
-	RetentionSettingsJSON         string `json:"retentionSettingsJson"`
-	TicketAttachmentSettingsJSON  string `json:"ticketAttachmentSettingsJson"`
-	CreatedAt                     string `json:"createdAt"`
-	UpdatedAt                     string `json:"updatedAt"`
+	AgentHomeTab                  string  `json:"agentHomeTab"`
+	InventoryIntervalHours        int     `json:"inventoryIntervalHours"`
+	AgentUpdatePolicyJSON         string  `json:"agentUpdatePolicyJson"`
+	AgentHeartbeatIntervalSeconds int     `json:"agentHeartbeatIntervalSeconds"`
+	AgentOnlineGraceSeconds       int     `json:"agentOnlineGraceSeconds"`
+	BrandingSettingsJSON          string  `json:"brandingSettingsJson"`
+	AIIntegrationSettingsJSON     string  `json:"aiIntegrationSettingsJson"`
+	NatsEnabled                   bool    `json:"natsEnabled"`
+	NatsAuthEnabled               bool    `json:"natsAuthEnabled"`
+	NatsAgentJwtTtlMinutes        int     `json:"natsAgentJwtTtlMinutes"`
+	NatsUserJwtTtlMinutes         int     `json:"natsUserJwtTtlMinutes"`
+	NatsServerHostInternal        string  `json:"natsServerHostInternal"`
+	NatsServerHostExternal        string  `json:"natsServerHostExternal"`
+	NatsUseWssExternal            bool    `json:"natsUseWssExternal"`
+	ReportingSettingsJSON         string  `json:"reportingSettingsJson"`
+	RetentionSettingsJSON         string  `json:"retentionSettingsJson"`
+	TicketAttachmentSettingsJSON  string  `json:"ticketAttachmentSettingsJson"`
+	CreatedAt                     string  `json:"createdAt"`
+	UpdatedAt                     string  `json:"updatedAt"`
 	// StartupThrottleEnabled enables CPU-aware throttling during agent startup.
 	StartupThrottleEnabled *bool `json:"startupThrottleEnabled"`
 	// StartupMaxCPUPercent defines the CPU usage threshold (0-100) for throttling.
@@ -307,6 +310,8 @@ type ServerConfiguration struct {
 	WindowsUpdateEnabled *bool `json:"windowsUpdateEnabled"`
 	// Cadencia do scan WUA em minutos (nil = default 360, minimo 60).
 	WindowsUpdateScanIntervalMinutes *int `json:"windowsUpdateScanIntervalMinutes"`
+	// DeferDownloadsOnMeteredNetwork adia downloads automáticos quando em rede limitada. nil = true.
+	DeferDownloadsOnMeteredNetwork *bool `json:"deferDownloadsOnMeteredNetwork"`
 	// Janela de manutenção e allowlist de tools MCP (server level).
 	MaintenanceWindow *MaintenanceWindowConfig `json:"maintenanceWindow"`
 	MCPToolPolicy     *MCPToolPolicyConfig     `json:"mcpToolPolicy"`
@@ -349,6 +354,7 @@ type ClientConfiguration struct {
 	StartupMaxCPUPercent             *int                     `json:"startupMaxCPUPercent"`
 	WindowsUpdateEnabled             *bool                    `json:"windowsUpdateEnabled"`
 	WindowsUpdateScanIntervalMinutes *int                     `json:"windowsUpdateScanIntervalMinutes"`
+	DeferDownloadsOnMeteredNetwork   *bool                    `json:"deferDownloadsOnMeteredNetwork"`
 	MaintenanceWindow                *MaintenanceWindowConfig `json:"maintenanceWindow"`
 	MCPToolPolicy                    *MCPToolPolicyConfig     `json:"mcpToolPolicy"`
 }
@@ -393,6 +399,7 @@ type SiteConfiguration struct {
 	StartupMaxCPUPercent             *int                     `json:"startupMaxCPUPercent"`
 	WindowsUpdateEnabled             *bool                    `json:"windowsUpdateEnabled"`
 	WindowsUpdateScanIntervalMinutes *int                     `json:"windowsUpdateScanIntervalMinutes"`
+	DeferDownloadsOnMeteredNetwork   *bool                    `json:"deferDownloadsOnMeteredNetwork"`
 	MaintenanceWindow                *MaintenanceWindowConfig `json:"maintenanceWindow"`
 	MCPToolPolicy                    *MCPToolPolicyConfig     `json:"mcpToolPolicy"`
 }

@@ -224,6 +224,7 @@ func (a *App) runCoreStartup(ctx context.Context) {
 
 	log.Println("[service] core ativo — staged startup iniciando")
 
+	a.startNetCostWatcher(ctx)
 	a.runStagedStartup(ctx)
 	a.applyStartupThrottleConfig()
 }

@@ -197,7 +197,7 @@ func (a *App) getAgentStatusRaw() AgentStatus {
 		return st
 	}
 	if a.DebugSvc == nil {
-		return AgentStatus{}
+		return a.enrichAgentStatusWithNetCost(AgentStatus{})
 	}
-	return a.resolveAgentConnectivity(a.DebugSvc.GetAgentStatus())
+	return a.enrichAgentStatusWithNetCost(a.resolveAgentConnectivity(a.DebugSvc.GetAgentStatus()))
 }

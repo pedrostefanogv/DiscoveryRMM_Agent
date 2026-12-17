@@ -21,10 +21,10 @@ func (a *App) buildP2PTelemetryPayload() (P2PTelemetryPayload, error) {
 	}
 	status := a.GetP2PDebugStatus()
 	payload := P2PTelemetryPayload{
-		AgentID:         strings.TrimSpace(a.getDebugConfigInternal().AgentID),
-		CollectedAtUTC:  time.Now().UTC().Format(time.RFC3339),
-		Metrics:         status.Metrics,
-		CurrentSeedPlan: status.CurrentSeedPlan,
+		AgentID:           strings.TrimSpace(a.getDebugConfigInternal().AgentID),
+		CollectedAtUTC:    time.Now().UTC().Format(time.RFC3339),
+		Metrics:           status.Metrics,
+		CurrentSeedPlan:   status.CurrentSeedPlan,
 		KnownPeers:        a.P2PCoord.CountKnownPeers(),
 		ConnectedPeers:    a.P2PCoord.CountConnectedLibp2pPeers(),
 		MtlsMode:          status.MtlsMode,

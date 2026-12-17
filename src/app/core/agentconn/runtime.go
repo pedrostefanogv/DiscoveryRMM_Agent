@@ -113,6 +113,12 @@ type AgentHeartbeat struct {
 	BatteryPercent  *int  `json:"batteryPercent,omitempty"`
 	BatteryOnAc     *bool `json:"batteryOnAc,omitempty"`
 	BatteryCharging *bool `json:"batteryCharging,omitempty"`
+	// ── Custo da rede (rede limitada / metered) ──
+	NetworkMetered       *bool  `json:"networkMetered,omitempty"`
+	NetworkCostType      string `json:"networkCostType,omitempty"`
+	NetworkRoaming       *bool  `json:"networkRoaming,omitempty"`
+	NetworkOverDataLimit *bool  `json:"networkOverDataLimit,omitempty"`
+	NetworkCostSeverity  string `json:"networkCostSeverity,omitempty"`
 	// ── NOVOS ──
 	PeerID string   `json:"peerId,omitempty"` // libp2p peer ID
 	Addrs  []string `json:"addrs,omitempty"`  // IPs roteáveis
@@ -197,6 +203,13 @@ type AgentHeartbeatMetrics struct {
 	BatteryPercent  *int
 	BatteryOnAc     *bool
 	BatteryCharging *bool
+
+	// ── Custo da rede (rede limitada / metered) ──
+	NetworkMetered       *bool
+	NetworkCostType      string
+	NetworkRoaming       *bool
+	NetworkOverDataLimit *bool
+	NetworkCostSeverity  string
 }
 
 type natsResultEnvelope struct {
@@ -685,6 +698,12 @@ func (r *Runtime) collectHeartbeat(cfg Config, ipAddr string) AgentHeartbeat {
 		hb.BatteryPercent = m.BatteryPercent
 		hb.BatteryOnAc = m.BatteryOnAc
 		hb.BatteryCharging = m.BatteryCharging
+		// Custo de rede (metered): cópia direta dos campos.
+		hb.NetworkMetered = m.NetworkMetered
+		hb.NetworkCostType = m.NetworkCostType
+		hb.NetworkRoaming = m.NetworkRoaming
+		hb.NetworkOverDataLimit = m.NetworkOverDataLimit
+		hb.NetworkCostSeverity = m.NetworkCostSeverity
 		// P2P addressing enriquecido no heartbeat
 		if m.PeerID != "" {
 			hb.PeerID = m.PeerID

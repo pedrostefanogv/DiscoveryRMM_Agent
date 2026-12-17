@@ -81,6 +81,12 @@ func (a *App) handleIPCMessage(conn net.Conn, msg IPCMessage) {
 				// handshake e não mostrava nada ao usuário.
 				"ipcAdminOk":   a.ipcServer.AdminChannelActive(),
 				"ipcAdminPipe": IPCPipeAdminName,
+				// Estado de rede limitada (metered network).
+				"networkMetered":       agent.NetworkMetered,
+				"networkCostType":      agent.NetworkCostType,
+				"networkCostSeverity":  agent.NetworkCostSeverity,
+				"networkCostReason":    agent.NetworkCostReason,
+				"meteredDeferredCount": agent.MeteredDeferredCount,
 			}))
 			// Estado do CHAT DE SUPORTE junto do snapshot de status.
 			//
@@ -526,6 +532,52 @@ func (a *App) storeCompanionStatus(payload map[string]any) {
 		pongStale, _ := raw.(bool)
 		st.GlobalPongStale = pongStale
 	}
+	applyCompanionNetCostFields(st, payload)
+}
+
+func applyCompanionNetCostFields(st *AgentStatus, payload map[string]any) {
+	if st == nil || payload == nil {
+		return
+	}
+	if raw, ok := payload["networkMetered"]; ok {
+		v, _ := raw.(bool)
+		st.NetworkMetered = v
+	}
+	if raw, ok := payload["networkCostType"]; ok {
+		v, _ := raw.(string)
+		st.NetworkCostType = strings.TrimSpace(v)
+	}
+	if raw, ok := payload["networkCostSeverity"]; ok {
+		v, _ := raw.(string)
+		st.NetworkCostSeverity = strings.TrimSpace(v)
+	}
+	if raw, ok := payload["networkCostReason"]; ok {
+		v, _ := raw.(string)
+		st.NetworkCostReason = strings.TrimSpace(v)
+	}
+	if raw, ok := payload["meteredDeferredCount"]; ok {
+		switch n := raw.(type) {
+		case float64:
+			st.MeteredDeferredCount = int(n)
+		case int:
+			st.MeteredDeferredCount = n
+		}
+	}
+}
+
+func (a *App) handleCompanionNetCostEvent(payload map[string]any) {
+	if a == nil || payload == nil {
+		return
+	}
+	a.companionStatusMu.Lock()
+	st := a.companionStatus
+	if st == nil {
+		st = &AgentStatus{}
+		a.companionStatus = st
+	}
+	applyCompanionNetCostFields(st, payload)
+	a.companionStatusMu.Unlock()
+	a.updateTrayTooltip()
 }
 
 // startIPCClient inicia o cliente IPC da UI (companion mode) e envia o hello.
@@ -571,6 +623,9 @@ func (a *App) startIPCClient() {
 				// (GetAgentStatus) refletirem o core que roda no serviço.
 				if name == "agent:status_snapshot" || name == "agent:connectivity" {
 					a.handleCompanionSnapshotEvent(msg.Payload)
+				}
+				if name == "agent:netcost" {
+					a.handleCompanionNetCostEvent(msg.Payload)
 				}
 				if name == "branding:updated" {
 					a.handleCompanionBrandingEvent(msg.Payload)

@@ -277,13 +277,13 @@ type ArtifactPresenceItem struct {
 }
 
 type TelemetryPayload struct {
-	AgentID         string                 `json:"agentId,omitempty"`
-	SiteID          string                 `json:"siteId,omitempty"`
-	CollectedAtUTC  string                 `json:"collectedAtUtc"`
-	Metrics         Metrics                `json:"metrics"`
-	CurrentSeedPlan SeedPlan               `json:"currentSeedPlan"`
-	Artifacts       []ArtifactPresenceItem `json:"artifacts,omitempty"`
-	HostLoad        *HostLoad              `json:"hostLoad,omitempty"`
+	AgentID           string                 `json:"agentId,omitempty"`
+	SiteID            string                 `json:"siteId,omitempty"`
+	CollectedAtUTC    string                 `json:"collectedAtUtc"`
+	Metrics           Metrics                `json:"metrics"`
+	CurrentSeedPlan   SeedPlan               `json:"currentSeedPlan"`
+	Artifacts         []ArtifactPresenceItem `json:"artifacts,omitempty"`
+	HostLoad          *HostLoad              `json:"hostLoad,omitempty"`
 	KnownPeers        int                    `json:"knownPeers"`
 	ConnectedPeers    int                    `json:"connectedPeers"`
 	MtlsMode          string                 `json:"mtlsMode,omitempty"`

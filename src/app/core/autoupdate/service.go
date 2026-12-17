@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"discovery/app/appstore"
@@ -326,17 +327,44 @@ type Deps struct {
 	StartDelay   time.Duration
 	// IsMaintenance, quando configurado, pausa o ciclo automático enquanto o agente estiver em manutenção.
 	IsMaintenance func() bool
+	// IsMeteredNetwork, quando configurado, adia o ciclo automático enquanto a rede estiver limitada.
+	IsMeteredNetwork func() (bool, string)
 }
 
 // Service orquestra os ciclos de auto-update da Loja.
 type Service struct {
-	deps Deps
-	now  func() time.Time
+	deps              Deps
+	now               func() time.Time
+	deferredByMetered atomic.Bool
+	resumeCh          chan struct{}
 }
 
 // New cria o service de auto-update.
 func New(deps Deps) *Service {
-	return &Service{deps: deps, now: time.Now}
+	return &Service{
+		deps:     deps,
+		now:      time.Now,
+		resumeCh: make(chan struct{}, 1),
+	}
+}
+
+// NotifyNetworkUnmetered acorda o loop de auto-update quando a rede volta a ser ilimitada.
+func (s *Service) NotifyNetworkUnmetered() {
+	if s == nil || s.resumeCh == nil || !s.deferredByMetered.Load() {
+		return
+	}
+	select {
+	case s.resumeCh <- struct{}{}:
+	default:
+	}
+}
+
+// IsDeferredByMetered informa se o último ciclo foi adiado por rede limitada.
+func (s *Service) IsDeferredByMetered() bool {
+	if s == nil {
+		return false
+	}
+	return s.deferredByMetered.Load()
 }
 
 // Resultados canônicos do ledger local de auto-update (F3).
@@ -401,6 +429,17 @@ func (s *Service) RunOnce(ctx context.Context) error {
 		s.logf("modo de manutenção ativo — auto-update pausado")
 		return nil
 	}
+	if s.deps.IsMeteredNetwork != nil {
+		if metered, reason := s.deps.IsMeteredNetwork(); metered {
+			s.deferredByMetered.Store(true)
+			if strings.TrimSpace(reason) == "" {
+				reason = "rede limitada"
+			}
+			s.logf(fmt.Sprintf("%s — ciclo de auto-update adiado", reason))
+			return nil
+		}
+	}
+	s.deferredByMetered.Store(false)
 	// Defensivo: chamador sem contexto não pode panica.
 	if ctx == nil {
 		ctx = context.Background()
@@ -535,6 +574,14 @@ func (s *Service) Run(ctx context.Context) {
 			timer.Stop()
 			return
 		case <-timer.C:
+		case <-s.resumeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			s.logf("rede ilimitada restaurada — executando ciclo de auto-update adiado")
 		}
 		if err := s.RunOnce(ctx); err != nil && ctx.Err() == nil {
 			s.logf("ciclo falhou: " + err.Error())

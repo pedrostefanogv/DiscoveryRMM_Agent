@@ -20,12 +20,12 @@ import (
 // precisar de máscara de pixels em software.
 
 var (
-	modCombase               = syscall.NewLazyDLL("combase.dll")
-	procRoInitialize         = modCombase.NewProc("RoInitialize")
-	procWindowsCreateString  = modCombase.NewProc("WindowsCreateString")
-	procWindowsDeleteString  = modCombase.NewProc("WindowsDeleteString")
-	procRoGetActivationFact  = modCombase.NewProc("RoGetActivationFactory")
-	procCreateD3D11FromDXGI  = syscall.NewLazyDLL("d3d11.dll").NewProc("CreateDirect3D11DeviceFromDXGIDevice")
+	modCombase              = syscall.NewLazyDLL("combase.dll")
+	procRoInitialize        = modCombase.NewProc("RoInitialize")
+	procWindowsCreateString = modCombase.NewProc("WindowsCreateString")
+	procWindowsDeleteString = modCombase.NewProc("WindowsDeleteString")
+	procRoGetActivationFact = modCombase.NewProc("RoGetActivationFactory")
+	procCreateD3D11FromDXGI = syscall.NewLazyDLL("d3d11.dll").NewProc("CreateDirect3D11DeviceFromDXGIDevice")
 )
 
 var (
@@ -146,9 +146,9 @@ type wgcMonitorTarget struct {
 }
 
 var (
-	wgcMonMu      sync.Mutex
-	wgcMonAccum   []wgcMonitorTarget
-	wgcMonEnumCB  = syscall.NewCallback(func(hMonitor, hdcMonitor uintptr, lprcMonitor *rect, dwData uintptr) uintptr {
+	wgcMonMu     sync.Mutex
+	wgcMonAccum  []wgcMonitorTarget
+	wgcMonEnumCB = syscall.NewCallback(func(hMonitor, hdcMonitor uintptr, lprcMonitor *rect, dwData uintptr) uintptr {
 		if lprcMonitor == nil {
 			return 1
 		}
@@ -364,7 +364,7 @@ func NewWGCCapturer(monitorIndex int, drawCursor bool) (Capturer, error) {
 	return c, nil
 }
 
-func (c *wgcCapturer) Name() string                      { return "wgc" }
+func (c *wgcCapturer) Name() string                        { return "wgc" }
 func (c *wgcCapturer) RespectsWindowDisplayAffinity() bool { return true }
 func (c *wgcCapturer) ReleaseFrame()                       {}
 

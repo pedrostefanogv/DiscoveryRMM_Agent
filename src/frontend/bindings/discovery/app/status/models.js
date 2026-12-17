@@ -299,6 +299,42 @@ export class Overview {
              */
             this["updateInstallCompleteCount"] = 0;
         }
+        if (!("networkMetered" in $$source)) {
+            /**
+             * Rede limitada (metered network)
+             * @member
+             * @type {boolean}
+             */
+            this["networkMetered"] = false;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["networkCostType"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["networkCostSeverity"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["networkCostReason"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | undefined}
+             */
+            this["meteredDeferredCount"] = undefined;
+        }
 
         Object.assign(this, $$source);
     }

@@ -226,6 +226,42 @@ export class AgentHeartbeatMetrics {
              */
             this["BatteryCharging"] = null;
         }
+        if (!("NetworkMetered" in $$source)) {
+            /**
+             * ── Custo da rede (rede limitada / metered) ──
+             * @member
+             * @type {boolean | null}
+             */
+            this["NetworkMetered"] = null;
+        }
+        if (!("NetworkCostType" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["NetworkCostType"] = "";
+        }
+        if (!("NetworkRoaming" in $$source)) {
+            /**
+             * @member
+             * @type {boolean | null}
+             */
+            this["NetworkRoaming"] = null;
+        }
+        if (!("NetworkOverDataLimit" in $$source)) {
+            /**
+             * @member
+             * @type {boolean | null}
+             */
+            this["NetworkOverDataLimit"] = null;
+        }
+        if (!("NetworkCostSeverity" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["NetworkCostSeverity"] = "";
+        }
 
         Object.assign(this, $$source);
     }

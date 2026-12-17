@@ -14,11 +14,11 @@ const (
 )
 
 var (
-	user32Rec                  = syscall.NewLazyDLL("user32.dll")
-	procSetWindowDisplayAff    = user32Rec.NewProc("SetWindowDisplayAffinity")
-	procGetSystemMetricsRec    = user32Rec.NewProc("GetSystemMetrics")
-	procSetWindowPosRec        = user32Rec.NewProc("SetWindowPos")
-	procSystemParametersInfoW  = user32Rec.NewProc("SystemParametersInfoW")
+	user32Rec                 = syscall.NewLazyDLL("user32.dll")
+	procSetWindowDisplayAff   = user32Rec.NewProc("SetWindowDisplayAffinity")
+	procGetSystemMetricsRec   = user32Rec.NewProc("GetSystemMetrics")
+	procSetWindowPosRec       = user32Rec.NewProc("SetWindowPos")
+	procSystemParametersInfoW = user32Rec.NewProc("SystemParametersInfoW")
 )
 
 type hudWorkAreaRect struct {

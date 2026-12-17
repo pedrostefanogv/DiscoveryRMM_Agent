@@ -334,6 +334,7 @@ func (a *App) initAutomationWiring() {
 	a.AutomationSvc.SetMaintenanceModeSource(func() bool {
 		return a.IsMaintenanceMode()
 	})
+	a.AutomationSvc.SetMeteredNetworkSource(a.meteredNetworkCheckFn)
 	// Warmup P2P (uma vez por processo): atrasa o primeiro policy-sync (e os
 	// triggers immediate/checkin de startup) até o discovery inicial do P2P
 	// concluir OU o teto de 120s — evita que tasks de instalação baixem da
@@ -464,6 +465,10 @@ func (a *App) initAutomationWiring() {
 	// caminho coordenado do comando p2ppreload (ShouldPreloadPackage + stagger).
 	a.AutomationSvc.SetPreloadHandler(func(packages []automation.PreloadPackage) {
 		if a.packageManagerRouter == nil || a.P2PCoord == nil || len(packages) == 0 {
+			return
+		}
+		if metered, reason := a.meteredNetworkCheckFn(); metered {
+			a.Logs.Append(fmt.Sprintf("[p2p][preload] pré-carga automática adiada por rede limitada (%s)", reason))
 			return
 		}
 		items := make([]p2pPreloadPackage, 0, len(packages))
@@ -818,7 +823,8 @@ func (a *App) initSelfUpdater() {
 		IsMaintenance: func() bool {
 			return a.IsMaintenanceMode()
 		},
-		Logf: a.Logs.Append,
+		IsMeteredNetwork: a.meteredNetworkCheckFn,
+		Logf:             a.Logs.Append,
 		EmitAutoUpdated: func(count int) {
 			// Best-effort, sem listener obrigatório na UI.
 			a.EmitEvent("store:auto-updated", "count", count)
@@ -861,10 +867,11 @@ func (a *App) initSelfUpdater() {
 		// Downloads unificados no P2P_Temp: tanto P2P quanto HTTP escrevem no mesmo
 		// diretório, e o gossip scanner registra automaticamente artifacts com nome
 		// canônico (selfupdate-<sha256>.exe) no índice P2P — sem cópia extra.
-		TempDir:      a.p2pTempDir(),
-		Logf:         func(format string, args ...any) { a.Logs.Append("[selfupdate] " + fmt.Sprintf(format, args...)) },
-		InvalidateCh:  a.SelfUpdaterCh,
-		IsMaintenance: func() bool { return a.IsMaintenanceMode() },
+		TempDir:          a.p2pTempDir(),
+		Logf:             func(format string, args ...any) { a.Logs.Append("[selfupdate] " + fmt.Sprintf(format, args...)) },
+		InvalidateCh:     a.SelfUpdaterCh,
+		IsMaintenance:    func() bool { return a.IsMaintenanceMode() },
+		IsMeteredNetwork: a.meteredNetworkCheckFn,
 		// InstallerLogPath: caminho para o log do NSIS, usado pelo
 		// ResumePendingInstallReport para correlacionar execuções.
 		InstallerLogPath: platform.InstallerLogPath(),

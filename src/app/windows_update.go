@@ -146,6 +146,10 @@ func (a *App) runWindowsUpdateScan(ctx context.Context) {
 	if a.IsMaintenanceMode() {
 		return
 	}
+	if metered, reason := a.meteredNetworkCheckFn(); metered {
+		a.Logs.Append("[windows-update] scan periodico adiado (" + reason + ")")
+		return
+	}
 	if !a.windowsUpdatesReady() {
 		return
 	}
@@ -178,6 +182,9 @@ func (a *App) windowsUpdateSignaturesOfScan(ctx context.Context) (string, string
 // assinatura muda, o InventorySvc dispara scan + upload (trigger=change).
 func (a *App) runWindowsUpdateStateProbe(ctx context.Context) {
 	if a.IsMaintenanceMode() {
+		return
+	}
+	if metered, _ := a.meteredNetworkCheckFn(); metered {
 		return
 	}
 	if !a.windowsUpdatesReady() {
@@ -219,6 +226,10 @@ func (a *App) reportPendingReboot(ctx context.Context) {
 // (WU-19/WU-20). Nunca falha o ciclo: erro so loga.
 func (a *App) runThirdPartyInventoryProbe(ctx context.Context) {
 	if a == nil || a.InventorySvc == nil || a.IsMaintenanceMode() {
+		return
+	}
+	if metered, reason := a.meteredNetworkCheckFn(); metered {
+		a.Logs.Append("[windows-update] sonda de terceiros adiada (" + reason + ")")
 		return
 	}
 	changed, err := a.InventorySvc.ThirdPartyInventoryChanged(ctx)

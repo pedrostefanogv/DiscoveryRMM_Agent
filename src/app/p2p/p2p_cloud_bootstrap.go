@@ -263,6 +263,10 @@ func (c *Coordinator) cloudBootstrapCycle(current time.Duration) time.Duration {
 	if !cfg.Enabled || !cfg.BootstrapConfig.CloudBootstrapEnabled {
 		return p2pCloudBootstrapDisabledRecheck
 	}
+	if metered, reason := c.isMeteredNetworkDeferred(); metered {
+		c.deps.Log(fmt.Sprintf("[p2p][cloud-bootstrap] adiado: %s", reason))
+		return p2pCloudBootstrapDisabledRecheck
+	}
 	bootstrapCtx, cancel := context.WithTimeout(c.Ctx(), CloudBootstrapTimeout+10*time.Second)
 	defer cancel()
 	peers, err := c.RunCloudBootstrap(bootstrapCtx)

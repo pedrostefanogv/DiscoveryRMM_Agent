@@ -16,6 +16,8 @@ const (
 	PreflightCodeDiskSpace = "disk_space"
 	// PreflightCodeOnBattery: maquina na bateria e a politica bloqueia.
 	PreflightCodeOnBattery = "on_battery"
+	// PreflightCodeMeteredNetwork: rede limitada e a politica bloqueia downloads.
+	PreflightCodeMeteredNetwork = "metered_network"
 )
 
 // PreflightFailure e o motivo estruturado de um preflight que barrou a acao.
@@ -43,6 +45,10 @@ type PreflightInput struct {
 	OnBattery bool
 	// BlockOnBattery: bloqueia na bateria (false = apenas avisa).
 	BlockOnBattery bool
+	// MeteredNetwork: maquina esta em uma rede limitada (metered).
+	MeteredNetwork bool
+	// BlockOnMetered: bloqueia downloads em rede limitada (false = apenas avisa).
+	BlockOnMetered bool
 }
 
 // EvaluatePreflight devolve o primeiro motivo que barra a instalacao, ou nil.
@@ -73,6 +79,13 @@ func EvaluatePreflight(input PreflightInput) *PreflightFailure {
 		}
 	}
 
+	if input.BlockOnMetered && input.MeteredNetwork {
+		return &PreflightFailure{
+			Code:    PreflightCodeMeteredNetwork,
+			Message: "rede limitada ativa e a politica adia downloads",
+		}
+	}
+
 	return nil
 }
 
@@ -80,8 +93,15 @@ func EvaluatePreflight(input PreflightInput) *PreflightFailure {
 // falha (nil = pode prosseguir) e se a maquina esta na bateria, para o chamador
 // registrar o aviso quando a politica apenas avisa.
 func RunPreflight(requiredDiskBytes int64, blockOnBattery bool) (*PreflightFailure, bool) {
-	input := gatherPreflightInput(requiredDiskBytes, blockOnBattery)
+	input := gatherPreflightInput(requiredDiskBytes, blockOnBattery, false)
 	return EvaluatePreflight(input), input.OnBattery
+}
+
+// RunPreflightWithOptions coleta os sinais da maquina (incluindo rede limitada)
+// e avalia o preflight.
+func RunPreflightWithOptions(requiredDiskBytes int64, blockOnBattery, blockOnMetered bool) (*PreflightFailure, bool, bool) {
+	input := gatherPreflightInput(requiredDiskBytes, blockOnBattery, blockOnMetered)
+	return EvaluatePreflight(input), input.OnBattery, input.MeteredNetwork
 }
 
 // ErrorCode mapeia um erro do pacote para o codigo estavel usado no output do

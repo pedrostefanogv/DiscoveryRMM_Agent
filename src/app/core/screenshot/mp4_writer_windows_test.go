@@ -19,10 +19,10 @@ func syntheticBGRAFrame(w, h int, seed byte) *screen.Frame {
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			off := y*stride + x*4
-			data[off+0] = seed + byte(x)     // B
-			data[off+1] = seed/2 + byte(y)   // G
-			data[off+2] = 40 + byte(x^y)     // R
-			data[off+3] = 255                // A
+			data[off+0] = seed + byte(x)   // B
+			data[off+1] = seed/2 + byte(y) // G
+			data[off+2] = 40 + byte(x^y)   // R
+			data[off+3] = 255              // A
 		}
 	}
 	return &screen.Frame{

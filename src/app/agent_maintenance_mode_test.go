@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"discovery/app/agentconfig"
+	"discovery/app/appstore"
 	"discovery/app/core/automation"
 	"discovery/app/core/autoupdate"
-	"discovery/app/appstore"
 )
 
 func TestAppIsMaintenanceMode_RespectsUntilExpiry(t *testing.T) {

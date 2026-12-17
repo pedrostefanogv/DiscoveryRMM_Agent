@@ -29,9 +29,9 @@ var (
 )
 
 const (
-	UOI_NAME                  = 2
-	desktopSwitchCheckWindow  = 250 * time.Millisecond
-	maxTrackedDesktopThreads  = 64
+	UOI_NAME                 = 2
+	desktopSwitchCheckWindow = 250 * time.Millisecond
+	maxTrackedDesktopThreads = 64
 )
 
 type threadDesktopState struct {

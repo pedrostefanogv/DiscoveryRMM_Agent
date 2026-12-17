@@ -541,11 +541,16 @@ func (s *Service) InstallWindowsUpdates(ctx context.Context, targets []windowsup
 	//
 	// blockOnBattery=false por padrao (D07: fase 1 apenas avisa); o piso de
 	// disco cobre o maior cumulative update tipico.
-	if failure, onBattery := windowsupdate.RunPreflight(0, false); failure != nil {
+	if failure, onBattery, onMetered := windowsupdate.RunPreflightWithOptions(0, false, false); failure != nil {
 		s.logf("[windows-update] preflight barrou a instalacao: " + failure.Error())
 		return nil, failure
-	} else if onBattery {
-		s.logf("[windows-update] aviso: instalando com a maquina na bateria")
+	} else {
+		if onBattery {
+			s.logf("[windows-update] aviso: instalando com a maquina na bateria")
+		}
+		if onMetered {
+			s.logf("[windows-update] aviso: instalando atualizacoes em rede limitada")
+		}
 	}
 
 	result, err := client.Install(ctx, targets)

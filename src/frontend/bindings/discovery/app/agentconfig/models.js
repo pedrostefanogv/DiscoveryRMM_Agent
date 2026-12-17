@@ -499,6 +499,15 @@ export class AgentConfiguration {
              */
             this["windowsUpdateStateIntervalMinutes"] = null;
         }
+        if (!("deferDownloadsOnMeteredNetwork" in $$source)) {
+            /**
+             * DeferDownloadsOnMeteredNetwork adia downloads automáticos/em segundo plano
+             * quando o Windows estiver em uma rede limitada (metered). nil = true (ativo por padrão).
+             * @member
+             * @type {boolean | null}
+             */
+            this["deferDownloadsOnMeteredNetwork"] = null;
+        }
         if (!("maintenanceWindow" in $$source)) {
             /**
              * MaintenanceWindow: janela de manutenção (nil = desligada).
@@ -533,8 +542,8 @@ export class AgentConfiguration {
         const $$createField38_0 = $$createType6;
         const $$createField39_0 = $$createType7;
         const $$createField40_0 = $$createType8;
-        const $$createField47_0 = $$createType10;
-        const $$createField48_0 = $$createType12;
+        const $$createField48_0 = $$createType10;
+        const $$createField49_0 = $$createType12;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("agentUpdate" in $$parsedSource) {
             $$parsedSource["agentUpdate"] = $$createField33_0($$parsedSource["agentUpdate"]);
@@ -561,10 +570,10 @@ export class AgentConfiguration {
             $$parsedSource["rollout"] = $$createField40_0($$parsedSource["rollout"]);
         }
         if ("maintenanceWindow" in $$parsedSource) {
-            $$parsedSource["maintenanceWindow"] = $$createField47_0($$parsedSource["maintenanceWindow"]);
+            $$parsedSource["maintenanceWindow"] = $$createField48_0($$parsedSource["maintenanceWindow"]);
         }
         if ("mcpToolPolicy" in $$parsedSource) {
-            $$parsedSource["mcpToolPolicy"] = $$createField48_0($$parsedSource["mcpToolPolicy"]);
+            $$parsedSource["mcpToolPolicy"] = $$createField49_0($$parsedSource["mcpToolPolicy"]);
         }
         return new AgentConfiguration(/** @type {Partial<AgentConfiguration>} */($$parsedSource));
     }

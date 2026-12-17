@@ -388,6 +388,11 @@ type AgentStatus struct {
 	GlobalPongStale            bool   `json:"globalPongStale,omitempty"`
 	NonCriticalBackoffUntilUTC string `json:"nonCriticalBackoffUntilUtc,omitempty"`
 	NonCriticalBackoffReason   string `json:"nonCriticalBackoffReason,omitempty"`
+	NetworkMetered             bool   `json:"networkMetered,omitempty"`
+	NetworkCostType            string `json:"networkCostType,omitempty"`
+	NetworkCostSeverity        string `json:"networkCostSeverity,omitempty"`
+	NetworkCostReason          string `json:"networkCostReason,omitempty"`
+	MeteredDeferredCount       int    `json:"meteredDeferredCount,omitempty"`
 }
 
 // RealtimeStatus represents server-side realtime transport health.

@@ -588,6 +588,14 @@ func handleStreamArtifactAccess(s network.Stream, transfer *TransferServer) {
 	if transfer != nil {
 		mtlsCoord = transfer.coord
 	}
+	if mtlsCoord != nil {
+		if metered, reason := mtlsCoord.isMeteredNetworkDeferred(); metered {
+			_ = json.NewEncoder(s).Encode(libp2pErrorResponse{
+				Error: "seeding bloqueado em rede limitada: " + reason,
+			})
+			return
+		}
+	}
 	if err := requireMtlsVerifiedPeer(mtlsCoord, s.Conn().RemotePeer()); err != nil {
 		_ = json.NewEncoder(s).Encode(libp2pErrorResponse{
 			Error: err.Error(),
@@ -639,6 +647,14 @@ func handleStreamArtifactManifest(s network.Stream, transfer *TransferServer) {
 	if transfer != nil {
 		mtlsCoord = transfer.coord
 	}
+	if mtlsCoord != nil {
+		if metered, reason := mtlsCoord.isMeteredNetworkDeferred(); metered {
+			_ = json.NewEncoder(s).Encode(libp2pErrorResponse{
+				Error: "seeding bloqueado em rede limitada: " + reason,
+			})
+			return
+		}
+	}
 	if err := requireMtlsVerifiedPeer(mtlsCoord, s.Conn().RemotePeer()); err != nil {
 		_ = json.NewEncoder(s).Encode(libp2pErrorResponse{
 			Error: err.Error(),
@@ -659,14 +675,14 @@ func handleStreamArtifactManifest(s network.Stream, transfer *TransferServer) {
 	// em andamento) e sidecars .meta — não devem gerar nem servir manifest,
 	// assim como o /artifact/get rejeita. Evita servir um manifest com
 	// offsets/hashes de um arquivo parcial.
-		if strings.HasSuffix(req.ArtifactName, ".importing") ||
-			strings.HasSuffix(req.ArtifactName, ".partial") ||
-			strings.HasSuffix(req.ArtifactName, ".meta") ||
-			strings.HasSuffix(req.ArtifactName, ".meta.json") ||
-			strings.HasSuffix(req.ArtifactName, ".pin") {
-			_ = json.NewEncoder(s).Encode(libp2pErrorResponse{Error: "artifact em andamento"})
-			return
-		}
+	if strings.HasSuffix(req.ArtifactName, ".importing") ||
+		strings.HasSuffix(req.ArtifactName, ".partial") ||
+		strings.HasSuffix(req.ArtifactName, ".meta") ||
+		strings.HasSuffix(req.ArtifactName, ".meta.json") ||
+		strings.HasSuffix(req.ArtifactName, ".pin") {
+		_ = json.NewEncoder(s).Encode(libp2pErrorResponse{Error: "artifact em andamento"})
+		return
+	}
 
 	path := filepath.Join(tempDir, req.ArtifactName)
 	info, err := os.Stat(path)
@@ -765,6 +781,14 @@ func handleStreamArtifactGet(s network.Stream, transfer *TransferServer) {
 	if transfer != nil {
 		mtlsCoord = transfer.coord
 	}
+	if mtlsCoord != nil {
+		if metered, reason := mtlsCoord.isMeteredNetworkDeferred(); metered {
+			_ = json.NewEncoder(s).Encode(libp2pErrorResponse{
+				Error: "seeding bloqueado em rede limitada: " + reason,
+			})
+			return
+		}
+	}
 	if err := requireMtlsVerifiedPeer(mtlsCoord, s.Conn().RemotePeer()); err != nil {
 		_ = json.NewEncoder(s).Encode(libp2pErrorResponse{
 			Error: err.Error(),
@@ -784,14 +808,14 @@ func handleStreamArtifactGet(s network.Stream, transfer *TransferServer) {
 	// B12: também rejeita .partial (montagem em andamento — o peer consumiria
 	// um arquivo incompleto) e os sidecars .meta/.meta.json (metadados internos,
 	// não são payload para transferência).
-		if strings.HasSuffix(req.ArtifactName, ".importing") ||
-			strings.HasSuffix(req.ArtifactName, ".partial") ||
-			strings.HasSuffix(req.ArtifactName, ".meta") ||
-			strings.HasSuffix(req.ArtifactName, ".meta.json") ||
-			strings.HasSuffix(req.ArtifactName, ".pin") {
-			_ = json.NewEncoder(s).Encode(libp2pErrorResponse{Error: "artifact em andamento"})
-			return
-		}
+	if strings.HasSuffix(req.ArtifactName, ".importing") ||
+		strings.HasSuffix(req.ArtifactName, ".partial") ||
+		strings.HasSuffix(req.ArtifactName, ".meta") ||
+		strings.HasSuffix(req.ArtifactName, ".meta.json") ||
+		strings.HasSuffix(req.ArtifactName, ".pin") {
+		_ = json.NewEncoder(s).Encode(libp2pErrorResponse{Error: "artifact em andamento"})
+		return
+	}
 
 	path := filepath.Join(tempDir, req.ArtifactName)
 	info, err := os.Stat(path)

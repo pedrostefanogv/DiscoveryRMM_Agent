@@ -239,9 +239,10 @@ function renderStatusOverview(data) {
 
   var line1 = translate('window.meta.server') + ': ' + statusSafe(data && data.server, '-');
   var line2 = translate('status.transportState') + ': ' + formatConnectionTypeLabel(data && data.connectionType);
+  var meteredLine = formatMeteredNetworkLine(data);
 
   if (statusConnectionDetailEl) {
-    statusSetText(statusConnectionDetailEl, line1 + '\n' + line2);
+    statusSetText(statusConnectionDetailEl, meteredLine ? (line1 + '\n' + line2 + '\n' + meteredLine) : (line1 + '\n' + line2));
   }
 
   if (statusAppVersionEl) statusSetText(statusAppVersionEl, statusSafe(data && data.appVersion, 'dev'));
@@ -466,6 +467,28 @@ function initStatusPage() {
       }
     });
   }
+}
+
+function formatMeteredNetworkLine(data) {
+  if (!data || !data.networkMetered) return '';
+  var label = data.networkCostSeverity === 'critical'
+    ? 'Rede limitada (crítica) — downloads em segundo plano adiados'
+    : 'Rede limitada — downloads em segundo plano adiados';
+  if (data.networkCostReason) {
+    label += ' (' + data.networkCostReason + ')';
+  }
+  if (data.meteredDeferredCount && data.meteredDeferredCount > 0) {
+    label += ' [' + data.meteredDeferredCount + ' adiado(s)]';
+  }
+  return label;
+}
+
+if (window.wails && typeof window.wails.on === 'function') {
+  window.wails.on('agent:netcost', function () {
+    if (typeof loadStatusOverview === 'function') {
+      loadStatusOverview();
+    }
+  });
 }
 
 initStatusPage();

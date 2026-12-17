@@ -255,7 +255,12 @@ func (a *App) updateTrayTooltip() {
 			return
 		}
 
-		a.systemTray.SetTooltip(formatTrayTooltip(brand, 0, a.GetAgentStatus().Connected))
+		st := a.GetAgentStatus()
+		tip := formatTrayTooltip(brand, 0, st.Connected)
+		if st.NetworkMetered {
+			tip += " — Rede limitada (downloads adiados)"
+		}
+		a.systemTray.SetTooltip(tip)
 	})
 }
 

@@ -152,6 +152,7 @@ func parseLegacyAgentConfiguration(data []byte) (AgentConfiguration, error) {
 		WindowsUpdateThirdPartyEnabled:    getBoolPtr("windowsUpdateThirdPartyEnabled"),
 		WindowsUpdateScanIntervalMinutes:  getIntPtr("windowsUpdateScanIntervalMinutes"),
 		WindowsUpdateStateIntervalMinutes: getIntPtr("windowsUpdateStateIntervalMinutes"),
+		DeferDownloadsOnMeteredNetwork:    getBoolPtr("deferDownloadsOnMeteredNetwork"),
 		SiteID:                            getString("siteId"),
 		ClientID:                          getString("clientId"),
 		ResolvedAt:                        getString("resolvedAt"),
@@ -418,6 +419,15 @@ func mergeAgentConfigResponse(resp *AgentConfigResponse) AgentConfiguration {
 		boolFromPtr(site, func(s *SiteConfiguration) *bool { return s.WindowsUpdateEnabled }),
 		boolFromPtr(cli, func(c *ClientConfiguration) *bool { return c.WindowsUpdateEnabled }),
 		serverWindowsUpdate,
+	))
+	serverDeferMetered := true
+	if srv.DeferDownloadsOnMeteredNetwork != nil {
+		serverDeferMetered = *srv.DeferDownloadsOnMeteredNetwork
+	}
+	cfg.DeferDownloadsOnMeteredNetwork = boolPtr(resolveBool(
+		boolFromPtr(site, func(s *SiteConfiguration) *bool { return s.DeferDownloadsOnMeteredNetwork }),
+		boolFromPtr(cli, func(c *ClientConfiguration) *bool { return c.DeferDownloadsOnMeteredNetwork }),
+		serverDeferMetered,
 	))
 
 	scanInterval := 360

@@ -46,7 +46,7 @@ const registryStalePrune = 24 * time.Hour
 type libp2pPeerRegistry struct {
 	mu       sync.RWMutex
 	peers    map[string]peer.ID
-	seen     map[string]time.Time // último contato/registro por agentID
+	seen     map[string]time.Time  // último contato/registro por agentID
 	verified map[peer.ID]time.Time // peers validados via certificado mTLS da CA → NotAfter
 }
 

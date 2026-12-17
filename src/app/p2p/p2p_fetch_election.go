@@ -190,6 +190,11 @@ func (c *Coordinator) runLocalElection(ctx context.Context, artifactID string) {
 			artifactID))
 		return
 	}
+	if metered, reason := c.isMeteredNetworkDeferred(); metered {
+		c.deps.Log(fmt.Sprintf("[p2p][election] artifact=%s eleicao como fetcher ignorada: %s",
+			artifactID, reason))
+		return
+	}
 
 	clientID := strings.TrimSpace(c.deps.GetAgentConfiguration().ClientID)
 

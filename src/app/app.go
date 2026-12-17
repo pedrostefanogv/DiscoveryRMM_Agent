@@ -13,6 +13,7 @@ import (
 	"discovery/app/core/autoupdate"
 	"discovery/app/core/logstore"
 	"discovery/app/core/mcp"
+	"discovery/app/core/netcost"
 	"discovery/app/core/platform"
 	"discovery/app/core/screenshot"
 	"discovery/app/coreagent"
@@ -341,6 +342,10 @@ type App struct {
 	// UpdatesSvc, InventorySvc, AutomationSvc) e roda SÓ em ServiceMode — na
 	// UI companion quem executa é o serviço.
 	AutoUpdateSvc *autoupdate.Service
+
+	// netCostWatcher monitora transições de rede limitada (metered) para
+	// retomar downloads adiados assim que a máquina voltar para rede ilimitada.
+	netCostWatcher *netcost.Watcher
 
 	// idleRelease controla a liberação de caches/memória após um período
 	// CONTÍNUO de ociosidade (IdleReleaseDelay). Não roda a cada micro-ociosidade:

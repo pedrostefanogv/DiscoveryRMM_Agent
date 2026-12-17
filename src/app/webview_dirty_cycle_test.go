@@ -64,9 +64,9 @@ func TestAgentBrowserPIDsNuncaTocaTerceiros(t *testing.T) {
 // órfão nosso vivo é menos grave do que fechar o app de um terceiro.
 func TestAgentBrowserPIDsEhFailSafeSemCommandLine(t *testing.T) {
 	procs := []procRecord{
-		{pid: 300, name: webviewOrphanName},                          // sem cmdline
-		browserProc(301, webviewOrphanName, ""),                      // cmdline sem a flag
-		browserProc(302, webviewOrphanName, `   `),                   // só espaços
+		{pid: 300, name: webviewOrphanName},        // sem cmdline
+		browserProc(301, webviewOrphanName, ""),    // cmdline sem a flag
+		browserProc(302, webviewOrphanName, `   `), // só espaços
 	}
 
 	if got := agentBrowserPIDs(procs, dirtyRoot); len(got) != 0 {
