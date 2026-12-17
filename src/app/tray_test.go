@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"discovery/app/agentconfig"
@@ -285,5 +286,35 @@ func TestTrayIconForStateUsesCachedFaviconOnlyForNormalState(t *testing.T) {
 	}
 	if compApp.trayIconState.Load() != trayIconStateNormal {
 		t.Fatalf("trayIconState = %d, want normal (%d)", compApp.trayIconState.Load(), trayIconStateNormal)
+	}
+}
+
+// Regressão do deadlock de reentrância no tray: Wails v3 executa os callbacks
+// OnClick/OnDoubleClick/menu.OnClick sincronamente dentro do wndProc na main
+// thread. Chamar ShowMainWindow() síncrono ali permite reentrância do message
+// pump durante a criação COM/STA do WebView2 (ex.: duplo-clique enviando
+// WM_LBUTTONUP + WM_LBUTTONDBLCLK), travando a main thread em ensureMainWindow.
+func TestTrayShowMainWindowRunsAsync(t *testing.T) {
+	src := readFileString(t, "tray.go")
+	start := strings.Index(src, "func (a *App) startTray()")
+	if start < 0 {
+		t.Fatal("startTray não encontrado em tray.go")
+	}
+	end := strings.Index(src[start:], "func (a *App) updateTrayMenu()")
+	if end < 0 {
+		t.Fatal("fim de startTray não encontrado em tray.go")
+	}
+	body := src[start : start+end]
+
+	for _, action := range []string{
+		`"tray-click"`,
+		`"tray-double-click"`,
+		`"tray-menu-open"`,
+		`"tray-menu-new-ticket"`,
+	} {
+		expected := "go a.safeTrayAction(" + action
+		if !strings.Contains(body, expected) {
+			t.Fatalf("startTray precisa disparar %s em goroutine (%q) para não bloquear nem reentrar no wndProc da main thread", action, expected)
+		}
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // ── Encerramento limpo do WebView2 antes de matar a UI ──────────────────────
@@ -61,11 +63,12 @@ func (a *App) closeWebView2OnShutdown(reason string) {
 	// Sem browsers nossos vivos não há nada a limpar: o caminho comum (UI que
 	// nunca tocou o WebView2, porque a janela foi adiada) sai por aqui e não
 	// paga custo nenhum.
-	if len(a.liveAgentBrowserProcesses()) == 0 {
+	pids := a.liveAgentBrowserProcesses()
+	if len(pids) == 0 {
 		return
 	}
 
-	killed := killAgentWebviewOrphans()
+	killed := killAgentBrowserProcesses(pids)
 	if killed > 0 {
 		a.Logs.Append("[webview2-shutdown] " + fmt.Sprintf(
 			"%d browser(s) do WebView2 encerrado(s) no shutdown (%s) — perfil EBWebView liberado para a proxima UI",
@@ -91,13 +94,42 @@ func (a *App) closeWebView2OnShutdown(reason string) {
 	}
 }
 
+// shutdownWebView2Scope devolve o diretório de dados da sessão atual quando
+// disponível, isolando o shutdown de outras sessões do mesmo usuário (ex.: RDP
+// + console). Caso contrário, usa a raiz comum do WebView2 do agent.
+func shutdownWebView2Scope() string {
+	if sessionDir := WebView2UserDataPath(); sessionDir != "" {
+		return sessionDir
+	}
+	return agentWebView2Root()
+}
+
 // liveAgentBrowserProcesses devolve os msedgewebview2 vivos do NOSSO perfil.
 func (a *App) liveAgentBrowserProcesses() []uint32 {
 	procs, err := processSnapshotWithCommandLine()
 	if err != nil {
 		return nil
 	}
-	return agentBrowserPIDs(procs, agentWebView2Root())
+	return agentBrowserPIDs(procs, shutdownWebView2Scope())
+}
+
+// killAgentBrowserProcesses encerra os msedgewebview2 vivos passados em pids
+// (com ou sem host vivo), preservando a trava de --user-data-dir usada para
+// coletar esses PIDs. Diferente de killAgentWebviewOrphans, funciona antes do
+// os.Exit(2) quando o processo da UI ainda está vivo.
+func killAgentBrowserProcesses(pids []uint32) int {
+	killed := 0
+	for _, pid := range pids {
+		h, openErr := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+		if openErr != nil {
+			continue
+		}
+		if termErr := windows.TerminateProcess(h, 1); termErr == nil {
+			killed++
+		}
+		windows.CloseHandle(h)
+	}
+	return killed
 }
 
 // agentBrowserPIDs é o núcleo testável: devolve os pids de msedgewebview2 cujo
@@ -129,5 +161,9 @@ func isOurBrowserProcess(p procRecord, webView2Root string) bool {
 	if !strings.EqualFold(p.name, webviewOrphanName) {
 		return false
 	}
-	return webviewUserDataDirIsOurs(p.cmdline, webView2Root)
+	dir, ok := extrairUserDataDir(p.cmdline)
+	if !ok {
+		return false
+	}
+	return pathHasDirPrefix(dir, webView2Root)
 }

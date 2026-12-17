@@ -23,6 +23,14 @@ import (
 // que é quem tem acesso explícito à application do Wails; este arquivo só
 // controla QUANDO ela acontece.
 
+// errMainWindowCreationReentrant indica que ensureMainWindow foi rechamada na
+// mesma thread OS enquanto a criação da janela principal ainda está em curso
+// (ex.: reentrância de wndProc durante o message pump do WebView2).
+var errMainWindowCreationReentrant = errors.New("criacao da janela principal ja esta em curso nesta mesma thread")
+
+// currentOSThreadID é um ponto de substituição para testes unitários.
+var currentOSThreadID = osThreadID
+
 // SetWindowFactory registra a fábrica da janela principal. Idempotente: a
 // última registrada vence (main.go registra uma única vez).
 func (a *App) SetWindowFactory(factory func() uiWindow) {
@@ -93,6 +101,14 @@ func (a *App) ensureMainWindow() (uiWindow, error) {
 			a.windowInitCompletedAt = time.Now()
 			log.Println("[window] janela principal criada sob demanda (WebView2 inicializado)")
 			return window, nil
+		}
+
+		// Defesa em profundidade: se a chamada atual está rodando na UI main
+		// thread (capturada via uiInvokeSync) enquanto outra criação já está
+		// em curso, esperar em time.Sleep estacionaria a main thread e causaria
+		// deadlock. Desenrola na hora; goroutines worker (!= mainTID) aguardam.
+		if mainTID := a.mainThreadTID.Load(); mainTID != 0 && currentOSThreadID() == mainTID {
+			return nil, errMainWindowCreationReentrant
 		}
 
 		// Outra goroutine está criando AGORA. Espera sem prender mutex: se ela

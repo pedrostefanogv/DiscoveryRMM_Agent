@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"log"
 	"time"
 )
@@ -31,14 +32,13 @@ func (a *App) ShowMainWindow() {
 	// Criação preguiçosa: em autostart no tray a janela não existe até agora,
 	// e é justamente aqui (clique no tray, segunda instância, clique em toast)
 	// que ela passa a ser necessária. Sem isso o clique "não faria nada".
-	win := a.mainWindow
-	if win == nil {
-		created, err := a.ensureMainWindow()
-		if err != nil {
-			log.Printf("[window] falha ao criar janela principal sob demanda: %v", err)
+	win, err := a.ensureMainWindow()
+	if err != nil {
+		if errors.Is(err, errMainWindowCreationReentrant) {
 			return
 		}
-		win = created
+		log.Printf("[window] falha ao criar janela principal sob demanda: %v", err)
+		return
 	}
 	if win == nil {
 		return

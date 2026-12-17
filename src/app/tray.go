@@ -106,14 +106,17 @@ func (a *App) startTray() {
 
 	tray.SetTooltip(a.effectiveBrandName())
 
-	// Clique simples/duplo: mostra a janela.
+	// Clique simples/duplo: mostra a janela fora da thread da janela do tray
+	// (wndProc do Wails v3 roda síncrono na main thread; chamar ShowMainWindow
+	// síncrono permite reentrância da bomba de mensagens COM/STA do WebView2,
+	// ex: WM_LBUTTONUP + WM_LBUTTONDBLCLK, causando deadlock em ensureMainWindow).
 	tray.OnClick(func() {
-		a.safeTrayAction("tray-click", func() {
+		go a.safeTrayAction("tray-click", func() {
 			a.ShowMainWindow()
 		})
 	})
 	tray.OnDoubleClick(func() {
-		a.safeTrayAction("tray-double-click", func() {
+		go a.safeTrayAction("tray-double-click", func() {
 			a.ShowMainWindow()
 		})
 	})
@@ -133,13 +136,13 @@ func (a *App) startTray() {
 
 	// ── Ações ──
 	menu.Add("Abrir").OnClick(func(_ *uiContext) {
-		a.safeTrayAction("tray-menu-open", func() {
+		go a.safeTrayAction("tray-menu-open", func() {
 			a.ShowMainWindow()
 		})
 	})
 
 	menu.Add("Abrir Chamado").OnClick(func(_ *uiContext) {
-		a.safeTrayAction("tray-menu-new-ticket", func() {
+		go a.safeTrayAction("tray-menu-new-ticket", func() {
 			a.ShowMainWindow()
 			a.EmitEvent("support:open_new_ticket")
 		})

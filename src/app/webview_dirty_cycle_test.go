@@ -166,8 +166,30 @@ func TestCloseWebView2OnShutdownNaoDependeDaMainThread(t *testing.T) {
 	}
 
 	// Tem de encerrar os browsers do nosso perfil — é o que libera o EBWebView.
-	if !strings.Contains(src, "killAgentWebviewOrphans()") {
-		t.Fatal("closeWebView2OnShutdown não encerra os browsers do nosso perfil")
+	// Não pode usar killAgentWebviewOrphans(), que exige host morto e portanto
+	// mata 0 processos enquanto a UI ainda está viva antes do os.Exit(2).
+	if !strings.Contains(src, "killAgentBrowserProcesses(") {
+		t.Fatal("closeWebView2OnShutdown não encerra os browsers do nosso perfil via killAgentBrowserProcesses()")
+	}
+	if strings.Contains(src, "killAgentWebviewOrphans()") {
+		t.Fatal("closeWebView2OnShutdown não pode usar killAgentWebviewOrphans(): com a UI ainda viva antes do os.Exit(2), ele mata 0 browsers")
+	}
+}
+
+// TestAgentBrowserPIDsIsolaSessao garante que, quando o escopo é a pasta da
+// sessão atual (session-1), browsers de outra sessão (session-2) do mesmo
+// usuário não são incluídos.
+func TestAgentBrowserPIDsIsolaSessao(t *testing.T) {
+	session1 := dirtyRoot + `\session-1\EBWebView`
+	session2 := dirtyRoot + `\session-2\EBWebView`
+	procs := []procRecord{
+		browserProc(801, webviewOrphanName, session1),
+		browserProc(802, webviewOrphanName, session2),
+	}
+
+	got := agentBrowserPIDs(procs, session1)
+	if len(got) != 1 || got[0] != 801 {
+		t.Fatalf("agentBrowserPIDs com escopo de sessão = %v, quer [801]", got)
 	}
 }
 

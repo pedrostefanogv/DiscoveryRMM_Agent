@@ -386,6 +386,10 @@ type App struct {
 	// mutex, justamente quando a main thread é quem precisa executar a criação.
 	// Ver window_lazy.go.
 	windowCreating atomic.Bool
+	// mainThreadTID guarda o OS thread ID real da UI main thread do Wails
+	// (capturado via uiInvokeSync) para evitar que ensureMainWindow bloqueie a
+	// main thread em time.Sleep caso seja rechamada nela.
+	mainThreadTID atomic.Uint32
 	// windowCreateHidden: pedido de criação da janela principal OCULTA
 	// (aquecimento em segundo plano no tray, warmMainWindowHidden). A fábrica
 	// (main.go) consome esta marca na hora de construir a janela.

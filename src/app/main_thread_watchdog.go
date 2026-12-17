@@ -50,6 +50,14 @@ func (a *App) startMainThreadWatchdog(ctx context.Context) {
 	if a == nil || a.app == nil || ctx == nil {
 		return
 	}
+	go func() {
+		defer func() { _ = recover() }()
+		uiInvokeSync(func() {
+			if tid := currentOSThreadID(); tid != 0 {
+				a.mainThreadTID.Store(tid)
+			}
+		})
+	}()
 	go a.runMainThreadWatchdog(ctx)
 }
 
@@ -175,6 +183,11 @@ func (a *App) probeMainThreadWithin(timeout time.Duration) bool {
 	go func() {
 		defer func() { _ = recover() }()
 		uiInvokeSync(func() {
+			if a.mainThreadTID.Load() == 0 {
+				if tid := currentOSThreadID(); tid != 0 {
+					a.mainThreadTID.Store(tid)
+				}
+			}
 			if once.CompareAndSwap(false, true) {
 				close(done)
 			}
