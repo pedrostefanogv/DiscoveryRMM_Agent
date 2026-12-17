@@ -85,6 +85,13 @@ func webView2SessionDir(base string, session uint32) string {
 	return filepath.Join(base, fmt.Sprintf("session-%d", session))
 }
 
+type storedRecordingFile struct {
+	Path      string
+	FileName  string
+	MimeType  string
+	SizeBytes int64
+}
+
 type App struct {
 	// coreagent.CoreAgent embutido (migração física lote 1 — Fase A):
 	// serviços de domínio/infra do core com tipos em pacotes externos.
@@ -257,7 +264,7 @@ type App struct {
 	screenshotPolicy     screenshot.Policy
 	screenshotLimiter    *screenshot.CaptureLimiter
 
-	// ── Gravação curta de tela (GIF animado + HUD flutuante arrastável) ──
+	// ── Gravação de tela (MP4 H.264 + HUD flutuante arrastável) ──
 	screenRecMu        sync.Mutex
 	screenRecActive    bool
 	screenRecState     string // "idle" | "ready" | "countdown" | "recording" | "paused" | "processing"
@@ -265,10 +272,13 @@ type App struct {
 	screenRecCancel    context.CancelFunc
 	screenRecDest      string
 	screenRecMaxSec    int
+	screenRecMonitor   int
 	screenRecCountdown int
 	screenRecElapsed   int
+	screenRecBytes     int64
 	screenRecStartedAt time.Time
 	screenRecHudWin    uiWindow
+	screenRecFiles     map[string]storedRecordingFile
 
 	// toolsRegistration guarda o timestamp do último registro bem-sucedido de tools.
 	// Usado para re-registrar se o cache do servidor expirou (TTL 5min por padrão no servidor).

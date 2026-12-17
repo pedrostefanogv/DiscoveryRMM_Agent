@@ -4,15 +4,18 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
 	"discovery/app/core/screenshot"
+
+	"github.com/google/uuid"
 )
 
 const (
 	recordingHudWindowName = "screen-recording-hud"
-	recordingHudWidth      = 380
+	recordingHudWidth      = 440
 	recordingHudHeight     = 52
 	recordingCountdownSecs = 3
 
@@ -39,19 +42,34 @@ func normalizeRecordingDestination(dest string) (string, error) {
 
 func clampRecordingMaxSeconds(sec int) int {
 	if sec <= 0 {
-		return int(screenshot.DefaultRecordMaxDuration.Seconds())
+		return 0 // 0 = sem limite de tempo
 	}
 	if sec < 5 {
 		return 5
 	}
-	maxSec := int(screenshot.DefaultRecordMaxDuration.Seconds())
-	if sec > maxSec {
-		return maxSec
-	}
 	return sec
 }
 
-func (a *App) buildRecordingStateLocked() map[string]any {
+func listRecordingMonitors() []map[string]any {
+	mons := screenshot.ListMonitors()
+	out := make([]map[string]any, 0, len(mons))
+	for i, m := range mons {
+		label := fmt.Sprintf("Tela %d (%dx%d)", i+1, m.Width, m.Height)
+		if m.Primary {
+			label = fmt.Sprintf("Tela %d · Principal (%dx%d)", i+1, m.Width, m.Height)
+		}
+		out = append(out, map[string]any{
+			"index":   i,
+			"label":   label,
+			"width":   m.Width,
+			"height":  m.Height,
+			"primary": m.Primary,
+		})
+	}
+	return out
+}
+
+func (a *App) buildRecordingStateLocked(monitors []map[string]any) map[string]any {
 	state := a.screenRecState
 	if state == "" {
 		if a.screenRecActive {
@@ -66,6 +84,9 @@ func (a *App) buildRecordingStateLocked() map[string]any {
 		"destination":  a.screenRecDest,
 		"elapsedSec":   a.screenRecElapsed,
 		"maxSec":       a.screenRecMaxSec,
+		"monitorIndex": a.screenRecMonitor,
+		"monitors":     monitors,
+		"sizeBytes":    a.screenRecBytes,
 		"countdownSec": a.screenRecCountdown,
 		"paused":       state == recStatePaused,
 	}
@@ -75,8 +96,9 @@ func (a *App) emitScreenRecordingState() {
 	if a == nil {
 		return
 	}
+	monitors := listRecordingMonitors()
 	a.screenRecMu.Lock()
-	payload := a.buildRecordingStateLocked()
+	payload := a.buildRecordingStateLocked(monitors)
 	a.screenRecMu.Unlock()
 	a.EmitEvent("recording:state", payload)
 }
@@ -88,12 +110,13 @@ func (a *App) resetRecordingStateLocked() {
 	a.screenRecCancel = nil
 	a.screenRecCountdown = 0
 	a.screenRecElapsed = 0
+	a.screenRecBytes = 0
 	a.screenRecStartedAt = time.Time{}
 }
 
-// StartScreenRecording prepara a gravação curta de tela (até 2 min / 120s),
-// oculta a janela principal e exibe o HUD flutuante no estado "ready" para o
-// usuário clicar em Iniciar (que dispara contagem regressiva de 3s).
+// StartScreenRecording prepara a gravação de tela, oculta a janela principal e
+// exibe o HUD flutuante no estado "ready" para o usuário escolher o monitor e
+// clicar em Iniciar (contagem regressiva de 3s). maxSeconds <= 0 significa sem limite.
 func (a *App) StartScreenRecording(destination string, maxSeconds int) error {
 	if a == nil {
 		return fmt.Errorf("app indisponivel")
@@ -115,8 +138,10 @@ func (a *App) StartScreenRecording(destination string, maxSeconds int) error {
 	a.screenRecCancel = nil
 	a.screenRecDest = normDest
 	a.screenRecMaxSec = maxSec
+	a.screenRecMonitor = 0
 	a.screenRecCountdown = 0
 	a.screenRecElapsed = 0
+	a.screenRecBytes = 0
 	a.screenRecStartedAt = time.Time{}
 	a.screenRecMu.Unlock()
 
@@ -126,8 +151,29 @@ func (a *App) StartScreenRecording(destination string, maxSeconds int) error {
 	return nil
 }
 
+// SetScreenRecordingMonitor seleciona o monitor antes de iniciar a gravação.
+func (a *App) SetScreenRecordingMonitor(index int) error {
+	if a == nil {
+		return fmt.Errorf("app indisponivel")
+	}
+	mons := screenshot.ListMonitors()
+	if index < 0 || index >= len(mons) {
+		return fmt.Errorf("monitor invalido: %d", index)
+	}
+	a.screenRecMu.Lock()
+	if !a.screenRecActive || a.screenRecState != recStateReady {
+		a.screenRecMu.Unlock()
+		return fmt.Errorf("so e possivel trocar o monitor antes de iniciar")
+	}
+	a.screenRecMonitor = index
+	a.screenRecMu.Unlock()
+
+	a.emitScreenRecordingState()
+	return nil
+}
+
 // BeginScreenRecording inicia a contagem regressiva de 3s e, ao terminar,
-// começa a captura da tela até o usuário parar, pausar ou atingir o limite.
+// começa a captura da tela até o usuário parar, pausar ou atingir o teto de segurança.
 func (a *App) BeginScreenRecording() error {
 	if a == nil {
 		return fmt.Errorf("app indisponivel")
@@ -142,18 +188,20 @@ func (a *App) BeginScreenRecording() error {
 	a.screenRecState = recStateCountdown
 	a.screenRecCountdown = recordingCountdownSecs
 	a.screenRecElapsed = 0
+	a.screenRecBytes = 0
 	dest := a.screenRecDest
 	maxSec := a.screenRecMaxSec
+	monitorIdx := a.screenRecMonitor
 	a.screenRecMu.Unlock()
 
 	a.emitScreenRecordingState()
 	a.safeGo(func() {
-		a.runScreenRecording(ctx, dest, maxSec)
+		a.runScreenRecording(ctx, dest, maxSec, monitorIdx)
 	})
 	return nil
 }
 
-// PauseScreenRecording pausa temporariamente a captura mantendo o GIF atual.
+// PauseScreenRecording pausa temporariamente a captura mantendo o vídeo atual.
 func (a *App) PauseScreenRecording() error {
 	if a == nil {
 		return fmt.Errorf("app indisponivel")
@@ -187,7 +235,7 @@ func (a *App) ResumeScreenRecording() error {
 	return nil
 }
 
-// StopScreenRecording encerra a gravação atual gerando o GIF e anexando ao destino.
+// StopScreenRecording encerra a gravação atual finalizando o vídeo e anexando ao destino.
 func (a *App) StopScreenRecording() error {
 	if a == nil {
 		return fmt.Errorf("app indisponivel")
@@ -241,12 +289,139 @@ func (a *App) GetScreenRecordingState() map[string]any {
 	if a == nil {
 		return map[string]any{"active": false, "state": recStateIdle}
 	}
+	monitors := listRecordingMonitors()
 	a.screenRecMu.Lock()
 	defer a.screenRecMu.Unlock()
-	return a.buildRecordingStateLocked()
+	return a.buildRecordingStateLocked(monitors)
 }
 
-func (a *App) runScreenRecording(ctx context.Context, dest string, maxSec int) {
+func (a *App) storeRecordedFile(res *screenshot.RecordResult) string {
+	if res == nil || res.FilePath == "" {
+		return ""
+	}
+	id := uuid.NewString()
+	a.screenRecMu.Lock()
+	if a.screenRecFiles == nil {
+		a.screenRecFiles = make(map[string]storedRecordingFile)
+	}
+	a.screenRecFiles[id] = storedRecordingFile{
+		Path:      res.FilePath,
+		FileName:  res.FileName,
+		MimeType:  res.MimeType,
+		SizeBytes: res.SizeBytes,
+	}
+	a.screenRecMu.Unlock()
+	return id
+}
+
+func (a *App) popRecordedFile(recordingID string) (storedRecordingFile, bool) {
+	a.screenRecMu.Lock()
+	defer a.screenRecMu.Unlock()
+	if a.screenRecFiles == nil {
+		return storedRecordingFile{}, false
+	}
+	rec, ok := a.screenRecFiles[recordingID]
+	if ok {
+		delete(a.screenRecFiles, recordingID)
+	}
+	return rec, ok
+}
+
+func (a *App) peekRecordedFile(recordingID string) (storedRecordingFile, bool) {
+	a.screenRecMu.Lock()
+	defer a.screenRecMu.Unlock()
+	if a.screenRecFiles == nil {
+		return storedRecordingFile{}, false
+	}
+	rec, ok := a.screenRecFiles[recordingID]
+	return rec, ok
+}
+
+// DiscardScreenRecordingFile remove o arquivo temporário de gravação descartado pelo usuário.
+func (a *App) DiscardScreenRecordingFile(recordingID string) error {
+	if a == nil || strings.TrimSpace(recordingID) == "" {
+		return nil
+	}
+	if rec, ok := a.popRecordedFile(recordingID); ok && rec.Path != "" {
+		_ = os.Remove(rec.Path)
+	}
+	return nil
+}
+
+// UploadTicketAttachmentFromRecording envia uma gravação salva em disco diretamente
+// para um chamado recém-criado sem trafegar base64 pelo WebView2.
+func (a *App) UploadTicketAttachmentFromRecording(ticketID, recordingID string) (string, error) {
+	if err := a.requireSupportSvc(); err != nil {
+		return "", err
+	}
+	rec, ok := a.peekRecordedFile(recordingID)
+	if !ok {
+		return "", fmt.Errorf("gravacao nao encontrada ou ja expirada")
+	}
+	type result struct {
+		AttachmentID string `json:"attachmentId"`
+	}
+	res, err := supportTransferOrLocal(a, "support:ticket_attachment_upload", map[string]any{
+		"ticketId":    ticketID,
+		"fileName":    rec.FileName,
+		"contentType": rec.MimeType,
+		"filePath":    rec.Path,
+	}, func() (result, error) {
+		data, readErr := os.ReadFile(rec.Path)
+		if readErr != nil {
+			return result{}, fmt.Errorf("ler arquivo de gravacao: %w", readErr)
+		}
+		attachmentID, uploadErr := a.SupportSvc.UploadTicketAttachment(ticketID, rec.FileName, rec.MimeType, data)
+		if uploadErr != nil {
+			return result{}, uploadErr
+		}
+		return result{AttachmentID: attachmentID}, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	_ = a.DiscardScreenRecordingFile(recordingID)
+	return res.AttachmentID, nil
+}
+
+// UploadTicketCommentAttachmentFromRecording envia uma gravação salva em disco diretamente
+// para um comentário de chamado sem trafegar base64 pelo WebView2.
+func (a *App) UploadTicketCommentAttachmentFromRecording(ticketID, commentID, recordingID string) (string, error) {
+	if err := a.requireSupportSvc(); err != nil {
+		return "", err
+	}
+	rec, ok := a.peekRecordedFile(recordingID)
+	if !ok {
+		return "", fmt.Errorf("gravacao nao encontrada ou ja expirada")
+	}
+	type result struct {
+		AttachmentID string `json:"attachmentId"`
+	}
+	res, err := supportTransferOrLocal(a, "support:comment_attachment_upload", map[string]any{
+		"ticketId":    ticketID,
+		"commentId":   commentID,
+		"fileName":    rec.FileName,
+		"contentType": rec.MimeType,
+		"filePath":    rec.Path,
+	}, func() (result, error) {
+		data, readErr := os.ReadFile(rec.Path)
+		if readErr != nil {
+			return result{}, fmt.Errorf("ler arquivo de gravacao: %w", readErr)
+		}
+		attachmentID, uploadErr := a.SupportSvc.UploadTicketCommentAttachment(ticketID, commentID, rec.FileName, rec.MimeType, data)
+		if uploadErr != nil {
+			return result{}, uploadErr
+		}
+		return result{AttachmentID: attachmentID}, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	_ = a.DiscardScreenRecordingFile(recordingID)
+	return res.AttachmentID, nil
+}
+
+func (a *App) runScreenRecording(ctx context.Context, dest string, maxSec, monitorIdx int) {
 	defer func() {
 		a.hideRecordingHudWindow()
 		a.ShowMainWindow()
@@ -296,11 +471,13 @@ func (a *App) runScreenRecording(ctx context.Context, dest string, maxSec int) {
 	})
 
 	res, err := screenshot.RecordScreen(ctx, screenshot.RecordOptions{
-		MonitorIndex:     0,
+		MonitorIndex:     monitorIdx,
 		MaxDuration:      time.Duration(maxSec) * time.Second,
 		FPS:              screenshot.DefaultRecordFPS,
+		Bitrate:          screenshot.DefaultRecordBitrate,
 		MaxWidth:         screenshot.DefaultRecordMaxWidth,
 		MaxBytes:         screenshot.DefaultRecordMaxBytes,
+		KeepFile:         true,
 		ExtractKeyframes: dest == "chat",
 		MaxKeyframes:     screenshot.DefaultMaxKeyframes,
 		IsPaused: func() bool {
@@ -312,6 +489,7 @@ func (a *App) runScreenRecording(ctx context.Context, dest string, maxSec int) {
 			elSec := int(elapsed.Seconds())
 			a.screenRecMu.Lock()
 			a.screenRecElapsed = elSec
+			a.screenRecBytes = int64(estBytes)
 			st := a.screenRecState
 			a.screenRecMu.Unlock()
 			a.EmitEvent("recording:tick", map[string]any{
@@ -319,6 +497,7 @@ func (a *App) runScreenRecording(ctx context.Context, dest string, maxSec int) {
 				"maxSec":     int(max.Seconds()),
 				"frames":     frames,
 				"estBytes":   estBytes,
+				"sizeBytes":  estBytes,
 				"state":      st,
 			})
 		},
@@ -329,10 +508,16 @@ func (a *App) runScreenRecording(ctx context.Context, dest string, maxSec int) {
 	a.screenRecMu.Unlock()
 
 	if wasCancelled {
+		if res != nil && res.FilePath != "" {
+			_ = os.Remove(res.FilePath)
+		}
 		a.EmitEvent("recording:cancelled", map[string]any{"destination": dest})
 		return
 	}
 	if err != nil {
+		if res != nil && res.FilePath != "" {
+			_ = os.Remove(res.FilePath)
+		}
 		a.Logs.Append("[recording] erro na gravacao de tela: " + err.Error())
 		a.EmitEvent("recording:error", map[string]any{
 			"destination": dest,
@@ -341,19 +526,33 @@ func (a *App) runScreenRecording(ctx context.Context, dest string, maxSec int) {
 		return
 	}
 
+	recordingID := a.storeRecordedFile(res)
+	sizeBytes := res.SizeBytes
+	var dataBase64 string
+	if recordingID == "" {
+		dataBytes := res.DataBytes
+		if len(dataBytes) == 0 {
+			dataBytes = res.GIFBytes
+		}
+		sizeBytes = int64(len(dataBytes))
+		dataBase64 = base64.StdEncoding.EncodeToString(dataBytes)
+	}
+
 	a.EmitEvent("recording:completed", map[string]any{
-		"destination":    dest,
-		"fileName":       res.FileName,
-		"mimeType":       res.MimeType,
-		"sizeBytes":      len(res.GIFBytes),
-		"width":          res.Width,
-		"height":         res.Height,
-		"durationMs":     res.DurationMs,
-		"frameCount":     res.FrameCount,
-		"stoppedByLimit": res.StoppedByLimit,
-		"limitReason":    res.LimitReason,
-		"dataBase64":     base64.StdEncoding.EncodeToString(res.GIFBytes),
-		"keyframes":      res.Keyframes,
+		"destination":     dest,
+		"recordingId":     recordingID,
+		"fileName":        res.FileName,
+		"mimeType":        res.MimeType,
+		"sizeBytes":       sizeBytes,
+		"thumbnailBase64": res.ThumbnailBase64,
+		"width":           res.Width,
+		"height":          res.Height,
+		"durationMs":      res.DurationMs,
+		"frameCount":      res.FrameCount,
+		"stoppedByLimit":  res.StoppedByLimit,
+		"limitReason":     res.LimitReason,
+		"dataBase64":      dataBase64,
+		"keyframes":       res.Keyframes,
 	})
 }
 

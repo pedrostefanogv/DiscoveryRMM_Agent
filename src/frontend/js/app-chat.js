@@ -4878,7 +4878,7 @@ function initChat() {
         if (typeof showToast === "function") showToast("Gravação de tela indisponível nesta versão.", "error");
         return;
       }
-      api.StartScreenRecording("chat", 120).catch(function (err) {
+      api.StartScreenRecording("chat", 0).catch(function (err) {
         if (typeof showToast === "function") {
           showToast(err && err.message ? err.message : "Falha ao iniciar gravação.", "error");
         }
@@ -4897,6 +4897,12 @@ function initChat() {
         });
       } else if (data.dataBase64 && typeof screenshotPushAttachment === "function") {
         screenshotPushAttachment("data:" + (data.mimeType || "image/gif") + ";base64," + data.dataBase64, "gravacao", 0);
+      }
+      if (data.recordingId) {
+        var api = appApi();
+        if (api && typeof api.DiscardScreenRecordingFile === "function") {
+          api.DiscardScreenRecordingFile(data.recordingId).catch(function () {});
+        }
       }
       if (typeof showToast === "function") {
         var countMsg = keyframes.length > 0 ? " (" + keyframes.length + " keyframes para a IA)" : "";

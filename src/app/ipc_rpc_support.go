@@ -15,6 +15,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	appsupport "discovery/app/support"
@@ -184,6 +186,24 @@ func (a *App) ipcRPCSupportAddCommentLegacy(payload map[string]any) map[string]a
 
 // ── Anexos de chamado (RPC do servico) ────────────────────────────────────
 
+func readRecordingAttachmentFromPayload(payload map[string]any) ([]byte, error) {
+	if filePath := ipcRPCString(payload, "filePath"); filePath != "" {
+		base := filepath.Base(filePath)
+		if !strings.HasPrefix(base, "discovery-rec-") || (!strings.HasSuffix(base, ".mp4") && !strings.HasSuffix(base, ".gif")) {
+			return nil, fmt.Errorf("caminho de gravacao invalido")
+		}
+		info, err := os.Stat(filePath)
+		if err != nil {
+			return nil, fmt.Errorf("ler arquivo de gravacao: %w", err)
+		}
+		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 105*1024*1024 {
+			return nil, fmt.Errorf("arquivo de gravacao fora dos limites (%d bytes)", info.Size())
+		}
+		return os.ReadFile(filePath)
+	}
+	return base64.StdEncoding.DecodeString(ipcRPCString(payload, "dataBase64"))
+}
+
 func (a *App) ipcRPCSupportTicketAttachmentUpload(payload map[string]any) map[string]any {
 	if err := a.requireSupportSvc(); err != nil {
 		return ipcRPCError(err)
@@ -191,8 +211,7 @@ func (a *App) ipcRPCSupportTicketAttachmentUpload(payload map[string]any) map[st
 	ticketID := ipcRPCString(payload, "ticketId")
 	fileName := ipcRPCString(payload, "fileName")
 	contentType := ipcRPCString(payload, "contentType")
-	dataBase64 := ipcRPCString(payload, "dataBase64")
-	data, err := base64.StdEncoding.DecodeString(dataBase64)
+	data, err := readRecordingAttachmentFromPayload(payload)
 	if err != nil {
 		return ipcRPCError(fmt.Errorf("anexo inválido: %w", err))
 	}
@@ -312,7 +331,7 @@ func (a *App) ipcRPCSupportCommentAttachmentUpload(payload map[string]any) map[s
 	if err := a.requireSupportSvc(); err != nil {
 		return ipcRPCError(err)
 	}
-	data, err := base64.StdEncoding.DecodeString(ipcRPCString(payload, "dataBase64"))
+	data, err := readRecordingAttachmentFromPayload(payload)
 	if err != nil {
 		return ipcRPCError(fmt.Errorf("anexo inválido: %w", err))
 	}

@@ -127,9 +127,37 @@
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
+    .rec-size {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      color: #94a3b8;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
     .hud-pill[data-state="countdown"] .rec-timer,
-    .hud-pill[data-state="processing"] .rec-timer {
+    .hud-pill[data-state="processing"] .rec-timer,
+    .hud-pill[data-state="ready"] .rec-size,
+    .hud-pill[data-state="countdown"] .rec-size,
+    .hud-pill[data-state="processing"] .rec-size {
       display: none;
+    }
+    .hud-select {
+      max-width: 138px;
+      height: 26px;
+      padding: 0 6px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(255, 255, 255, 0.08);
+      color: #e2e8f0;
+      font-size: 11px;
+      outline: none;
+      cursor: pointer;
+      --wails-draggable: no-drag;
+      -webkit-app-region: no-drag;
+    }
+    .hud-select option {
+      background: #12161f;
+      color: #f3f5f8;
     }
     .hud-actions {
       display: flex;
@@ -190,7 +218,9 @@
       <span class="status-dot" aria-hidden="true"></span>
       <span id="hudCountdown" class="countdown-badge" aria-hidden="true">3</span>
       <span id="hudLabel" class="status-label">Pronto</span>
-      <span id="hudTimer" class="rec-timer">00:00 / 02:00</span>
+      <select id="hudMonitorSelect" class="hud-select hidden" title="Selecionar monitor"></select>
+      <span id="hudTimer" class="rec-timer">00:00</span>
+      <span id="hudSize" class="rec-size hidden"></span>
     </div>
     <div class="hud-actions" data-wails-no-drag>
       <button id="hudStartBtn" type="button" class="hud-btn hud-btn-start" title="Iniciar contagem regressiva e gravar">
@@ -218,7 +248,9 @@
       var pillEl = document.getElementById("hudPill");
       var countdownEl = document.getElementById("hudCountdown");
       var labelEl = document.getElementById("hudLabel");
+      var monitorSelectEl = document.getElementById("hudMonitorSelect");
       var timerEl = document.getElementById("hudTimer");
+      var sizeEl = document.getElementById("hudSize");
       var startBtn = document.getElementById("hudStartBtn");
       var pauseBtn = document.getElementById("hudPauseBtn");
       var resumeBtn = document.getElementById("hudResumeBtn");
@@ -227,14 +259,24 @@
 
       var currentState = "ready";
       var elapsedSec = 0;
-      var maxSec = 120;
+      var maxSec = 0;
       var countdownSec = 3;
+      var sizeBytes = 0;
+      var monitorIndex = 0;
+      var monitors = [];
 
       function fmt(sec) {
         var s = Math.max(0, Math.floor(sec || 0));
         var m = Math.floor(s / 60);
         var r = s % 60;
         return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
+      }
+
+      function fmtBytes(bytes) {
+        var b = Number(bytes) || 0;
+        if (b >= 1048576) return (b / 1048576).toFixed(1) + " MB";
+        if (b >= 1024) return Math.round(b / 1024) + " KB";
+        return b + " B";
       }
 
       function appApi() {
@@ -252,15 +294,47 @@
         });
       }
 
+      function renderMonitors() {
+        if (!monitorSelectEl) return;
+        var showMonitors = currentState === "ready" && Array.isArray(monitors) && monitors.length > 1;
+        setHidden(monitorSelectEl, !showMonitors);
+        if (!showMonitors) return;
+
+        var key = monitors.map(function (m) { return m.index + ":" + m.label; }).join("|");
+        if (monitorSelectEl.getAttribute("data-key") !== key) {
+          monitorSelectEl.innerHTML = "";
+          monitors.forEach(function (m) {
+            var opt = document.createElement("option");
+            opt.value = String(m.index);
+            opt.textContent = m.label || ("Tela " + (Number(m.index) + 1));
+            monitorSelectEl.appendChild(opt);
+          });
+          monitorSelectEl.setAttribute("data-key", key);
+        }
+        monitorSelectEl.value = String(monitorIndex);
+      }
+
       function render() {
         if (pillEl) pillEl.setAttribute("data-state", currentState);
-        if (timerEl) timerEl.textContent = fmt(elapsedSec) + " / " + fmt(maxSec);
+        if (timerEl) {
+          timerEl.textContent = maxSec > 0 ? (fmt(elapsedSec) + " / " + fmt(maxSec)) : fmt(elapsedSec);
+        }
+        if (sizeEl) {
+          if ((currentState === "recording" || currentState === "paused") && sizeBytes > 0) {
+            sizeEl.textContent = "· " + fmtBytes(sizeBytes);
+            setHidden(sizeEl, false);
+          } else {
+            setHidden(sizeEl, true);
+          }
+        }
         if (countdownEl) countdownEl.textContent = String(Math.max(1, countdownSec || 1));
 
         enableAllButtons();
+        renderMonitors();
 
         if (currentState === "ready") {
           if (labelEl) labelEl.textContent = "Pronto";
+          setHidden(timerEl, Array.isArray(monitors) && monitors.length > 1);
           setHidden(startBtn, false);
           setHidden(pauseBtn, true);
           setHidden(resumeBtn, true);
@@ -283,6 +357,7 @@
           }
         } else if (currentState === "recording") {
           if (labelEl) labelEl.textContent = "REC";
+          setHidden(timerEl, false);
           setHidden(startBtn, true);
           setHidden(pauseBtn, false);
           setHidden(resumeBtn, true);
@@ -294,6 +369,7 @@
           }
         } else if (currentState === "paused") {
           if (labelEl) labelEl.textContent = "PAUSADO";
+          setHidden(timerEl, false);
           setHidden(startBtn, true);
           setHidden(pauseBtn, true);
           setHidden(resumeBtn, false);
@@ -304,7 +380,7 @@
             cancelBtn.title = "Descartar gravação";
           }
         } else if (currentState === "processing") {
-          if (labelEl) labelEl.textContent = "Gerando GIF...";
+          if (labelEl) labelEl.textContent = "Gerando vídeo...";
           setHidden(startBtn, true);
           setHidden(pauseBtn, true);
           setHidden(resumeBtn, true);
@@ -319,8 +395,11 @@
           currentState = st.state;
         }
         if (typeof st.elapsedSec === "number") elapsedSec = st.elapsedSec;
-        if (typeof st.maxSec === "number" && st.maxSec > 0) maxSec = st.maxSec;
+        if (typeof st.maxSec === "number" && st.maxSec >= 0) maxSec = st.maxSec;
         if (typeof st.countdownSec === "number" && st.countdownSec > 0) countdownSec = st.countdownSec;
+        if (typeof st.sizeBytes === "number" && st.sizeBytes >= 0) sizeBytes = st.sizeBytes;
+        if (typeof st.monitorIndex === "number" && st.monitorIndex >= 0) monitorIndex = st.monitorIndex;
+        if (Array.isArray(st.monitors)) monitors = st.monitors;
         render();
       }
 
@@ -330,6 +409,17 @@
         if (btn) btn.disabled = true;
         api[methodName]().catch(function () {
           if (btn) btn.disabled = false;
+        });
+      }
+
+      if (monitorSelectEl) {
+        monitorSelectEl.addEventListener("change", function () {
+          var api = appApi();
+          var idx = Number(monitorSelectEl.value);
+          if (api && typeof api.SetScreenRecordingMonitor === "function" && !isNaN(idx)) {
+            monitorIndex = idx;
+            api.SetScreenRecordingMonitor(idx).catch(function () {});
+          }
         });
       }
 
@@ -346,14 +436,16 @@
         window.wails.on("recording:started", function (data) {
           currentState = "recording";
           elapsedSec = 0;
-          if (data && typeof data.maxSec === "number" && data.maxSec > 0) maxSec = data.maxSec;
+          sizeBytes = 0;
+          if (data && typeof data.maxSec === "number" && data.maxSec >= 0) maxSec = data.maxSec;
           render();
         });
         window.wails.on("recording:tick", function (data) {
           if (!data) return;
           if (typeof data.state === "string" && data.state) currentState = data.state;
           if (typeof data.elapsedSec === "number") elapsedSec = data.elapsedSec;
-          if (typeof data.maxSec === "number" && data.maxSec > 0) maxSec = data.maxSec;
+          if (typeof data.maxSec === "number" && data.maxSec >= 0) maxSec = data.maxSec;
+          if (typeof data.sizeBytes === "number") sizeBytes = data.sizeBytes;
           render();
         });
       }

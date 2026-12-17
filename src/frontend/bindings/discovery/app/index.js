@@ -26,6 +26,7 @@ export {
     InstallerConfig,
     KnowledgeArticle,
     KnowledgePage,
+    MaintenanceState,
     NativePreflightResult,
     NativeToolResult,
     NativeVisualNotificationRequest,

@@ -307,6 +307,41 @@ export class AgentConfiguration {
              */
             this["filesTabEnabled"] = null;
         }
+        if (!("maintenanceEnabled" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["maintenanceEnabled"] = false;
+        }
+        if (!("maintenanceReason" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["maintenanceReason"] = "";
+        }
+        if (!("maintenanceUntilUtc" in $$source)) {
+            /**
+             * @member
+             * @type {string | null}
+             */
+            this["maintenanceUntilUtc"] = null;
+        }
+        if (!("maintenanceBannerEnabled" in $$source)) {
+            /**
+             * @member
+             * @type {boolean | null}
+             */
+            this["maintenanceBannerEnabled"] = null;
+        }
+        if (!("maintenanceBannerMessage" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["maintenanceBannerMessage"] = "";
+        }
         if (!("agentHomeTab" in $$source)) {
             /**
              * @member
@@ -490,46 +525,46 @@ export class AgentConfiguration {
      * @returns {AgentConfiguration}
      */
     static createFrom($$source = {}) {
-        const $$createField28_0 = $$createType0;
-        const $$createField29_0 = $$createType1;
-        const $$createField30_0 = $$createType2;
-        const $$createField31_0 = $$createType3;
-        const $$createField32_0 = $$createType4;
-        const $$createField33_0 = $$createType6;
-        const $$createField34_0 = $$createType7;
-        const $$createField35_0 = $$createType8;
-        const $$createField42_0 = $$createType10;
-        const $$createField43_0 = $$createType12;
+        const $$createField33_0 = $$createType0;
+        const $$createField34_0 = $$createType1;
+        const $$createField35_0 = $$createType2;
+        const $$createField36_0 = $$createType3;
+        const $$createField37_0 = $$createType4;
+        const $$createField38_0 = $$createType6;
+        const $$createField39_0 = $$createType7;
+        const $$createField40_0 = $$createType8;
+        const $$createField47_0 = $$createType10;
+        const $$createField48_0 = $$createType12;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("agentUpdate" in $$parsedSource) {
-            $$parsedSource["agentUpdate"] = $$createField28_0($$parsedSource["agentUpdate"]);
+            $$parsedSource["agentUpdate"] = $$createField33_0($$parsedSource["agentUpdate"]);
         }
         if ("psadt" in $$parsedSource) {
-            $$parsedSource["psadt"] = $$createField29_0($$parsedSource["psadt"]);
+            $$parsedSource["psadt"] = $$createField34_0($$parsedSource["psadt"]);
         }
         if ("notifications" in $$parsedSource) {
-            $$parsedSource["notifications"] = $$createField30_0($$parsedSource["notifications"]);
+            $$parsedSource["notifications"] = $$createField35_0($$parsedSource["notifications"]);
         }
         if ("brandingSettings" in $$parsedSource) {
-            $$parsedSource["brandingSettings"] = $$createField31_0($$parsedSource["brandingSettings"]);
+            $$parsedSource["brandingSettings"] = $$createField36_0($$parsedSource["brandingSettings"]);
         }
         if ("notificationBranding" in $$parsedSource) {
-            $$parsedSource["notificationBranding"] = $$createField32_0($$parsedSource["notificationBranding"]);
+            $$parsedSource["notificationBranding"] = $$createField37_0($$parsedSource["notificationBranding"]);
         }
         if ("notificationPolicies" in $$parsedSource) {
-            $$parsedSource["notificationPolicies"] = $$createField33_0($$parsedSource["notificationPolicies"]);
+            $$parsedSource["notificationPolicies"] = $$createField38_0($$parsedSource["notificationPolicies"]);
         }
         if ("consolidation" in $$parsedSource) {
-            $$parsedSource["consolidation"] = $$createField34_0($$parsedSource["consolidation"]);
+            $$parsedSource["consolidation"] = $$createField39_0($$parsedSource["consolidation"]);
         }
         if ("rollout" in $$parsedSource) {
-            $$parsedSource["rollout"] = $$createField35_0($$parsedSource["rollout"]);
+            $$parsedSource["rollout"] = $$createField40_0($$parsedSource["rollout"]);
         }
         if ("maintenanceWindow" in $$parsedSource) {
-            $$parsedSource["maintenanceWindow"] = $$createField42_0($$parsedSource["maintenanceWindow"]);
+            $$parsedSource["maintenanceWindow"] = $$createField47_0($$parsedSource["maintenanceWindow"]);
         }
         if ("mcpToolPolicy" in $$parsedSource) {
-            $$parsedSource["mcpToolPolicy"] = $$createField43_0($$parsedSource["mcpToolPolicy"]);
+            $$parsedSource["mcpToolPolicy"] = $$createField48_0($$parsedSource["mcpToolPolicy"]);
         }
         return new AgentConfiguration(/** @type {Partial<AgentConfiguration>} */($$parsedSource));
     }

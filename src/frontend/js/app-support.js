@@ -2634,7 +2634,7 @@ async function ensureCommentAttachmentSettings() {
 
 function commentAttachmentLimitBytes() {
   var max = commentAttachmentSettings && Number(commentAttachmentSettings.maxFileSizeBytes);
-  return max > 0 ? max : 10 * 1024 * 1024;
+  return max > 0 ? max : 100 * 1024 * 1024;
 }
 
 function commentAttachmentAllowed(contentType) {
@@ -2654,8 +2654,8 @@ function commentAttachmentSizeLabel(bytes) {
   return value + ' B';
 }
 
-// Enfileira o arquivo/print para o COMENTARIO (nao sobe nada ainda).
-function queueCommentAttachment(fileName, contentType, base64Data, sizeBytes) {
+// Enfileira o arquivo/print/gravação para o COMENTARIO (nao sobe nada ainda).
+function queueCommentAttachment(fileName, contentType, base64Data, sizeBytes, extra) {
   var approx = Number(sizeBytes) || Math.floor(String(base64Data || '').length * 3 / 4);
   var limit = commentAttachmentLimitBytes();
 
@@ -2678,7 +2678,10 @@ function queueCommentAttachment(fileName, contentType, base64Data, sizeBytes) {
   commentAttachments.push({
     fileName: fileName,
     contentType: contentType,
-    base64: base64Data,
+    base64: base64Data || '',
+    recordingId: extra && extra.recordingId ? extra.recordingId : '',
+    thumbnailBase64: extra && extra.thumbnailBase64 ? extra.thumbnailBase64 : '',
+    sizeBytes: approx,
     uploading: false,
     attachmentId: null,
     failed: false,
@@ -2693,9 +2696,14 @@ async function uploadCommentAttachment(ticketId, commentId, entry) {
   entry.uploading = true;
   renderCommentAttachments();
   try {
-    entry.attachmentId = await appApi().UploadTicketCommentAttachment(
-      ticketId, commentId, entry.fileName,
-      entry.contentType || 'application/octet-stream', entry.base64);
+    if (entry.recordingId && typeof appApi().UploadTicketCommentAttachmentFromRecording === 'function') {
+      entry.attachmentId = await appApi().UploadTicketCommentAttachmentFromRecording(
+        ticketId, commentId, entry.recordingId);
+    } else {
+      entry.attachmentId = await appApi().UploadTicketCommentAttachment(
+        ticketId, commentId, entry.fileName,
+        entry.contentType || 'application/octet-stream', entry.base64);
+    }
     entry.uploading = false;
     renderCommentAttachments();
   } catch (err) {
@@ -2788,14 +2796,34 @@ function buildPendingAttachmentTile(item, onRemove) {
   tile.className = 'chat-attachment';
 
   var base64 = item.base64Data || item.base64 || '';
+  var thumbB64 = item.thumbnailBase64 || '';
   var name = item.fileName || 'anexo';
   var isImage = String(item.contentType || '').toLowerCase().indexOf('image/') === 0;
+  var isVideo = String(item.contentType || '').toLowerCase().indexOf('video/') === 0;
   if (isImage && base64) {
     var thumb = document.createElement('img');
     thumb.src = 'data:' + item.contentType + ';base64,' + base64;
     thumb.alt = name;
     thumb.title = name;
     tile.appendChild(thumb);
+  } else if (isVideo && thumbB64) {
+    var vthumb = document.createElement('img');
+    vthumb.src = 'data:image/jpeg;base64,' + thumbB64;
+    vthumb.alt = name;
+    vthumb.title = name;
+    tile.appendChild(vthumb);
+  } else if (isVideo && base64) {
+    var vid = document.createElement('video');
+    vid.src = 'data:' + item.contentType + ';base64,' + base64;
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = 'metadata';
+    vid.title = name;
+    vid.style.width = '42px';
+    vid.style.height = '42px';
+    vid.style.objectFit = 'cover';
+    vid.style.borderRadius = '6px';
+    tile.appendChild(vid);
   } else {
     var file = document.createElement('span');
     file.className = 'chat-attachment-file';
@@ -2835,6 +2863,9 @@ function renderNewTicketAttachments() {
   newTicketAttachments.forEach(function (item) {
     // Mesmo visual (e miniatura) do composer de comentario/chat com a IA.
     newTicketAttachmentsEl.appendChild(buildPendingAttachmentTile(item, function () {
+      if (item.recordingId && typeof appApi().DiscardScreenRecordingFile === 'function') {
+        appApi().DiscardScreenRecordingFile(item.recordingId).catch(function () {});
+      }
       newTicketAttachments = newTicketAttachments.filter(function (entry) { return entry !== item; });
       renderNewTicketAttachments();
     }));
@@ -2873,6 +2904,9 @@ function renderCommentAttachments() {
       // Remover so vale para o que ainda nao subiu: um anexo ja enviado
       // pertence ao comentario no servidor.
       if (item.attachmentId) return;
+      if (item.recordingId && typeof appApi().DiscardScreenRecordingFile === 'function') {
+        appApi().DiscardScreenRecordingFile(item.recordingId).catch(function () {});
+      }
       commentAttachments = commentAttachments.filter(function (entry) { return entry !== item; });
       renderCommentAttachments();
     });
@@ -2999,7 +3033,7 @@ async function loadTicketAttachmentSettings() {
 // O backend continua sendo a autoridade sobre o limite efetivo.
 function ticketAttachmentLimitBytes() {
   var max = ticketAttachmentSettings && Number(ticketAttachmentSettings.maxFileSizeBytes);
-  return max > 0 ? max : 10 * 1024 * 1024;
+  return max > 0 ? max : 100 * 1024 * 1024;
 }
 
 function ticketAttachmentAllowed(contentType) {
@@ -3020,7 +3054,7 @@ function base64ApproxBytes(base64Data) {
 
 // Enfileira o anexo da ABERTURA do chamado validando tipo/tamanho como o
 // comentário faz. Devolve true quando entrou na fila.
-function queueNewTicketAttachment(fileName, contentType, base64Data, sizeBytes) {
+function queueNewTicketAttachment(fileName, contentType, base64Data, sizeBytes, extra) {
   var approx = Number(sizeBytes) > 0 ? Number(sizeBytes) : base64ApproxBytes(base64Data);
   var limit = ticketAttachmentLimitBytes();
 
@@ -3043,7 +3077,10 @@ function queueNewTicketAttachment(fileName, contentType, base64Data, sizeBytes) 
   newTicketAttachments.push({
     fileName: fileName,
     contentType: contentType || 'application/octet-stream',
-    base64Data: base64Data,
+    base64Data: base64Data || '',
+    recordingId: extra && extra.recordingId ? extra.recordingId : '',
+    thumbnailBase64: extra && extra.thumbnailBase64 ? extra.thumbnailBase64 : '',
+    sizeBytes: approx,
     failed: false,
     error: null,
   });
@@ -3081,8 +3118,12 @@ async function uploadNewTicketAttachments(ticketId) {
   for (var i = 0; i < pending.length; i += 1) {
     var item = pending[i];
     try {
-      await appApi().UploadTicketAttachment(
-        ticketId, item.fileName, item.contentType, item.base64Data);
+      if (item.recordingId && typeof appApi().UploadTicketAttachmentFromRecording === 'function') {
+        await appApi().UploadTicketAttachmentFromRecording(ticketId, item.recordingId);
+      } else {
+        await appApi().UploadTicketAttachment(
+          ticketId, item.fileName, item.contentType, item.base64Data);
+      }
     } catch (err) {
       failures += 1;
       showToast(translate('support.attachmentError', { name: item.fileName, error: String(err) }), 'error');
@@ -3123,7 +3164,7 @@ function requestSupportScreenRecording(destination) {
     showToast('Gravação de tela indisponível nesta versão.', 'error');
     return;
   }
-  api.StartScreenRecording(destination, 120).catch(function (err) {
+  api.StartScreenRecording(destination, 0).catch(function (err) {
     var msg = err && err.message ? err.message : String(err || 'Falha ao iniciar gravação.');
     showToast(msg, 'error');
   });
@@ -3136,21 +3177,28 @@ function bindSupportScreenRecordingEvents() {
   if (!window.wails || typeof window.wails.on !== 'function') return;
   supportScreenRecordingEventsBound = true;
   window.wails.on('recording:completed', async function (data) {
-    if (!data || !data.dataBase64) return;
+    if (!data || (!data.recordingId && !data.dataBase64)) return;
     if (data.destination !== 'new-ticket' && data.destination !== 'comment') return;
-    var fileName = data.fileName || ('gravacao-' + Date.now() + '.gif');
-    var mimeType = data.mimeType || 'image/gif';
+    var fileName = data.fileName || ('gravacao-' + Date.now() + '.mp4');
+    var mimeType = data.mimeType || 'video/mp4';
+    var extra = {
+      recordingId: data.recordingId || '',
+      thumbnailBase64: data.thumbnailBase64 || '',
+    };
     var added = false;
     if (data.destination === 'new-ticket') {
       await ensureTicketAttachmentSettings();
-      added = queueNewTicketAttachment(fileName, mimeType, data.dataBase64, data.sizeBytes);
+      added = queueNewTicketAttachment(fileName, mimeType, data.dataBase64 || '', data.sizeBytes, extra);
     } else if (data.destination === 'comment') {
       await ensureCommentAttachmentSettings();
-      added = queueCommentAttachment(fileName, mimeType, data.dataBase64, data.sizeBytes);
+      added = queueCommentAttachment(fileName, mimeType, data.dataBase64 || '', data.sizeBytes, extra);
+    }
+    if (!added && data.recordingId && typeof appApi().DiscardScreenRecordingFile === 'function') {
+      appApi().DiscardScreenRecordingFile(data.recordingId).catch(function () {});
     }
     if (added) {
       var suffix = data.stoppedByLimit
-        ? (data.limitReason === 'size' ? ' (limite de tamanho atingido)' : ' (limite de 2 min atingido)')
+        ? (data.limitReason === 'size' ? ' (limite de tamanho atingido)' : ' (limite de tempo atingido)')
         : '';
       showToast('Gravação anexada: ' + fileName + suffix, 'success');
     }
@@ -3378,6 +3426,13 @@ function formatChatDayTime(value) {
 // Anexo de COMENTARIO na conversa. Imagem vira MINIATURA clicavel (abre no
 // lightbox, igual ao anexo do chat com a IA); o nome continua baixando o
 // arquivo pelo servico. Antes o anexo era so um chip de texto com o nome.
+function isVideoAttachment(contentType, fileName) {
+  var ct = String(contentType || '').toLowerCase();
+  if (ct === 'video/mp4' || ct === 'video/webm') return true;
+  var lower = String(fileName || '').toLowerCase();
+  return lower.endsWith('.mp4') || lower.endsWith('.webm');
+}
+
 function ticketCommentAttachmentHtml(comment, a) {
   var fileName = escapeHtml(a.fileName || 'anexo');
   var attrs = ' data-comment-id="' + escapeHtml(comment.id) + '"' +
@@ -3388,6 +3443,10 @@ function ticketCommentAttachmentHtml(comment, a) {
     ' data-action="download" title="' + fileName + '">' +
     '<span class="ticket-msg-attachment-name">' + fileName + '</span>' +
     '</button>';
+  if (isVideoAttachment(a.contentType, a.fileName)) {
+    var playBtn = '<button type="button" class="btn subtle btn-xs" data-action="play-video" title="Assistir vídeo">▶</button>';
+    return '<div class="ticket-msg-attachment ticket-msg-attachment--video"' + attrs + '>' + playBtn + nameButton + '</div>';
+  }
   if (!isImageAttachment(a.contentType)) {
     return '<div class="ticket-msg-attachment"' + attrs + '>' + nameButton + '</div>';
   }
@@ -3686,12 +3745,88 @@ function saveCommentAttachment(tile) {
     });
 }
 
+function openSupportVideoModal(tile) {
+  var ticketId = currentTicketId;
+  var commentId = tile.getAttribute('data-comment-id');
+  var attachmentId = tile.getAttribute('data-attachment-id');
+  var fileName = tile.getAttribute('data-file-name') || 'gravacao.mp4';
+  var contentType = tile.getAttribute('data-content-type') || 'video/mp4';
+  if (!ticketId || !commentId || !attachmentId) return;
+
+  showToast('Carregando vídeo...', 'info');
+  appApi().DownloadTicketCommentAttachment(ticketId, commentId, attachmentId)
+    .then(function (payload) {
+      if (!payload || !payload.base64) {
+        throw new Error('vídeo vazio');
+      }
+      var mime = payload.contentType || contentType || 'video/mp4';
+      var binStr = atob(payload.base64);
+      var bytes = new Uint8Array(binStr.length);
+      for (var i = 0; i < binStr.length; i += 1) {
+        bytes[i] = binStr.charCodeAt(i);
+      }
+      var blob = new Blob([bytes], { type: mime });
+      var url = URL.createObjectURL(blob);
+
+      var overlay = document.createElement('div');
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.78);display:flex;align-items:center;justify-content:center;padding:20px;';
+      var box = document.createElement('div');
+      box.style.cssText = 'background:var(--surface,#161b22);border:1px solid var(--border,#30363d);border-radius:12px;max-width:92vw;max-height:90vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,0.5);';
+      var header = document.createElement('div');
+      header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-bottom:1px solid var(--border,#30363d);';
+      var titleEl = document.createElement('span');
+      titleEl.textContent = fileName;
+      titleEl.style.cssText = 'font-size:13px;font-weight:600;color:var(--text,#f0f6fc);';
+      var closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = '×';
+      closeBtn.className = 'btn subtle btn-sm';
+      closeBtn.style.fontSize = '18px';
+      header.appendChild(titleEl);
+      header.appendChild(closeBtn);
+
+      var video = document.createElement('video');
+      video.src = url;
+      video.controls = true;
+      video.autoplay = true;
+      video.playsInline = true;
+      video.style.cssText = 'max-width:88vw;max-height:78vh;background:#000;display:block;';
+
+      box.appendChild(header);
+      box.appendChild(video);
+      overlay.appendChild(box);
+      document.body.appendChild(overlay);
+
+      function cleanup() {
+        try { video.pause(); } catch (_) {}
+        URL.revokeObjectURL(url);
+        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        document.removeEventListener('keydown', onEsc);
+      }
+      function onEsc(ev) {
+        if (ev.key === 'Escape') cleanup();
+      }
+      closeBtn.addEventListener('click', cleanup);
+      overlay.addEventListener('click', function (ev) {
+        if (ev.target === overlay) cleanup();
+      });
+      document.addEventListener('keydown', onEsc);
+    })
+    .catch(function (err) {
+      showToast(translate('support.attachmentError', { name: fileName, error: String(err) }), 'error');
+    });
+}
+
 // Liga os anexos de comentario renderizados: a MINIATURA de imagem abre no
-// lightbox (mesmo gesto do chat) e o nome do arquivo baixa/salva em disco.
+// lightbox (mesmo gesto do chat), vídeo abre player modal e o nome baixa em disco.
 function bindCommentAttachmentDownloads() {
   if (!commentsListEl) return;
   var tiles = commentsListEl.querySelectorAll('.ticket-msg-attachment');
   Array.prototype.forEach.call(tiles, function (tile) {
+    var playVideo = tile.querySelector('[data-action="play-video"]');
+    if (playVideo) {
+      playVideo.addEventListener('click', function () { openSupportVideoModal(tile); });
+    }
     var preview = tile.querySelector('[data-action="preview"]');
     if (preview) {
       preview.addEventListener('click', function () {

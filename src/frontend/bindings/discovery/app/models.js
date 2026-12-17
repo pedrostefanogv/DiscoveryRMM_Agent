@@ -141,6 +141,13 @@ export class AgentBrandingPayload {
              */
             this["logoDataUrl"] = "";
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["faviconDataUrl"] = undefined;
+        }
 
         Object.assign(this, $$source);
     }
@@ -488,6 +495,65 @@ export const KnowledgePage = supportmeta$0.KnowledgePage;
 /**
  * @typedef {supportmeta$0.KnowledgePage} KnowledgePage
  */
+
+/**
+ * MaintenanceState representa o estado atual do modo de manutenção para a UI local.
+ */
+export class MaintenanceState {
+    /**
+     * Creates a new MaintenanceState instance.
+     * @param {Partial<MaintenanceState>} [$$source = {}] - The source object to create the MaintenanceState.
+     */
+    constructor($$source = {}) {
+        if (!("enabled" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["enabled"] = false;
+        }
+        if (!("reason" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["reason"] = "";
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["untilUtc"] = undefined;
+        }
+        if (!("bannerEnabled" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["bannerEnabled"] = false;
+        }
+        if (!("bannerMessage" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["bannerMessage"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new MaintenanceState instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {MaintenanceState}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new MaintenanceState(/** @type {Partial<MaintenanceState>} */($$parsedSource));
+    }
+}
 
 /**
  * NativePreflightResult agrupa as pré-checas nativas (psadt_preflight_windows.go).

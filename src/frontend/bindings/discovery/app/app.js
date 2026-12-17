@@ -261,7 +261,7 @@ export function AttachImagesToTicket(ticketID, images) {
 
 /**
  * BeginScreenRecording inicia a contagem regressiva de 3s e, ao terminar,
- * começa a captura da tela até o usuário parar, pausar ou atingir o limite.
+ * começa a captura da tela até o usuário parar, pausar ou atingir o teto de segurança.
  * @returns {$CancellablePromise<void>}
  */
 export function BeginScreenRecording() {
@@ -567,6 +567,15 @@ export function DetectApiFeatures() {
     return $Call.ByID(2366186640).then(/** @type {($result: any) => any} */(($result) => {
         return $$createType11($result);
     }));
+}
+
+/**
+ * DiscardScreenRecordingFile remove o arquivo temporário de gravação descartado pelo usuário.
+ * @param {string} recordingID
+ * @returns {$CancellablePromise<void>}
+ */
+export function DiscardScreenRecordingFile(recordingID) {
+    return $Call.ByID(1376728301, recordingID);
 }
 
 /**
@@ -1136,12 +1145,22 @@ export function GetMachineDiagnosticSnapshot() {
 }
 
 /**
+ * GetMaintenanceState retorna o estado completo do modo de manutenção para a UI local.
+ * @returns {$CancellablePromise<$models.MaintenanceState>}
+ */
+export function GetMaintenanceState() {
+    return $Call.ByID(3207557754).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType43($result);
+    }));
+}
+
+/**
  * GetNotificationDebugState devolve o estado do backend de notificações.
  * @returns {$CancellablePromise<$models.NotificationDebugState>}
  */
 export function GetNotificationDebugState() {
     return $Call.ByID(1229722453).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType43($result);
+        return $$createType44($result);
     }));
 }
 
@@ -1190,7 +1209,7 @@ export function GetOpenWindows() {
  */
 export function GetOsqueryStatus() {
     return $Call.ByID(3443049766).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType44($result);
+        return $$createType45($result);
     }));
 }
 
@@ -1208,7 +1227,7 @@ export function GetOsqueryStatusJSON() {
  */
 export function GetP2PArtifactAccess(artifactName, targetPeerID) {
     return $Call.ByID(1582468356, artifactName, targetPeerID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType45($result);
+        return $$createType46($result);
     }));
 }
 
@@ -1217,7 +1236,7 @@ export function GetP2PArtifactAccess(artifactName, targetPeerID) {
  */
 export function GetP2PConfig() {
     return $Call.ByID(2853747614).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType46($result);
+        return $$createType47($result);
     }));
 }
 
@@ -1226,7 +1245,7 @@ export function GetP2PConfig() {
  */
 export function GetP2PDebugStatus() {
     return $Call.ByID(386736961).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType47($result);
+        return $$createType48($result);
     }));
 }
 
@@ -1236,7 +1255,7 @@ export function GetP2PDebugStatus() {
  */
 export function GetP2PDistributionStatus() {
     return $Call.ByID(2586216540).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType49($result);
+        return $$createType50($result);
     }));
 }
 
@@ -1248,7 +1267,7 @@ export function GetP2PDistributionStatus() {
  */
 export function GetP2PDistributionStatusWithOptions(opts) {
     return $Call.ByID(3990011018, opts).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType49($result);
+        return $$createType50($result);
     }));
 }
 
@@ -1257,7 +1276,7 @@ export function GetP2PDistributionStatusWithOptions(opts) {
  */
 export function GetP2PPeerArtifactIndex() {
     return $Call.ByID(1978502146).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType51($result);
+        return $$createType52($result);
     }));
 }
 
@@ -1269,7 +1288,7 @@ export function GetP2PPeerArtifactIndex() {
  */
 export function GetP2PPeerArtifactIndexCached() {
     return $Call.ByID(2663043948).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType51($result);
+        return $$createType52($result);
     }));
 }
 
@@ -1278,7 +1297,7 @@ export function GetP2PPeerArtifactIndexCached() {
  */
 export function GetP2PPeers() {
     return $Call.ByID(3590775973).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType53($result);
+        return $$createType54($result);
     }));
 }
 
@@ -1289,7 +1308,7 @@ export function GetP2PPeers() {
  */
 export function GetP2PSeedPlanRecommendation() {
     return $Call.ByID(508162245).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType54($result);
+        return $$createType55($result);
     }));
 }
 
@@ -1326,7 +1345,7 @@ export function GetPackageActionsJSON() {
  */
 export function GetPendingUpdates() {
     return $Call.ByID(514441265).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType56($result);
+        return $$createType57($result);
     }));
 }
 
@@ -1372,7 +1391,7 @@ export function GetPrinterConfigJSON(name) {
  */
 export function GetRealtimeStatus() {
     return $Call.ByID(2038236921).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType57($result);
+        return $$createType58($result);
     }));
 }
 
@@ -1381,7 +1400,7 @@ export function GetRealtimeStatus() {
  */
 export function GetRuntimeFlags() {
     return $Call.ByID(2140353209).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType58($result);
+        return $$createType59($result);
     }));
 }
 
@@ -1395,7 +1414,7 @@ export function GetRuntimeFlags() {
  */
 export function GetRuntimeMemory() {
     return $Call.ByID(4102407577).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType59($result);
+        return $$createType60($result);
     }));
 }
 
@@ -1512,7 +1531,7 @@ export function GetStartupError() {
  */
 export function GetStatusOverview() {
     return $Call.ByID(4003627099).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType60($result);
+        return $$createType61($result);
     }));
 }
 
@@ -1531,7 +1550,7 @@ export function GetSupportTicketDetails(ticketID) {
  */
 export function GetSupportTickets() {
     return $Call.ByID(2418825250).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType61($result);
+        return $$createType62($result);
     }));
 }
 
@@ -1542,7 +1561,7 @@ export function GetSupportTickets() {
  */
 export function GetSupportTicketsWithStatus() {
     return $Call.ByID(2050019344).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType62($result);
+        return $$createType63($result);
     }));
 }
 
@@ -1554,7 +1573,7 @@ export function GetSupportTicketsWithStatus() {
  */
 export function GetTicketAnswers(ticketID) {
     return $Call.ByID(2116543733, ticketID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType64($result);
+        return $$createType65($result);
     }));
 }
 
@@ -1565,7 +1584,7 @@ export function GetTicketAnswers(ticketID) {
  */
 export function GetTicketAttachments(ticketID) {
     return $Call.ByID(962701780, ticketID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType66($result);
+        return $$createType67($result);
     }));
 }
 
@@ -1575,7 +1594,7 @@ export function GetTicketAttachments(ticketID) {
  */
 export function GetTicketComments(ticketID) {
     return $Call.ByID(3718392116, ticketID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType67($result);
+        return $$createType68($result);
     }));
 }
 
@@ -1588,7 +1607,7 @@ export function GetTicketComments(ticketID) {
  */
 export function GetTicketDepartmentFields(departmentID) {
     return $Call.ByID(2753525893, departmentID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType69($result);
+        return $$createType70($result);
     }));
 }
 
@@ -1602,7 +1621,7 @@ export function GetTicketDepartmentFields(departmentID) {
  */
 export function GetTicketDepartmentFormSchema(departmentID) {
     return $Call.ByID(1010227033, departmentID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType70($result);
+        return $$createType71($result);
     }));
 }
 
@@ -1614,7 +1633,7 @@ export function GetTicketDepartmentFormSchema(departmentID) {
  */
 export function GetTicketFields(ticketID) {
     return $Call.ByID(3134798079, ticketID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType72($result);
+        return $$createType73($result);
     }));
 }
 
@@ -1623,7 +1642,7 @@ export function GetTicketFields(ticketID) {
  */
 export function GetTicketOptions() {
     return $Call.ByID(1795408764).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType73($result);
+        return $$createType74($result);
     }));
 }
 
@@ -1635,7 +1654,7 @@ export function GetTicketOptions() {
  */
 export function GetTicketTemplates() {
     return $Call.ByID(2958474053).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType75($result);
+        return $$createType76($result);
     }));
 }
 
@@ -1644,7 +1663,7 @@ export function GetTicketTemplates() {
  */
 export function GetTicketWorkflowStates() {
     return $Call.ByID(2054776725).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType77($result);
+        return $$createType78($result);
     }));
 }
 
@@ -1658,7 +1677,7 @@ export function GetTicketWorkflowStates() {
  */
 export function GetTpmVaultStatus() {
     return $Call.ByID(3561704785).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType78($result);
+        return $$createType79($result);
     }));
 }
 
@@ -1785,6 +1804,15 @@ export function IsDebugHTTPBoundToAllInterfaces() {
 }
 
 /**
+ * IsMaintenanceMode retorna true se o agente estiver em modo de manutenção ativo
+ * (respeitando eventual expiração local por MaintenanceUntilUtc quando offline).
+ * @returns {$CancellablePromise<boolean>}
+ */
+export function IsMaintenanceMode() {
+    return $Call.ByID(4210166254);
+}
+
+/**
  * IsServerAuthorizationPending informa à UI (binding Wails) se o agente está
  * provisionado aguardando liberação do servidor. É o mesmo estado que alimenta
  * GetOnboardingStatus; existe como binding separado para as telas de conteúdo
@@ -1807,7 +1835,7 @@ export function IsTrayReady() {
  */
 export function ListAgentFiles() {
     return $Call.ByID(2260836010).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType80($result);
+        return $$createType81($result);
     }));
 }
 
@@ -1879,7 +1907,7 @@ export function ListOpenWindowsJSON(includeUntitled) {
  */
 export function ListP2PArtifacts() {
     return $Call.ByID(1832312099).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType81($result);
+        return $$createType82($result);
     }));
 }
 
@@ -1888,7 +1916,7 @@ export function ListP2PArtifacts() {
  */
 export function ListP2PAuditEvents() {
     return $Call.ByID(2100415322).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType83($result);
+        return $$createType84($result);
     }));
 }
 
@@ -1900,7 +1928,7 @@ export function ListP2PAuditEvents() {
  */
 export function ListP2PAuditEventsFiltered(action, peerAgentID, status) {
     return $Call.ByID(1530405413, action, peerAgentID, status).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType83($result);
+        return $$createType84($result);
     }));
 }
 
@@ -1973,7 +2001,7 @@ export function LoadCachedAgentMtlsIdentity() {
  */
 export function LoadEffectiveAppStorePolicy(forceRefresh) {
     return $Call.ByID(2011064705, forceRefresh).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType84($result);
+        return $$createType85($result);
     }));
 }
 
@@ -1983,7 +2011,7 @@ export function LoadEffectiveAppStorePolicy(forceRefresh) {
  */
 export function LoadInstallerConfig() {
     return $Call.ByID(336072596).then(/** @type {($result: any) => any} */(($result) => {
-        $result[0] = $$createType85($result[0]);
+        $result[0] = $$createType86($result[0]);
         return $result;
     }));
 }
@@ -2092,7 +2120,7 @@ export function P2PTempDir() {
 }
 
 /**
- * PauseScreenRecording pausa temporariamente a captura mantendo o GIF atual.
+ * PauseScreenRecording pausa temporariamente a captura mantendo o vídeo atual.
  * @returns {$CancellablePromise<void>}
  */
 export function PauseScreenRecording() {
@@ -2256,10 +2284,6 @@ export function RefreshAutomationPolicyError(includeScriptContent) {
 }
 
 /**
- * RefreshCatalog força a loja a buscar o catálogo atualizado no servidor.
- * É o que o botão "atualizar" da loja chama: sem ele, o catálogo vinha apenas
- * do cache de política (memória/SQLite) e um pacote custom recém-cadastrado
- * podia demorar até o próximo sync de background para aparecer.
  * @returns {$CancellablePromise<models$0.Catalog>}
  */
 export function RefreshCatalog() {
@@ -2302,7 +2326,7 @@ export function RefreshKnowledgeBase() {
  */
 export function RefreshListeningPorts() {
     return $Call.ByID(1221992142).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType87($result);
+        return $$createType88($result);
     }));
 }
 
@@ -2311,7 +2335,7 @@ export function RefreshListeningPorts() {
  */
 export function RefreshNetworkConnections() {
     return $Call.ByID(964299066).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType88($result);
+        return $$createType89($result);
     }));
 }
 
@@ -2349,7 +2373,7 @@ export function RefreshSensorPolicyDebug() {
  */
 export function RefreshSoftware() {
     return $Call.ByID(2717679924).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType90($result);
+        return $$createType91($result);
     }));
 }
 
@@ -2358,7 +2382,7 @@ export function RefreshSoftware() {
  */
 export function RefreshStartupItems() {
     return $Call.ByID(3800784882).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType92($result);
+        return $$createType93($result);
     }));
 }
 
@@ -2550,7 +2574,7 @@ export function RunCore() {
  */
 export function RunNativePreflightChecks() {
     return $Call.ByID(1841104790).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType93($result);
+        return $$createType94($result);
     }));
 }
 
@@ -2774,7 +2798,7 @@ export function SendTestHeartbeat() {
  */
 export function SensorDebugSnapshotCore() {
     return $Call.ByID(3612081968).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType94($result);
+        return $$createType95($result);
     }));
 }
 
@@ -2799,7 +2823,7 @@ export function SensorDebugSnapshotCore() {
  */
 export function SensorDebugSnapshotForMCP() {
     return $Call.ByID(1611227978).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType94($result);
+        return $$createType95($result);
     }));
 }
 
@@ -2883,6 +2907,15 @@ export function SetNativeNotifications(ns) {
  */
 export function SetP2PConfig(cfg) {
     return $Call.ByID(327634346, cfg);
+}
+
+/**
+ * SetScreenRecordingMonitor seleciona o monitor antes de iniciar a gravação.
+ * @param {number} index
+ * @returns {$CancellablePromise<void>}
+ */
+export function SetScreenRecordingMonitor(index) {
+    return $Call.ByID(3799184681, index);
 }
 
 /**
@@ -3004,9 +3037,9 @@ export function StartP2PTelemetryLoop() {
 }
 
 /**
- * StartScreenRecording prepara a gravação curta de tela (até 2 min / 120s),
- * oculta a janela principal e exibe o HUD flutuante no estado "ready" para o
- * usuário clicar em Iniciar (que dispara contagem regressiva de 3s).
+ * StartScreenRecording prepara a gravação de tela, oculta a janela principal e
+ * exibe o HUD flutuante no estado "ready" para o usuário escolher o monitor e
+ * clicar em Iniciar (contagem regressiva de 3s). maxSeconds <= 0 significa sem limite.
  * @param {string} destination
  * @param {number} maxSeconds
  * @returns {$CancellablePromise<void>}
@@ -3040,7 +3073,7 @@ export function StopDebugHTTPServer() {
 }
 
 /**
- * StopScreenRecording encerra a gravação atual gerando o GIF e anexando ao destino.
+ * StopScreenRecording encerra a gravação atual finalizando o vídeo e anexando ao destino.
  * @returns {$CancellablePromise<void>}
  */
 export function StopScreenRecording() {
@@ -3137,7 +3170,7 @@ export function SupportChatOpenInviteWindow(sessionID, ticketID, ticketTitle, su
  */
 export function SupportChatRefresh() {
     return $Call.ByID(277848266).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType95($result);
+        return $$createType96($result);
     }));
 }
 
@@ -3375,6 +3408,17 @@ export function UploadTicketAttachment(ticketID, fileName, contentType, dataBase
 }
 
 /**
+ * UploadTicketAttachmentFromRecording envia uma gravação salva em disco diretamente
+ * para um chamado recém-criado sem trafegar base64 pelo WebView2.
+ * @param {string} ticketID
+ * @param {string} recordingID
+ * @returns {$CancellablePromise<string>}
+ */
+export function UploadTicketAttachmentFromRecording(ticketID, recordingID) {
+    return $Call.ByID(483096797, ticketID, recordingID);
+}
+
+/**
  * @param {string} ticketID
  * @param {string} commentID
  * @param {string} fileName
@@ -3384,6 +3428,18 @@ export function UploadTicketAttachment(ticketID, fileName, contentType, dataBase
  */
 export function UploadTicketCommentAttachment(ticketID, commentID, fileName, contentType, dataBase64) {
     return $Call.ByID(3313002597, ticketID, commentID, fileName, contentType, dataBase64);
+}
+
+/**
+ * UploadTicketCommentAttachmentFromRecording envia uma gravação salva em disco diretamente
+ * para um comentário de chamado sem trafegar base64 pelo WebView2.
+ * @param {string} ticketID
+ * @param {string} commentID
+ * @param {string} recordingID
+ * @returns {$CancellablePromise<string>}
+ */
+export function UploadTicketCommentAttachmentFromRecording(ticketID, commentID, recordingID) {
+    return $Call.ByID(1301232028, ticketID, commentID, recordingID);
 }
 
 /**
@@ -3442,56 +3498,57 @@ const $$createType39 = support$0.KnowledgeArticleList.createFrom;
 const $$createType40 = $Create.Array($$createType1);
 const $$createType41 = mcp$0.Registry.createFrom;
 const $$createType42 = $Create.Nullable($$createType41);
-const $$createType43 = $models.NotificationDebugState.createFrom;
-const $$createType44 = models$0.OsqueryStatus.createFrom;
-const $$createType45 = p2pmeta$0.ArtifactAccess.createFrom;
-const $$createType46 = p2pmeta$0.Config.createFrom;
-const $$createType47 = p2pmeta$0.DebugStatus.createFrom;
-const $$createType48 = p2pmeta$0.DistributionStatus.createFrom;
-const $$createType49 = $Create.Array($$createType48);
-const $$createType50 = p2pmeta$0.PeerArtifactIndexView.createFrom;
-const $$createType51 = $Create.Array($$createType50);
-const $$createType52 = p2pmeta$0.PeerView.createFrom;
-const $$createType53 = $Create.Array($$createType52);
-const $$createType54 = p2pmeta$0.SeedPlanRecommendation.createFrom;
-const $$createType55 = models$0.UpgradeItem.createFrom;
-const $$createType56 = $Create.Array($$createType55);
-const $$createType57 = debug$0.RealtimeStatus.createFrom;
-const $$createType58 = coreagent$0.RuntimeFlags.createFrom;
-const $$createType59 = runtimediag$0.Snapshot.createFrom;
-const $$createType60 = status$0.Overview.createFrom;
-const $$createType61 = $Create.Array($$createType6);
-const $$createType62 = support$0.SupportTicketList.createFrom;
-const $$createType63 = supportmeta$0.TicketAnswer.createFrom;
-const $$createType64 = $Create.Array($$createType63);
-const $$createType65 = supportmeta$0.TicketAttachment.createFrom;
-const $$createType66 = $Create.Array($$createType65);
-const $$createType67 = $Create.Array($$createType2);
-const $$createType68 = supportmeta$0.TicketDepartmentField.createFrom;
-const $$createType69 = $Create.Array($$createType68);
-const $$createType70 = supportmeta$0.TicketFormSchema.createFrom;
-const $$createType71 = supportmeta$0.TicketFieldValue.createFrom;
-const $$createType72 = $Create.Array($$createType71);
-const $$createType73 = supportmeta$0.TicketOptions.createFrom;
-const $$createType74 = supportmeta$0.TicketTemplateOption.createFrom;
-const $$createType75 = $Create.Array($$createType74);
-const $$createType76 = supportmeta$0.APIWorkflowState.createFrom;
-const $$createType77 = $Create.Array($$createType76);
-const $$createType78 = tpmvault$0.Status.createFrom;
-const $$createType79 = $models.AgentFileItem.createFrom;
-const $$createType80 = $Create.Array($$createType79);
-const $$createType81 = $Create.Array($$createType15);
-const $$createType82 = p2pmeta$0.AuditEvent.createFrom;
-const $$createType83 = $Create.Array($$createType82);
-const $$createType84 = appstore$0.EffectivePolicy.createFrom;
-const $$createType85 = debug$0.InstallerConfig.createFrom;
-const $$createType86 = models$0.ListeningPortInfo.createFrom;
-const $$createType87 = $Create.Array($$createType86);
-const $$createType88 = models$0.NetworkConnectionsReport.createFrom;
-const $$createType89 = models$0.SoftwareItem.createFrom;
-const $$createType90 = $Create.Array($$createType89);
-const $$createType91 = models$0.StartupItem.createFrom;
-const $$createType92 = $Create.Array($$createType91);
-const $$createType93 = $models.NativePreflightResult.createFrom;
-const $$createType94 = automation$1.SensorDebugSnapshot.createFrom;
-const $$createType95 = supportchat$0.State.createFrom;
+const $$createType43 = $models.MaintenanceState.createFrom;
+const $$createType44 = $models.NotificationDebugState.createFrom;
+const $$createType45 = models$0.OsqueryStatus.createFrom;
+const $$createType46 = p2pmeta$0.ArtifactAccess.createFrom;
+const $$createType47 = p2pmeta$0.Config.createFrom;
+const $$createType48 = p2pmeta$0.DebugStatus.createFrom;
+const $$createType49 = p2pmeta$0.DistributionStatus.createFrom;
+const $$createType50 = $Create.Array($$createType49);
+const $$createType51 = p2pmeta$0.PeerArtifactIndexView.createFrom;
+const $$createType52 = $Create.Array($$createType51);
+const $$createType53 = p2pmeta$0.PeerView.createFrom;
+const $$createType54 = $Create.Array($$createType53);
+const $$createType55 = p2pmeta$0.SeedPlanRecommendation.createFrom;
+const $$createType56 = models$0.UpgradeItem.createFrom;
+const $$createType57 = $Create.Array($$createType56);
+const $$createType58 = debug$0.RealtimeStatus.createFrom;
+const $$createType59 = coreagent$0.RuntimeFlags.createFrom;
+const $$createType60 = runtimediag$0.Snapshot.createFrom;
+const $$createType61 = status$0.Overview.createFrom;
+const $$createType62 = $Create.Array($$createType6);
+const $$createType63 = support$0.SupportTicketList.createFrom;
+const $$createType64 = supportmeta$0.TicketAnswer.createFrom;
+const $$createType65 = $Create.Array($$createType64);
+const $$createType66 = supportmeta$0.TicketAttachment.createFrom;
+const $$createType67 = $Create.Array($$createType66);
+const $$createType68 = $Create.Array($$createType2);
+const $$createType69 = supportmeta$0.TicketDepartmentField.createFrom;
+const $$createType70 = $Create.Array($$createType69);
+const $$createType71 = supportmeta$0.TicketFormSchema.createFrom;
+const $$createType72 = supportmeta$0.TicketFieldValue.createFrom;
+const $$createType73 = $Create.Array($$createType72);
+const $$createType74 = supportmeta$0.TicketOptions.createFrom;
+const $$createType75 = supportmeta$0.TicketTemplateOption.createFrom;
+const $$createType76 = $Create.Array($$createType75);
+const $$createType77 = supportmeta$0.APIWorkflowState.createFrom;
+const $$createType78 = $Create.Array($$createType77);
+const $$createType79 = tpmvault$0.Status.createFrom;
+const $$createType80 = $models.AgentFileItem.createFrom;
+const $$createType81 = $Create.Array($$createType80);
+const $$createType82 = $Create.Array($$createType15);
+const $$createType83 = p2pmeta$0.AuditEvent.createFrom;
+const $$createType84 = $Create.Array($$createType83);
+const $$createType85 = appstore$0.EffectivePolicy.createFrom;
+const $$createType86 = debug$0.InstallerConfig.createFrom;
+const $$createType87 = models$0.ListeningPortInfo.createFrom;
+const $$createType88 = $Create.Array($$createType87);
+const $$createType89 = models$0.NetworkConnectionsReport.createFrom;
+const $$createType90 = models$0.SoftwareItem.createFrom;
+const $$createType91 = $Create.Array($$createType90);
+const $$createType92 = models$0.StartupItem.createFrom;
+const $$createType93 = $Create.Array($$createType92);
+const $$createType94 = $models.NativePreflightResult.createFrom;
+const $$createType95 = automation$1.SensorDebugSnapshot.createFrom;
+const $$createType96 = supportchat$0.State.createFrom;
