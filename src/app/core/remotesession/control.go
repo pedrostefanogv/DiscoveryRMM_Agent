@@ -41,6 +41,19 @@ const (
 	// ControlTypeViewerCapabilities informa os decoders WebCodecs suportados
 	// pelo navegador (ex.: ["av1","h264"]) para habilitar vídeo HW via NATS.
 	ControlTypeViewerCapabilities = "viewer_capabilities"
+	// ControlTypeVideoSuspend manda o agent PARAR de enviar a tela pelo track
+	// RTP e voltar imediatamente ao pipeline de frames (WebP/JPEG pelo data
+	// channel/NATS). É a válvula de escape que faltava: sem ela, um stream
+	// H.264 que o browser não decodifica deixava a tela congelada no último
+	// quadro, sem log e sem fallback.
+	ControlTypeVideoSuspend = "video_suspend"
+	// ControlTypeVideoResume autoriza o agent a voltar a usar o track RTP
+	// (arma um IDR novo no próximo sample).
+	ControlTypeVideoResume = "video_resume"
+	// ControlTypeVideoReady é a prova POSITIVA de que o viewer decodificou o
+	// primeiro quadro do track RTP. Enquanto ela (ou um RTCP Receiver Report)
+	// não chega, o watchdog de egresso suspende o vídeo por conta própria.
+	ControlTypeVideoReady = "video_ready"
 )
 
 // DecodeRemoteSessionControl decodifica um frame recebido no .control.
@@ -66,10 +79,18 @@ func DecodeRemoteSessionControl(data []byte) (sessioncontrol.Envelope, error) {
 		VideoDecoders []string `json:"videoDecoders"`
 	}
 	if jerr := json.Unmarshal(data, &legacy); jerr == nil {
-		if strings.EqualFold(strings.TrimSpace(legacy.Action), ControlTypeKeyframe) {
+		// Grafias do viewer: o caminho histórico usa "keyframe" e os novos usam
+		// "video-suspend"/"video_ready". Normalizamos hífen/espaço para "_"
+		// para que as duas formas caiam no MESMO tipo tipado.
+		action := strings.ToLower(strings.TrimSpace(legacy.Action))
+		normalized := strings.NewReplacer("-", "_", " ", "_").Replace(action)
+		switch normalized {
+		case ControlTypeKeyframe:
 			return sessioncontrol.NewEnvelope(sessioncontrol.RoleViewer, ControlTypeKeyframe, "", 0, nil), nil
+		case ControlTypeVideoSuspend, ControlTypeVideoResume, ControlTypeVideoReady:
+			return sessioncontrol.NewEnvelope(sessioncontrol.RoleViewer, normalized, "", 0, nil), nil
 		}
-		if strings.EqualFold(strings.TrimSpace(legacy.Action), ControlTypeViewerCapabilities) {
+		if normalized == ControlTypeViewerCapabilities {
 			return sessioncontrol.NewEnvelope(
 				sessioncontrol.RoleViewer,
 				ControlTypeViewerCapabilities,

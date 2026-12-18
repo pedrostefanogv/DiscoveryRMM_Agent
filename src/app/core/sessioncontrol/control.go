@@ -84,6 +84,13 @@ var RemoteSessionTypes = NewTypeSet(
 	"ping", "pong", "keyframe", "closed",
 	"inputLock", "inputLockChanged",
 	"transport_info", "webrtcReady",
+	// Válvula de escape do caminho de vídeo RTP (2026-12-18). O track de vídeo
+	// pode ficar "vivo" (conectado, amostras saindo) sem que o browser consiga
+	// decodificar: o operador via o primeiro quadro congelado e o HUD em 0 FPS
+	// para sempre. video_suspend/video_resume são o comando do viewer para
+	// voltar/retomar o pipeline de frames; video_ready é a prova POSITIVA de
+	// que ele decodificou um quadro (o watchdog de egresso do agent usa isso).
+	"video_suspend", "video_resume", "video_ready",
 )
 
 // IsRole valida o campo from contra os papeis conhecidos.

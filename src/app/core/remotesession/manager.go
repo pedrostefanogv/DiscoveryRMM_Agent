@@ -1183,6 +1183,33 @@ func (m *Manager) handleControlFrame(session *Session, data []byte) {
 		}
 	case ControlTypePong, ControlTypeClosed:
 		// presenca ja registrada acima
+	case ControlTypeVideoReady:
+		// Prova POSITIVA de que o viewer decodificou o track RTP: para o
+		// watchdog de egresso e mantém o vídeo ativo.
+		if env.From != sessioncontrol.RoleViewer {
+			break
+		}
+		if ss := m.screenSessionFor(session.ID); ss != nil {
+			ss.NoteVideoReceived("video_ready")
+		}
+	case ControlTypeVideoSuspend:
+		// Válvula de escape: o viewer provou que o track não decodifica. O
+		// agent volta ao pipeline de frames IMEDIATAMENTE (sem derrubar a sessão).
+		if env.From != sessioncontrol.RoleViewer {
+			log.Printf("[remote-session] video_suspend ignorado: papel %q nao e viewer\n", env.From)
+			break
+		}
+		if ss := m.screenSessionFor(session.ID); ss != nil {
+			ss.SuspendVideo("pedido do viewer (video_suspend)")
+		}
+	case ControlTypeVideoResume:
+		if env.From != sessioncontrol.RoleViewer {
+			log.Printf("[remote-session] video_resume ignorado: papel %q nao e viewer\n", env.From)
+			break
+		}
+		if ss := m.screenSessionFor(session.ID); ss != nil {
+			ss.ResumeVideo()
+		}
 	}
 }
 
@@ -1460,6 +1487,9 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 			if lastCallbacksStack != stack {
 				lastCallbacksStack = stack
 				stack.SetVideoCallbacks(screenSession.RequestKeyFrame, screenSession.SetVideoBitrate)
+				// RTCP Receiver Report do browser = prova de que ele está RECEBENDO
+				// o vídeo. É o que mantém o caminho RTP vivo no watchdog de egresso.
+				stack.SetOnVideoRR(func() { screenSession.NoteVideoReceived("rtcp-rr") })
 			}
 			return stack.WriteVideoSample(media.Sample{Data: data, Duration: dur}) == nil
 		},
@@ -1473,6 +1503,19 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 				return ""
 			}
 			return stack.NegotiatedVideoCodec()
+		},
+		// Bound: NEGOCIADO não basta. Sem bind o pion aceita a amostra e não
+		// envia nada — o agent contava frame como enviado sem pacote sair.
+		func() bool {
+			ws := m.webRtcSessionFor(session.ID)
+			if ws == nil {
+				return false
+			}
+			stack := ws.MediaStack()
+			if stack == nil || !stack.IsConnected() {
+				return false
+			}
+			return stack.VideoBound()
 		},
 	)
 

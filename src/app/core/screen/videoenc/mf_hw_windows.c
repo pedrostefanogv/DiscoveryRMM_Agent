@@ -29,6 +29,9 @@ static const GUID DISC_CODECAPI_AVEncCommonRateControlMode = {0x1c0608e9, 0x370c
 static const GUID DISC_CODECAPI_AVEncCommonMeanBitRate = {0xf7222374, 0x2144, 0x4815, {0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}};
 static const GUID DISC_CODECAPI_AVEncVideoForceKeyFrame = {0x398c1b98, 0x8353, 0x475a, {0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}};
 static const GUID DISC_MFSampleExtension_CleanPoint = {0x9cdf01d8, 0xa0f0, 0x43ba, {0xb0, 0x77, 0xea, 0xa0, 0x6c, 0xd7, 0x28, 0x43}};
+// {3c036de7-3ad0-4c9e-9216-ee6d6ac21cb3} MF_MT_MPEG_SEQUENCE_HEADER {BLOB}
+// (valor conferido no SDK 10.0.26100.0 e no mfapi.h do MinGW-w64).
+static const GUID DISC_MF_MT_MPEG_SEQUENCE_HEADER = {0x3c036de7, 0x3ad0, 0x4c9e, {0x92, 0x16, 0xee, 0x6d, 0x6a, 0xc2, 0x1c, 0xb3}};
 
 static const IID DISC_IID_ICodecAPI = {0x901db4c7, 0x31ce, 0x41a2, {0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda}};
 static const IID DISC_IID_ID3D11VideoDevice = {0x10EC4D5B, 0x975A, 0x4689, {0xB9, 0xE4, 0xD0, 0xAA, 0xC3, 0x0F, 0xE3, 0x33}};
@@ -77,6 +80,19 @@ struct MFHWEncoder {
 
     uint8_t* out_buf;
     int out_cap;
+
+    // SPS/PPS out-of-band publicado em MF_MT_MPEG_SEQUENCE_HEADER e
+    // diagnostico do ultimo sample (validacao Annex-B exposta ao Go).
+    uint8_t* seq_header;
+    int seq_header_len;
+    int seq_header_probe_tries;
+    int seq_header_prepended;
+    int last_sample_valid;
+    int last_sample_is_keyframe;
+    int last_sample_annexb;
+    int last_sample_start_code_len;
+    int last_sample_inband_sps_pps;
+    char last_sample_msg[160];
 };
 
 static inline UINT64 pack_u32_pair(UINT32 hi, UINT32 lo) {
@@ -110,6 +126,58 @@ static void classify_mft_vendor(IMFActivate* act, char* out_vendor, int cap, cha
     }
     if (out_vendor && cap > 0) snprintf(out_vendor, (size_t)cap, "%s", vendor);
     if (out_backend && bcap > 0) snprintf(out_backend, (size_t)bcap, "%s", backend);
+}
+
+// Comprimento do start code Annex-B no inicio do buffer (0 = nao e Annex-B).
+static int annexb_start_code_len(const uint8_t* p, int len) {
+    if (!p || len < 3) return 0;
+    if (len >= 4 && p[0] == 0x00 && p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x01) return 4;
+    if (p[0] == 0x00 && p[1] == 0x00 && p[2] == 0x01) return 3;
+    return 0;
+}
+
+// Caminha os NALs Annex-B procurando SPS (7) ou PPS (8) in-band. Retorna 0
+// tambem quando o layout deixa de ser Annex-B (nao da para confiar no scan).
+static int annexb_has_sps_or_pps(const uint8_t* buf, int len) {
+    int off = 0;
+    while (off + 3 <= len) {
+        int sc = annexb_start_code_len(buf + off, len - off);
+        if (sc == 0) return 0;
+        off += sc;
+        if (off >= len) return 0;
+        int nal_type = (buf[off] >> 1) & 0x1F;
+        if (nal_type == 7 || nal_type == 8) return 1;
+        int next = off + 1;
+        while (next + 3 <= len && annexb_start_code_len(buf + next, len - next) == 0) next++;
+        if (next + 3 > len) return 0;
+        off = next;
+    }
+    return 0;
+}
+
+// Copia o MF_MT_MPEG_SEQUENCE_HEADER (size + data) do media type se presente.
+static void capture_seq_header_from_type(MFHWEncoder* enc, IMFMediaType* mt) {
+    if (!enc || !mt || enc->seq_header) return;
+    UINT8* blob = NULL;
+    UINT32 blob_len = 0;
+    if (SUCCEEDED(IMFMediaType_GetAllocatedBlob(mt, &DISC_MF_MT_MPEG_SEQUENCE_HEADER, &blob, &blob_len)) && blob && blob_len > 0) {
+        uint8_t* copy = (uint8_t*)malloc((size_t)blob_len);
+        if (copy) {
+            memcpy(copy, blob, (size_t)blob_len);
+            enc->seq_header = copy;
+            enc->seq_header_len = (int)blob_len;
+        }
+    }
+    if (blob) CoTaskMemFree(blob);
+}
+
+static void capture_seq_header_from_transform(MFHWEncoder* enc) {
+    if (!enc || !enc->mft || enc->seq_header) return;
+    IMFMediaType* cur = NULL;
+    if (SUCCEEDED(IMFTransform_GetOutputCurrentType(enc->mft, 0, &cur)) && cur) {
+        capture_seq_header_from_type(enc, cur);
+        IMFMediaType_Release(cur);
+    }
 }
 
 static volatile LONG g_mf_init_state = 0; // 0=uninit, 1=initing, 2=ready
@@ -404,6 +472,10 @@ MFHWEncoder* mf_hw_create(
         return NULL;
     }
 
+    // SPS/PPS out-of-band: consulta o tipo de saida negociado logo apos
+    // SetOutputType; alguns MFTs so publicam o blob apos o 1o output.
+    capture_seq_header_from_transform(enc);
+
     if (SUCCEEDED(IMFTransform_QueryInterface(enc->mft, &DISC_IID_ICodecAPI, (void**)&enc->codec_api)) && enc->codec_api) {
         VARIANT v;
         VariantInit(&v);
@@ -577,19 +649,60 @@ static int encode_nv12_surface(
     DWORD cur_len = 0;
     hr = IMFMediaBuffer_Lock(contiguous, &ptr, NULL, &cur_len);
     if (SUCCEEDED(hr) && ptr && cur_len > 0) {
-        if ((int)cur_len > enc->out_cap) {
-            uint8_t* grown = (uint8_t*)realloc(enc->out_buf, cur_len);
+        // Validacao Annex-B: se um IDR nao traz SPS/PPS in-band mas o MFT
+        // expoe o sequence header, prefixamos o header para o decoder iniciar.
+        // Um sample nao-Annex-B nunca fica silencioso: vai para o diag/log.
+        int start_code = annexb_start_code_len(ptr, (int)cur_len);
+        int inband_ps = 0;
+        int prefix = 0;
+
+        if (!enc->seq_header && enc->seq_header_probe_tries < 5) {
+            enc->seq_header_probe_tries++;
+            capture_seq_header_from_transform(enc);
+        }
+
+        enc->last_sample_valid = 1;
+        enc->last_sample_is_keyframe = *out_is_keyframe;
+        enc->last_sample_annexb = (start_code > 0) ? 1 : 0;
+        enc->last_sample_start_code_len = start_code;
+        enc->last_sample_inband_sps_pps = 0;
+        enc->seq_header_prepended = 0;
+
+        if (start_code == 0) {
+            snprintf(enc->last_sample_msg, sizeof(enc->last_sample_msg),
+                     "sample NAO-Annex-B (bytes iniciais %02x %02x %02x %02x, len=%lu); sequence_header=%d bytes",
+                     (unsigned)(cur_len > 0 ? ptr[0] : 0), (unsigned)(cur_len > 1 ? ptr[1] : 0),
+                     (unsigned)(cur_len > 2 ? ptr[2] : 0), (unsigned)(cur_len > 3 ? ptr[3] : 0),
+                     (unsigned long)cur_len, enc->seq_header_len);
+        } else {
+            inband_ps = annexb_has_sps_or_pps(ptr, (int)cur_len);
+            enc->last_sample_inband_sps_pps = inband_ps;
+            if (*out_is_keyframe && !inband_ps && enc->seq_header && enc->seq_header_len > 0) {
+                prefix = enc->seq_header_len;
+                enc->seq_header_prepended = 1;
+            }
+            snprintf(enc->last_sample_msg, sizeof(enc->last_sample_msg),
+                     "sample Annex-B (start_code=%d), keyframe=%d, SPS/PPS in-band=%d, sequence_header=%d, prefixado=%d",
+                     start_code, *out_is_keyframe, inband_ps, enc->seq_header_len, prefix);
+        }
+
+        size_t total = (size_t)cur_len + (size_t)prefix;
+        if ((int)total > enc->out_cap) {
+            uint8_t* grown = (uint8_t*)realloc(enc->out_buf, total);
             if (!grown) {
                 IMFMediaBuffer_Unlock(contiguous);
                 IMFMediaBuffer_Release(contiguous);
                 return -6;
             }
             enc->out_buf = grown;
-            enc->out_cap = (int)cur_len;
+            enc->out_cap = (int)total;
         }
-        memcpy(enc->out_buf, ptr, cur_len);
+        if (prefix > 0 && enc->seq_header) {
+            memcpy(enc->out_buf, enc->seq_header, (size_t)prefix);
+        }
+        memcpy(enc->out_buf + prefix, ptr, cur_len);
         *out_data = enc->out_buf;
-        *out_len = (int)cur_len;
+        *out_len = (int)total;
     } else {
         *out_data = NULL;
         *out_len = 0;
@@ -659,6 +772,20 @@ int mf_hw_set_bitrate(MFHWEncoder* enc, int bitrate_kbps) {
     return SUCCEEDED(hr) ? 0 : -1;
 }
 
+void mf_hw_last_sample_info(MFHWEncoder* enc, MFHWLastSampleInfo* out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!enc) return;
+    out->valid = enc->last_sample_valid;
+    out->is_keyframe = enc->last_sample_is_keyframe;
+    out->is_annexb = enc->last_sample_annexb;
+    out->start_code_len = enc->last_sample_start_code_len;
+    out->had_inband_sps_pps = enc->last_sample_inband_sps_pps;
+    out->seq_header_len = enc->seq_header_len;
+    out->prepended_seq_header = enc->seq_header_prepended;
+    snprintf(out->msg, sizeof(out->msg), "%s", enc->last_sample_msg);
+}
+
 void mf_hw_destroy(MFHWEncoder* enc) {
     if (!enc) return;
     if (enc->mft) {
@@ -679,5 +806,6 @@ void mf_hw_destroy(MFHWEncoder* enc) {
     if (enc->d3d_ctx) ID3D11DeviceContext_Release(enc->d3d_ctx);
     if (enc->d3d_dev) ID3D11Device_Release(enc->d3d_dev);
     if (enc->out_buf) free(enc->out_buf);
+    if (enc->seq_header) free(enc->seq_header);
     free(enc);
 }

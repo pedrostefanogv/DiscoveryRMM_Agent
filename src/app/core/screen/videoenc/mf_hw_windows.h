@@ -85,6 +85,21 @@ int mf_hw_encode_d3d11_tex(
 );
 
 int mf_hw_set_bitrate(MFHWEncoder* enc, int bitrate_kbps);
+
+// Diagnostico do ultimo sample validado (Annex-B / SPS-PPS in-band / sequence header).
+typedef struct {
+    int valid;                 // 1 se o ultimo encode produziu sample validado
+    int is_keyframe;           // 1 se o MFT marcou o sample como clean point (keyframe)
+    int is_annexb;             // 1 se o sample comeca com start code 00 00 [00] 01
+    int start_code_len;        // 3 ou 4 (0 quando nao e Annex-B)
+    int had_inband_sps_pps;    // 1 se o sample traz SPS/PPS in-band
+    int seq_header_len;        // bytes de MF_MT_MPEG_SEQUENCE_HEADER capturados (0 = ausente)
+    int prepended_seq_header;  // 1 se o sequence header foi prefixado neste sample
+    char msg[160];             // descricao legivel para o log do lado Go
+} MFHWLastSampleInfo;
+
+void mf_hw_last_sample_info(MFHWEncoder* enc, MFHWLastSampleInfo* out);
+
 void mf_hw_destroy(MFHWEncoder* enc);
 
 #ifdef __cplusplus

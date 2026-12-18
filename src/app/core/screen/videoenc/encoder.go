@@ -3,6 +3,7 @@ package videoenc
 import (
 	"errors"
 	"fmt"
+	"log"
 	"time"
 )
 
@@ -139,6 +140,7 @@ func NewEncoder(cfg Config, opts SelectOptions) (VideoEncoder, error) {
 				if enc, err := directHWFactory(c); err == nil && enc != nil {
 					return enc, nil
 				} else if err != nil {
+					log.Printf("videoenc: backend direct-hw codec=%s falhou: %v", codec, err)
 					lastErr = err
 				}
 			}
@@ -146,6 +148,7 @@ func NewEncoder(cfg Config, opts SelectOptions) (VideoEncoder, error) {
 				if enc, err := osHWFactory(c); err == nil && enc != nil {
 					return enc, nil
 				} else if err != nil {
+					log.Printf("videoenc: backend os-hw (MF/VideoToolbox) codec=%s falhou: %v", codec, err)
 					lastErr = err
 				}
 			}
@@ -160,6 +163,7 @@ func NewEncoder(cfg Config, opts SelectOptions) (VideoEncoder, error) {
 		if enc, err := openh264Factory(c); err == nil && enc != nil {
 			return enc, nil
 		} else if err != nil {
+			log.Printf("videoenc: fallback openh264 falhou: %v", err)
 			lastErr = err
 		}
 	}

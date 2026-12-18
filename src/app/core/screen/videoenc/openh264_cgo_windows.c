@@ -78,7 +78,10 @@ typedef struct {
     int (__stdcall *Uninitialize)(DiscISVCEncoder* This);
     int (__stdcall *EncodeFrame)(DiscISVCEncoder* This, const DiscSSourcePicture* kpSrcPic, DiscSFrameBSInfo* pBsInfo);
     int (__stdcall *EncodeParameterSets)(DiscISVCEncoder* This, DiscSFrameBSInfo* pBsInfo);
-    int (__stdcall *ForceIntraFrame)(DiscISVCEncoder* This, unsigned char bIDR);
+    // OpenH264 2.x: int ForceIntraFrame(bool bIDR, int iLayerId = -1).
+    // sizeof(bool) == 1 no MSVC, entao unsigned char + int preserva o ABI;
+    // omitir iLayerId faz o encoder ler lixo de registrador (ForceCodingIDR vira no-op).
+    int (__stdcall *ForceIntraFrame)(DiscISVCEncoder* This, unsigned char bIDR, int iLayerId);
     int (__stdcall *SetOption)(DiscISVCEncoder* This, int eOptionId, void* pOption);
     int (__stdcall *GetOption)(DiscISVCEncoder* This, int eOptionId, void* pOption);
 } DiscISVCEncoderVtbl;
@@ -191,7 +194,8 @@ static int oh264_encode_bgra(
 ) {
     if (!ctx || !ctx->enc || !bgra) return -1;
     if (force_idr) {
-        ctx->enc->lpVtbl->ForceIntraFrame(ctx->enc, 1);
+        // -1 = todos os layers (default da assinatura real do OpenH264 2.x).
+        ctx->enc->lpVtbl->ForceIntraFrame(ctx->enc, 1, -1);
     }
     bgra_to_i420(bgra, stride, ctx->width, ctx->height, ctx->i420);
 

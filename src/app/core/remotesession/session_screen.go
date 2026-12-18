@@ -112,9 +112,13 @@ type SessionScreen struct {
 	doneCh          chan struct{}
 
 	// Pipeline de vídeo HW (H.264 / AV1 via WebRTC RTP ou NATS WebCodecs "HVID").
-	videoPolicy          WebRtcPolicy
-	webrtcSendVideo      func(codec videoenc.Codec, data []byte, dur time.Duration) bool
-	webrtcVideoCodecFn   func() string
+	videoPolicy        WebRtcPolicy
+	webrtcSendVideo    func(codec videoenc.Codec, data []byte, dur time.Duration) bool
+	webrtcVideoCodecFn func() string
+	// webrtcVideoBoundFn informa se o track RTP já está LIGADO (Bound) no pion.
+	// Entregar amostra ao pion devolve nil mesmo sem bind: sem esta pergunta o
+	// agent contava frame como enviado sem um único pacote sair do processo.
+	webrtcVideoBoundFn   func() bool
 	viewerDecodersMu     sync.Mutex
 	viewerDecoders       []string
 	viewerWebCodecs      atomic.Bool
@@ -123,7 +127,9 @@ type SessionScreen struct {
 	videoEncW, videoEncH int
 	videoEncCodec        videoenc.Codec
 	videoEncStart        time.Time
-	videoEncFailed       bool
+	// atomic: o worker de encode escreve (sob videoEncMu) e o produtor lê nos
+	// gates/watchdog sem lock — bool simples aqui era uma corrida de dados.
+	videoEncFailed       atomic.Bool
 	gpuZeroCopyDisabled  atomic.Bool
 	lastVideoBitrateKbps atomic.Int64
 	lastRecvKbps         atomic.Int64
@@ -135,6 +141,39 @@ type SessionScreen struct {
 	activeVideoBackend   atomic.Value
 	activeVideoPath      atomic.Value
 	activeVideoHW        atomic.Bool
+
+	// forceVideoIDR: intenção de IDR no PRÓXIMO sample do encoder de vídeo.
+	// É separado de forceKeyFrame DE PROPÓSITO: aquele diz "o próximo frame
+	// capturado vai COMPLETO" e é consumido pelo PRODUTOR (decideFrameKind,
+	// CompareAndSwap). Enquanto os dois eram o MESMO flag, o pedido de keyframe
+	// do viewer morria antes de chegar ao worker de encode (que fazia
+	// Swap(false) e quase sempre lia false). O OpenH264 emite UM único IDR por
+	// Swap(false) e quase sempre lia false). Sem este flag o pedido do viewer
+	// não virava IDR novo no encoder de vídeo. (O OpenH264 deste host acabou
+	// all-intra por parâmetros base; o caminho MF tem GOP e depende do pedido —
+	// não se assume um nem outro.)
+	forceVideoIDR atomic.Bool
+	// videoDisabled: caminho de vídeo RTP suspenso (pedido do viewer por
+	// video_suspend, ou watchdog de egresso sem prova de recebimento). Com true
+	// o pipeline volta ao WebP/JPEG — o caminho comprovado.
+	videoDisabled atomic.Bool
+	// videoProofReceived: o viewer PROVOU receber/decodificar o track
+	// (video_ready no .control ou RTCP Receiver Report do browser). É a única
+	// evidência honesta: o envio pelo pion devolve sucesso sem prova alguma.
+	videoProofReceived atomic.Bool
+	// videoRPTSendStartUnixMs: instante do primeiro sample entregue ao track
+	// RTP (0 = nenhum). Base do prazo do watchdog de egresso.
+	videoRPTSendStartUnixMs atomic.Int64
+	// videoSuspendReason: por que o caminho de vídeo foi suspenso (vazio quando
+	// ativo). Publicado nas métricas para o operador ver a causa sem abrir log.
+	videoSuspendReason atomic.Value
+	// Contadores honestos do caminho de vídeo: amostras realmente entregues
+	// depois do bind, bytes, IDRs e quadros que o encoder DESCARTOU
+	// (FRAME_SKIP) — este último antes era reportado como "enviado".
+	videoSkips      atomic.Int64
+	videoIDRs       atomic.Int64
+	videoRTPSamples atomic.Int64
+	videoRTPBytes   atomic.Int64
 
 	// Controle de fluxo fim-a-fim estilo Guacamole (backwards-compatible):
 	// só ativa após o viewer enviar o primeiro frame_ack.
@@ -209,12 +248,14 @@ func (s *SessionScreen) ConfigureVideoStream(policy WebRtcPolicy) {
 func (s *SessionScreen) SetWebRtcSendVideo(
 	sendFn func(codec videoenc.Codec, data []byte, dur time.Duration) bool,
 	activeCodecFn func() string,
+	videoBoundFn func() bool,
 ) {
 	if s == nil {
 		return
 	}
 	s.webrtcSendVideo = sendFn
 	s.webrtcVideoCodecFn = activeCodecFn
+	s.webrtcVideoBoundFn = videoBoundFn
 }
 
 // SetViewerCapabilities registra os decoders WebCodecs suportados pelo viewer.
@@ -527,7 +568,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				rtpMime = s.webrtcVideoCodecFn()
 			}
 			useNatsWebCodecs := rtpMime == "" && s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()
-			if (rtpMime != "" || useNatsWebCodecs) && !s.videoEncFailed && s.videoPolicy.VideoCodecMode != "tiles" {
+			if (rtpMime != "" || useNatsWebCodecs) && !s.videoEncFailed.Load() && !s.videoDisabled.Load() && s.videoPolicy.VideoCodecMode != "tiles" {
 				hvidPayload, sentViaRTP, ok := s.tryEncodeVideoFrame(job.frame, job.width, job.height, job.pooled, rtpMime)
 				if ok {
 					if sentViaRTP {
@@ -670,6 +711,10 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 	// o loop de métricas (outra goroutine) lê.
 	var webrtcFrames, natsFrames, webrtcTooLarge, webrtcNotReady atomic.Int64
 	var webrtcFirstFrame, rtpFirstFrame atomic.Bool
+	// rtpVideoFrames conta SÓ o caminho do track RTP (amostras de vídeo);
+	// webrtcFrames conta SÓ o data channel "media". Somar os dois no mesmo
+	// balde escondia qual caminho estava de fato entregando a tela.
+	var rtpVideoFrames atomic.Int64
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -768,7 +813,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		// Resultado do encode worker — publica e atualiza metricas
 		case result := <-resultChan:
 			if result.rtpSent {
-				webrtcFrames.Add(1)
+				rtpVideoFrames.Add(1)
 				if rtpFirstFrame.CompareAndSwap(false, true) {
 					log.Printf("[remote-session-screen] primeiro frame de vídeo enviado por WebRTC RTP (bytes=%d) session=%s\n", result.encBytes, s.sessionID)
 				}
@@ -846,9 +891,10 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				// (subcontagem silenciosa justamente no numero que prova o P2P).
 				wf, nf := webrtcFrames.Swap(0), natsFrames.Swap(0)
 				wLarge, wNotReady := webrtcTooLarge.Swap(0), webrtcNotReady.Swap(0)
-				log.Printf("[remote-session-screen] %d env, %d idle, %d gate | comp %.1f:1 | cap=%.1fms dirty=%.1fms copy=%.1fms mask=%.1fms enc=%.1fms | tiles=%d hwrects=%d | tx webrtc=%d nats=%d grande=%d semcanal=%d | fps=%d\n",
+				rtf := rtpVideoFrames.Swap(0)
+				log.Printf("[remote-session-screen] %d env, %d idle, %d gate | comp %.1f:1 | cap=%.1fms dirty=%.1fms copy=%.1fms mask=%.1fms enc=%.1fms | tiles=%d hwrects=%d | tx rtp=%d webrtc=%d nats=%d grande=%d semcanal=%d | fps=%d\n",
 					sent, totalIdle, gateWaits, compRatio, avgCapMs, avgDirtyMs, avgCopyMs, avgMaskMs, avgEncMs,
-					sentInTiles, hwRectFrames, wf, nf, wLarge, wNotReady, curFps)
+					sentInTiles, hwRectFrames, rtf, wf, nf, wLarge, wNotReady, curFps)
 				// (reset ja feito pelo Swap acima)
 				s.lastLogTime = time.Now()
 				sent, skipped = 0, 0
@@ -865,6 +911,10 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 
 		q := s.quality.Current()
 		curFps = q.EffectiveFps()
+		// Watchdog do caminho de vídeo: mantém o RTP ativo SÓ com prova positiva
+		// do viewer. Sem prova, volta ao pipeline de frames — antes o agent
+		// mandava centenas de frames "com sucesso" com a tela congelada.
+		s.checkVideoEgress()
 
 		// ── Desktop switch (base: MeshAgent CheckDesktopSwitch) ──
 		// Anexa o thread ao input desktop ativo e detecta troca (logon screen,
@@ -933,7 +983,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		// em voo quando o viewer suporta ack, com timeout de segurança de 1500ms.
 		// Quando WebRTC RTP está ativo, o viewer não envia frame_ack para
 		// frames de vídeo RTP, então não devemos frear o pipeline aqui.
-		rtpVideoActive := !s.videoEncFailed && s.videoPolicy.VideoCodecMode != "tiles" &&
+		rtpVideoActive := !s.videoEncFailed.Load() && !s.videoDisabled.Load() && s.videoPolicy.VideoCodecMode != "tiles" &&
 			s.webrtcVideoCodecFn != nil && s.webrtcVideoCodecFn() != ""
 		if !rtpVideoActive && s.ackEnabled.Load() && !s.forceKeyFrame.Load() {
 			inFlight := int32(s.lastSentSeq.Load() - s.lastAckedSeq.Load())
@@ -1027,7 +1077,12 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 					continue
 				}
 				// EncodeD3D11Texture falhou: desativa zero-copy e segue pelo caminho padrão no próximo frame.
-				s.gpuZeroCopyDisabled.Store(true)
+				// Suspensão concorrente (SuspendVideo fechou o encoder entre o gate e
+				// aqui) NÃO é falha do zero-copy: se marcasse, o zero-copy ficaria
+				// desligado para o resto da sessão (o flag nunca é resetado).
+				if !s.videoDisabled.Load() {
+					s.gpuZeroCopyDisabled.Store(true)
+				}
 			}
 		}
 
@@ -1067,6 +1122,10 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 						originY: kf.OriginY,
 					}:
 						s.forceKeyFrame.Store(false)
+						// O reenvio do frame em cache também precisa virar IDR: é este
+						// caminho que atende o keyframe do viewer quando a tela está
+						// parada no DXGI.
+						s.forceVideoIDR.Store(true)
 					default:
 						screen.PutPooledFrame(kf)
 					}
@@ -1240,7 +1299,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		// Decide se o frame vai COMPLETO ou em TILES ANTES de copiar do capturer:
 		// em tile-mode copiamos apenas os dirty rects (~KB em vez de ~20 MB).
 		fullFrame, jobRects := s.decideFrameKind(frame, rects)
-		videoStreamActive := !s.videoEncFailed && s.videoPolicy.VideoCodecMode != "tiles" &&
+		videoStreamActive := !s.videoEncFailed.Load() && !s.videoDisabled.Load() && s.videoPolicy.VideoCodecMode != "tiles" &&
 			((s.webrtcVideoCodecFn != nil && s.webrtcVideoCodecFn() != "") ||
 				(s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()))
 		if videoStreamActive {
@@ -1667,6 +1726,10 @@ func (s *SessionScreen) RequestKeyFrame() {
 		}
 	}
 	s.forceKeyFrame.Store(true)
+	// Pedido de keyframe do viewer (aba voltou, PLI do browser, recovery) tem
+	// que virar IDR NOVO no encoder de vídeo: só o frame completo não basta,
+	// porque o decoder do browser não ressincroniza sem IDR/SPS-PPS.
+	s.forceVideoIDR.Store(true)
 	log.Printf("[remote-session-screen] keyframe solicitado pelo viewer (sessionId=%s)\n", s.sessionID)
 }
 
@@ -2007,6 +2070,17 @@ func (s *SessionScreen) publishMetrics(width, height int, framesSent, framesSkip
 		"tilesFrames5s":     tilesFrames,
 		"hwDirtyRects5s":    hwRects,
 		"hwDirtyRectsTotal": totalHwRects,
+		// Telemetria honesta do caminho de vídeo RTP (2026-12-18): antes o log
+		// somava RTP e data channel em "tx webrtc" e contava frame descartado
+		// como enviado, o que escondeu um stream que não decodificava no browser.
+		"rtpBound":            s.videoBound(),
+		"rtpPackets":          s.videoRTPSamples.Load(),
+		"rtpBytes":            s.videoRTPBytes.Load(),
+		"videoSkips":          s.videoSkips.Load(),
+		"videoIdr":            s.videoIDRs.Load(),
+		"videoDisabled":       s.videoDisabled.Load(),
+		"videoProof":          s.videoProofReceived.Load(),
+		"videoFallbackReason": s.videoFallbackReason(),
 	}
 	if framesSent > 0 {
 		metrics["frameBytesAvg"] = encBytes / framesSent
@@ -2061,7 +2135,7 @@ func (s *SessionScreen) selectTargetVideoCodec(rtpMime string) videoenc.Codec {
 }
 
 func (s *SessionScreen) canUseGPUZeroCopy(cap screen.Capturer, scaleFactor float64) bool {
-	if s == nil || cap == nil || s.videoEncFailed || s.gpuZeroCopyDisabled.Load() {
+	if s == nil || cap == nil || s.videoEncFailed.Load() || s.videoDisabled.Load() || s.gpuZeroCopyDisabled.Load() {
 		return false
 	}
 	if s.videoPolicy.VideoCodecMode == "tiles" || !s.videoPolicy.HardwareEncodeEnabled {
@@ -2092,6 +2166,9 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 	if targetCodec == "" || texPtr == 0 {
 		return nil, false, false
 	}
+	if s.videoDisabled.Load() {
+		return nil, false, false
+	}
 
 	ew, eh := videoenc.AlignEvenDimensions(width, height)
 	s.videoEncMu.Lock()
@@ -2102,7 +2179,7 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 		return nil, false, false
 	}
 
-	if s.forceKeyFrame.Swap(false) {
+	if s.forceVideoIDR.Swap(false) {
 		enc.ForceKeyframe()
 	}
 
@@ -2113,12 +2190,17 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 		return nil, false, false
 	}
 	if sample == nil || len(sample.Data) == 0 {
+		// A textura já foi liberada pelo caller: não há frame BGRA para seguir
+		// no pipeline de JPEG, então o skip é legítimo — mas precisa ser
+		// CONTADO (antes ele sumia) e o watchdog de egresso cobre a sequência.
+		s.videoSkips.Add(1)
 		return nil, true, true
 	}
 
 	if rtpMime != "" && s.webrtcSendVideo != nil {
 		s.activeVideoPath.Store("webrtc-rtp-zerocopy")
 		if s.webrtcSendVideo(enc.Codec(), sample.Data, sample.Duration) {
+			s.noteVideoRTPSent(sample.Data)
 			return sample.Data, true, true
 		}
 	}
@@ -2151,6 +2233,13 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 	enc := s.videoEnc
 	needInit := enc == nil || s.videoEncW != ew || s.videoEncH != eh || s.videoEncCodec != targetCodec
 	if needInit {
+		// SuspendVideo pode ter rodado entre o gate do produtor e aqui: não criar
+		// encoder depois de suspenso (o caminho GPU zero-copy voltaria a mandar
+		// vídeo mesmo com videoDisabled=true).
+		if s.videoDisabled.Load() {
+			s.videoEncMu.Unlock()
+			return nil, false, false
+		}
 		if enc != nil {
 			_ = enc.Close()
 			s.videoEnc = nil
@@ -2189,13 +2278,16 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 			OpenH264FallbackEnabled: s.videoPolicy.OpenH264FallbackEnabled,
 		})
 		if err != nil {
-			s.videoEncFailed = true
+			s.videoEncFailed.Store(true)
 			s.videoEncMu.Unlock()
 			log.Printf("[remote-session-screen] videoenc indisponível (%s), usando Dirty-Rect WebP/JPEG: %v\n", targetCodec, err)
 			return nil, false, false
 		}
 		enc = created
 		s.videoEnc = enc
+		// Uma falha transitória de encoder não pode desligar o vídeo para o resto
+		// da sessão: o analista confirmou que videoEncFailed nunca era resetado.
+		s.videoEncFailed.Store(false)
 		s.videoEncW = ew
 		s.videoEncH = eh
 		s.videoEncCodec = targetCodec
@@ -2212,38 +2304,64 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 		}
 		log.Printf("[remote-session-screen] videoenc ativo: codec=%s backend=%s hw=%v %dx%d bitrate=%dkbps\n",
 			enc.Codec(), enc.Name(), enc.IsHardware(), ew, eh, bitrateKbps)
+		// Divergência EXPLÍCITA com o codec pedido pelo operador: o pipeline de
+		// frames (WebP/JPEG) continua sendo o fallback e o codec pedido volta a
+		// valer quando o vídeo é suspenso. Antes o log dizia "codec=webp" no
+		// start e o operador não tinha como saber que a tela saía em H.264.
+		log.Printf("[remote-session-screen] caminho de vídeo ativo; codec de frames reservado=%q (sessionId=%s)\n",
+			s.codecSel.preferredCodec, s.sessionID)
 	}
 	ptsStart := s.videoEncStart
 	s.videoEncMu.Unlock()
 
-	if s.forceKeyFrame.Swap(false) {
+	if s.videoDisabled.Load() {
+		// Suspensão chegou no meio do caminho: não mandar este quadro pelo track.
+		return nil, false, false
+	}
+
+	if s.forceVideoIDR.Swap(false) {
 		enc.ForceKeyframe()
 	}
 
 	pts := time.Since(ptsStart)
 	sample, err := enc.EncodeBGRA(frame.Data, frame.Stride, pts)
+	if err == nil && sample != nil && sample.IsKeyframe {
+		s.videoIDRs.Add(1)
+	}
 	if err != nil {
 		log.Printf("[remote-session-screen] erro EncodeBGRA (%s), fallback para tiles: %v\n", enc.Name(), err)
 		s.videoEncMu.Lock()
-		if s.videoEnc == enc {
+		current := s.videoEnc == enc
+		if current {
 			_ = enc.Close()
 			s.videoEnc = nil
 		}
-		s.videoEncFailed = true
+		if current {
+			// Só marca falha quando este ainda é o encoder ATIVO. Se SuspendVideo
+			// já fechou o encoder enquanto esta amostra estava em voo, o erro é
+			// esperado — marcar falha aqui deixaria o video_resume bloqueado pelo
+			// gate (!videoEncFailed) para sempre.
+			s.videoEncFailed.Store(true)
+		}
 		s.videoEncMu.Unlock()
 		// Não devolve frame ao pool aqui: caller cairá no pipeline JPEG/WebP e devolverá após encode.
 		return nil, false, false
 	}
 	if sample == nil || len(sample.Data) == 0 {
-		if pooled {
-			screen.PutPooledFrame(frame)
-		}
-		return nil, true, true
+		// Frame descartado pelo encoder (FRAME_SKIP do OpenH264 com
+		// bEnableFrameSkip, ou warm-up do MFT). ANTES isto era reportado como
+		// "enviado" e o frame voltava ao pool: nada chegava ao viewer, nenhum
+		// fallback rodava e o log não dizia nada. Agora conta como skip e devolve
+		// ok=false para o frame seguir no pipeline WebP/JPEG — por isso ele NÃO
+		// é devolvido ao pool aqui (o caller ainda vai usá-lo).
+		s.videoSkips.Add(1)
+		return nil, false, false
 	}
 
 	if rtpMime != "" && s.webrtcSendVideo != nil {
 		s.activeVideoPath.Store("webrtc-rtp")
 		if s.webrtcSendVideo(enc.Codec(), sample.Data, sample.Duration) {
+			s.noteVideoRTPSent(sample.Data)
 			if pooled {
 				screen.PutPooledFrame(frame)
 			}

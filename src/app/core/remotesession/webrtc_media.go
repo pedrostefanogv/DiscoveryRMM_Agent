@@ -6,6 +6,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -71,6 +72,30 @@ const (
 	WebRtcChannelProcesses = "processes"
 )
 
+// boundVideoTrack embrulha o TrackLocalStaticSample para saber se o pion JÁ
+// ligou (Bind) o track. Entregar amostra ANTES do bind devolve nil — sucesso
+// sem um único pacote sair do processo — e era exatamente isso que fazia o
+// agent contar 282 frames "enviados" enquanto a tela do operador não recebia
+// nada. Com o bind explícito aqui, o enviar passa a poder FALHAR e o pipeline
+// cai para o caminho de frames em vez de mentir sucesso.
+type boundVideoTrack struct {
+	*webrtc.TrackLocalStaticSample
+	bound       atomic.Bool
+	payloadType atomic.Uint32
+}
+
+func (t *boundVideoTrack) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
+	params, err := t.TrackLocalStaticSample.Bind(ctx)
+	if err != nil {
+		return params, err
+	}
+	t.payloadType.Store(uint32(params.PayloadType))
+	t.bound.Store(true)
+	return params, nil
+}
+
+func (t *boundVideoTrack) isBound() bool { return t != nil && t.bound.Load() }
+
 // WebRtcMediaStack é o peer connection vivo de uma sessão.
 //
 // Uma instância por sessão. O mutex serializa a negociação — duas ofertas
@@ -83,7 +108,7 @@ type WebRtcMediaStack struct {
 	mu                  sync.Mutex
 	peerConn            *webrtc.PeerConnection
 	channels            map[string]*webrtc.DataChannel
-	videoTrack          *webrtc.TrackLocalStaticSample
+	videoTrack          *boundVideoTrack
 	negotiatedVideoMime string
 	closed              bool
 	closeCh             chan struct{}
@@ -111,6 +136,9 @@ type WebRtcMediaStack struct {
 	// Callbacks do stream de vídeo RTP (RTCP PLI/FIR e REMB).
 	onKeyframeRequest func()
 	onBitrateEstimate func(kbps int)
+	// onVideoRR é a prova de RECEBIMENTO: o browser só manda RTCP Receiver
+	// Report se estiver recebendo os pacotes do track.
+	onVideoRR func()
 }
 
 // SetOnMediaOpen registra callback disparado quando o canal "media" abre.
@@ -395,17 +423,21 @@ func (s *WebRtcMediaStack) Negociate(offerSDP string) (string, error) {
 
 	// Se a oferta do viewer inclui m=video e a política permite vídeo RTP,
 	// anexamos um TrackLocalStaticSample antes de SetRemoteDescription/CreateAnswer.
-	var videoTrack *webrtc.TrackLocalStaticSample
+	var videoTrack *boundVideoTrack
 	var negotiatedMime string
 	if strings.Contains(offerSDP, "m=video ") && !strings.EqualFold(s.policy.VideoCodecMode, "tiles") {
 		negotiatedMime = selectOfferedVideoMime(offerSDP, s.policy.VideoCodecMode, videoenc.ProbeCapabilities(), s.policy.OpenH264FallbackEnabled)
 	}
 	if negotiatedMime != "" {
-		vt, vtErr := webrtc.NewTrackLocalStaticSample(
+		st, vtErr := webrtc.NewTrackLocalStaticSample(
 			webrtc.RTPCodecCapability{MimeType: negotiatedMime, ClockRate: 90000},
 			"screen",
 			"discovery-screen-"+s.sessionID,
 		)
+		var vt *boundVideoTrack
+		if vtErr == nil {
+			vt = &boundVideoTrack{TrackLocalStaticSample: st}
+		}
 		if vtErr != nil {
 			log.Printf("[remote-session-webrtc] falha ao criar track de vídeo (%s): session=%s err=%v\n",
 				negotiatedMime, s.sessionID, vtErr)
@@ -520,6 +552,15 @@ func (s *WebRtcMediaStack) readVideoRTCP(sender *webrtc.RTPSender, closeCh <-cha
 				if cb != nil {
 					cb()
 				}
+			case *rtcp.ReceiverReport, *rtcp.SenderReport:
+				// Receiver Report: o browser está RECEBENDO os pacotes deste track.
+				// É a prova que faltava para distinguir "enviei" de "chegou".
+				s.mu.Lock()
+				rrCb := s.onVideoRR
+				s.mu.Unlock()
+				if rrCb != nil {
+					rrCb()
+				}
 			case *rtcp.ReceiverEstimatedMaximumBitrate:
 				kbps := int(p.Bitrate / 1000)
 				if kbps > 0 {
@@ -542,7 +583,30 @@ func (s *WebRtcMediaStack) HasVideoTrack() bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.closed && s.videoTrack != nil
+	// NEGOCIADO não basta: sem bind o pion aceita a amostra e não envia nada.
+	return !s.closed && s.videoTrack != nil && s.videoTrack.isBound()
+}
+
+// VideoBound informa se o track RTP de vídeo já foi ligado (Bind) pelo pion.
+func (s *WebRtcMediaStack) VideoBound() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	vt := s.videoTrack
+	s.mu.Unlock()
+	return vt != nil && vt.isBound()
+}
+
+// SetOnVideoRR registra o callback de RTCP Receiver Report: a prova de que o
+// viewer está RECEBENDO o track de vídeo.
+func (s *WebRtcMediaStack) SetOnVideoRR(fn func()) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onVideoRR = fn
+	s.mu.Unlock()
 }
 
 // NegotiatedVideoCodec retorna o MIME type do track de vídeo negociado (ex.: "video/H264").
@@ -566,6 +630,11 @@ func (s *WebRtcMediaStack) WriteVideoSample(sample media.Sample) error {
 	s.mu.Unlock()
 	if closed || vt == nil {
 		return fmt.Errorf("track de vídeo não disponível")
+	}
+	// Sem bind o pion devolve nil sem enviar NADA. Transformar isso em erro é o
+	// que faz o pipeline voltar ao caminho de frames em vez de reportar sucesso.
+	if !vt.isBound() {
+		return fmt.Errorf("track de vídeo ainda não ligado (sem bind)")
 	}
 	return vt.WriteSample(sample)
 }

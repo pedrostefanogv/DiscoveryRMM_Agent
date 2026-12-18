@@ -22,11 +22,13 @@ func init() {
 }
 
 type openH264Encoder struct {
-	mu           sync.Mutex
-	ctx          *C.DiscOpenH264
-	fps          int
-	forceKeyNext atomic.Bool
-	closed       bool
+	mu             sync.Mutex
+	ctx            *C.DiscOpenH264
+	fps            int
+	forceKeyNext   atomic.Bool
+	framesSinceKey int  // frames enviados desde o ultimo IDR
+	encodedOnce    bool // ja houve algum frame codificado?
+	closed         bool
 }
 
 func newOpenH264Encoder(cfg Config) (VideoEncoder, error) {
@@ -68,6 +70,34 @@ func (e *openH264Encoder) ForceKeyframe() {
 	e.forceKeyNext.Store(true)
 }
 
+// gopFrames retorna o periodo de IDR em frames (~2 segundos).
+func (e *openH264Encoder) gopFrames() int { return max(1, 2*e.fps) }
+
+// beginFrameForceIDR decide se o frame atual deve ser IDR: (a) primeiro frame,
+// (b) pedido explicito do viewer (prioridade, zera o contador) ou (c) contador
+// de frames sem keyframe atingindo o GOP.
+func (e *openH264Encoder) beginFrameForceIDR() int {
+	if e.forceKeyNext.Swap(false) {
+		e.framesSinceKey = 0
+		return 1
+	}
+	if !e.encodedOnce || e.framesSinceKey >= e.gopFrames() {
+		return 1
+	}
+	return 0
+}
+
+// finishFrame atualiza o contador: keyframe emitido zera, frame nao-keyframe
+// incrementa.
+func (e *openH264Encoder) finishFrame(isKeyframe bool) {
+	e.encodedOnce = true
+	if isKeyframe {
+		e.framesSinceKey = 0
+		return
+	}
+	e.framesSinceKey++
+}
+
 func (e *openH264Encoder) SetBitrate(kbps int) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -90,10 +120,12 @@ func (e *openH264Encoder) EncodeBGRA(bgra []byte, stride int, pts time.Duration)
 		return nil, fmt.Errorf("buffer BGRA vazio")
 	}
 
-	fk := C.int(0)
-	if e.forceKeyNext.Swap(false) {
-		fk = 1
-	}
+	// Um unico IDR por sessao e insuficiente: se o decoder perde esse IDR
+	// (viewer conecta depois, perda de pacotes) ele nunca ressincroniza e o
+	// stream congela em 0 FPS para sempre. Por isso: primeiro frame sempre
+	// IDR, pedido explicito do viewer com prioridade, e IDR forcado a cada
+	// GOP (~2s) contando os frames desde o ultimo keyframe emitido.
+	fk := C.int(e.beginFrameForceIDR())
 
 	var outPtr *C.uint8_t
 	var outLen C.int
@@ -111,6 +143,7 @@ func (e *openH264Encoder) EncodeBGRA(bgra []byte, stride int, pts time.Duration)
 	if rc != 0 {
 		return nil, fmt.Errorf("oh264_encode_bgra falhou: %d", int(rc))
 	}
+	e.finishFrame(outKey != 0)
 	if outLen <= 0 || outPtr == nil {
 		return nil, nil
 	}

@@ -11,6 +11,7 @@ import "C"
 
 import (
 	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,6 +52,10 @@ type mfHWEncoder struct {
 	fps          int
 	forceKeyNext atomic.Bool
 	closed       bool
+	// flags de log unico dos diagnosticos Annex-B / sequence header
+	seqHeaderLogged bool
+	nonAnnexBWarned bool
+	prependLogged   bool
 }
 
 func newMFHWEncoder(cfg Config) (VideoEncoder, error) {
@@ -94,6 +99,35 @@ func (e *mfHWEncoder) IsHardware() bool { return true }
 
 func (e *mfHWEncoder) ForceKeyframe() {
 	e.forceKeyNext.Store(true)
+}
+
+// logSampleDiag expoe no log o resultado da validacao feita no C: sequence
+// header capturado, sample nao-Annex-B (config errada do MFT) e prefixacao do
+// sequence header num IDR sem SPS/PPS in-band.
+func (e *mfHWEncoder) logSampleDiag() {
+	if e.handle == nil {
+		return
+	}
+	var diag C.MFHWLastSampleInfo
+	C.mf_hw_last_sample_info(e.handle, &diag)
+	if diag.valid == 0 {
+		return
+	}
+	if diag.seq_header_len > 0 && !e.seqHeaderLogged {
+		e.seqHeaderLogged = true
+		log.Printf("videoenc/mf-hw(%s): MF_MT_MPEG_SEQUENCE_HEADER capturado (%d bytes)", e.name, int(diag.seq_header_len))
+	}
+	if diag.is_annexb == 0 {
+		if !e.nonAnnexBWarned {
+			e.nonAnnexBWarned = true
+			log.Printf("videoenc/mf-hw(%s): %s", e.name, C.GoString(&diag.msg[0]))
+		}
+		return
+	}
+	if diag.prepended_seq_header != 0 && !e.prependLogged {
+		e.prependLogged = true
+		log.Printf("videoenc/mf-hw(%s): sequence header prefixado em IDR sem SPS/PPS in-band", e.name)
+	}
 }
 
 func (e *mfHWEncoder) SetBitrate(kbps int) error {
@@ -140,6 +174,7 @@ func (e *mfHWEncoder) EncodeBGRA(bgra []byte, stride int, pts time.Duration) (*E
 	if rc != 0 {
 		return nil, fmt.Errorf("mf_hw_encode_bgra falhou: %d", int(rc))
 	}
+	e.logSampleDiag()
 	if outLen <= 0 || outPtr == nil {
 		return nil, nil
 	}
@@ -182,6 +217,7 @@ func (e *mfHWEncoder) EncodeD3D11Texture(texPtr uintptr, pts time.Duration) (*En
 	if rc != 0 {
 		return nil, fmt.Errorf("mf_hw_encode_d3d11_tex falhou: %d", int(rc))
 	}
+	e.logSampleDiag()
 	if outLen <= 0 || outPtr == nil {
 		return nil, nil
 	}
