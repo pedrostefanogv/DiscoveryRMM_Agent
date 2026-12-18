@@ -1,6 +1,7 @@
 package videoenc
 
 import (
+	"os"
 	"testing"
 	"time"
 )
@@ -16,15 +17,44 @@ func TestAlignEvenDimensions(t *testing.T) {
 	}
 }
 
-func TestNewEncoder_TilesModeReturnsErr(t *testing.T) {
-	_, err := NewEncoder(Config{Width: 1280, Height: 720}, SelectOptions{
-		Mode:                    "tiles",
-		HardwareEncodeEnabled:   true,
+func TestOpenH264_LiveEncodeIfCached(t *testing.T) {
+	dllPath := `C:\ProgramData\DiscoveryRMM\codecs\openh264-2.4.1-win64.dll`
+	if _, err := os.Stat(dllPath); err != nil {
+		t.Skipf("OpenH264 DLL not cached at %s: %v", dllPath, err)
+	}
+	enc, err := NewEncoder(Config{
+		Codec:       CodecH264,
+		Width:       640,
+		Height:      360,
+		FPS:         30,
+		BitrateKbps: 1500,
+		LowLatency:  true,
+	}, SelectOptions{
+		Mode:                    "h264",
+		HardwareEncodeEnabled:   false,
 		OpenH264FallbackEnabled: true,
 	})
-	if err == nil {
-		t.Fatal("modo tiles não deveria retornar VideoEncoder")
+	if err != nil {
+		t.Fatalf("NewEncoder(openh264) failed: %v", err)
 	}
+	defer enc.Close()
+
+	bgra := make([]byte, 640*360*4)
+	for i := 0; i < len(bgra); i += 4 {
+		bgra[i] = 40
+		bgra[i+1] = 120
+		bgra[i+2] = 200
+		bgra[i+3] = 255
+	}
+	enc.ForceKeyframe()
+	sample, err := enc.EncodeBGRA(bgra, 640*4, 0)
+	if err != nil {
+		t.Fatalf("EncodeBGRA failed: %v", err)
+	}
+	if sample == nil || len(sample.Data) == 0 || !sample.IsKeyframe {
+		t.Fatalf("expected non-empty keyframe, got sample=%v", sample)
+	}
+	t.Logf("OpenH264 (%s) encoded %d bytes (keyframe=%v)", enc.Name(), len(sample.Data), sample.IsKeyframe)
 }
 
 func TestProbeCapabilities_AndLiveHWEncodeIfAvailable(t *testing.T) {

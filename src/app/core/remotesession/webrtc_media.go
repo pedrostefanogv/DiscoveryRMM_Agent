@@ -12,6 +12,8 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
+
+	"discovery/app/core/screen/videoenc"
 )
 
 // Stack de mídia WebRTC (pion).
@@ -327,28 +329,29 @@ func newMediaEngineAndInterceptors(policy WebRtcPolicy) (*webrtc.MediaEngine, *i
 	return me, ir, nil
 }
 
-func selectOfferedVideoMime(offerSDP string, mode string) string {
+func selectOfferedVideoMime(offerSDP string, mode string, caps videoenc.Capabilities, openH264Enabled bool) string {
 	if strings.EqualFold(mode, "tiles") || !strings.Contains(offerSDP, "m=video ") {
 		return ""
 	}
 	lower := strings.ToLower(offerSDP)
 	hasAV1 := strings.Contains(lower, "av1/90000")
 	hasH264 := strings.Contains(lower, "h264/90000")
+	canH264 := caps.H264HW || openH264Enabled
 
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "h264":
-		if hasH264 {
+		if hasH264 && canH264 {
 			return webrtc.MimeTypeH264
 		}
 	case "av1":
-		if hasAV1 {
+		if hasAV1 && caps.AV1HW {
 			return webrtc.MimeTypeAV1
 		}
 	default: // "auto"
-		if hasAV1 {
+		if hasAV1 && caps.AV1HW {
 			return webrtc.MimeTypeAV1
 		}
-		if hasH264 {
+		if hasH264 && canH264 {
 			return webrtc.MimeTypeH264
 		}
 	}
@@ -393,7 +396,10 @@ func (s *WebRtcMediaStack) Negociate(offerSDP string) (string, error) {
 	// Se a oferta do viewer inclui m=video e a política permite vídeo RTP,
 	// anexamos um TrackLocalStaticSample antes de SetRemoteDescription/CreateAnswer.
 	var videoTrack *webrtc.TrackLocalStaticSample
-	negotiatedMime := selectOfferedVideoMime(offerSDP, s.policy.VideoCodecMode)
+	var negotiatedMime string
+	if strings.Contains(offerSDP, "m=video ") && !strings.EqualFold(s.policy.VideoCodecMode, "tiles") {
+		negotiatedMime = selectOfferedVideoMime(offerSDP, s.policy.VideoCodecMode, videoenc.ProbeCapabilities(), s.policy.OpenH264FallbackEnabled)
+	}
 	if negotiatedMime != "" {
 		vt, vtErr := webrtc.NewTrackLocalStaticSample(
 			webrtc.RTPCodecCapability{MimeType: negotiatedMime, ClockRate: 90000},

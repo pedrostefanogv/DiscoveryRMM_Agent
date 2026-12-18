@@ -49,14 +49,15 @@ typedef struct {
 } DiscSSourcePicture;
 
 typedef struct {
-    int iLayer;
-    int iNalCount;
-    int* pNalLengthInByte;
-    unsigned char* pBsBuf;
-    unsigned char uiLayerType;
-    unsigned char uiSpatialId;
     unsigned char uiTemporalId;
-    unsigned char uiPriorityId;
+    unsigned char uiSpatialId;
+    unsigned char uiQualityId;
+    int           eFrameType;
+    unsigned char uiLayerType;
+    int           iSubSeqId;
+    int           iNalCount;
+    int*          pNalLengthInByte;
+    unsigned char* pBsBuf;
 } DiscSLayerBSInfo;
 
 typedef struct {
@@ -68,9 +69,9 @@ typedef struct {
 } DiscSFrameBSInfo;
 
 // ISVCEncoder C++ vtable layout (OpenH264 2.x).
+// Note: ISVCEncoder has no virtual destructor at slot 0; Initialize is slot 0.
 typedef struct DiscISVCEncoder DiscISVCEncoder;
 typedef struct {
-    void* (*Destructor)(DiscISVCEncoder* This); // slot 0 (virtual ~ISVCEncoder)
     int (__stdcall *Initialize)(DiscISVCEncoder* This, const DiscSEncParamBase* pParam);
     int (__stdcall *InitializeExt)(DiscISVCEncoder* This, const void* pParam);
     int (__stdcall *GetDefaultParams)(DiscISVCEncoder* This, void* pParam);

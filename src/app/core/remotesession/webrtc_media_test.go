@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/pion/webrtc/v4"
+
+	"discovery/app/core/screen/videoenc"
 )
 
 // Estes testes exercitam a NEGOCIAÇÃO REAL com pion — a prova de que o ponto
@@ -537,11 +539,12 @@ func TestLimitesDeEnvio_GuardNaoExcedeOTetoSctpAnunciado(t *testing.T) {
 
 func TestNegotiate_WithVideoTrackAndPlayoutDelay(t *testing.T) {
 	policy := WebRtcPolicy{
-		Enabled:           true,
-		FallbackToNats:    true,
-		VideoCodecMode:    "h264",
-		PlayoutDelayMaxMs: 0,
-		IceServers:        []IceServer{{Urls: []string{"stun:stun.l.google.com:19302"}}},
+		Enabled:                 true,
+		FallbackToNats:          true,
+		VideoCodecMode:          "h264",
+		OpenH264FallbackEnabled: true,
+		PlayoutDelayMaxMs:       0,
+		IceServers:              []IceServer{{Urls: []string{"stun:stun.l.google.com:19302"}}},
 	}
 
 	stack := NewWebRtcMediaStack("sess-vid-1", policy, nil, nil, nil, nil, nil)
@@ -597,5 +600,22 @@ func TestNegotiate_WithVideoTrackAndPlayoutDelay(t *testing.T) {
 	}
 	if !strings.Contains(answer, PlayoutDelayExtensionURI) {
 		t.Fatalf("resposta SDP deveria negociar extensão playout-delay")
+	}
+}
+
+func TestSelectOfferedVideoMime(t *testing.T) {
+	offer := "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 98\r\na=rtpmap:96 AV1/90000\r\na=rtpmap:98 H264/90000\r\n"
+
+	if got := selectOfferedVideoMime(offer, "auto", videoenc.Capabilities{AV1HW: false, H264HW: false}, true); got != webrtc.MimeTypeH264 {
+		t.Fatalf("auto sem AV1HW mas com OpenH264 deveria escolher H264, obteve %q", got)
+	}
+	if got := selectOfferedVideoMime(offer, "auto", videoenc.Capabilities{AV1HW: false, H264HW: false}, false); got != "" {
+		t.Fatalf("auto sem HW e sem OpenH264 deveria retornar vazio, obteve %q", got)
+	}
+	if got := selectOfferedVideoMime(offer, "auto", videoenc.Capabilities{AV1HW: true, H264HW: true}, true); got != webrtc.MimeTypeAV1 {
+		t.Fatalf("auto com AV1HW deveria escolher AV1, obteve %q", got)
+	}
+	if got := selectOfferedVideoMime(offer, "tiles", videoenc.Capabilities{AV1HW: true, H264HW: true}, true); got != "" {
+		t.Fatalf("tiles deveria retornar vazio, obteve %q", got)
 	}
 }

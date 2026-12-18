@@ -19,6 +19,7 @@ static const GUID DISC_MFVideoFormat_AV1  = {0x31305641, 0x0000, 0x0010, {0x80, 
 static const GUID DISC_MFVideoFormat_NV12 = {0x3231564E, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID DISC_MFT_CATEGORY_VIDEO_ENCODER = {0xf79eac7d, 0xe545, 0x4387, {0xbd, 0xee, 0xd6, 0x47, 0xd7, 0xbd, 0xe4, 0x2a}};
 static const GUID DISC_MFT_FRIENDLY_NAME_Attribute = {0x314ffbae, 0x5b41, 0x4c95, {0x9c, 0x19, 0x4e, 0x7d, 0x58, 0x6f, 0xac, 0xe3}};
+static const GUID DISC_MF_TRANSFORM_ASYNC = {0xf81a699a, 0x649a, 0x497d, {0x8f, 0x73, 0x29, 0xf7, 0xfe, 0xd5, 0xad, 0x5a}};
 static const GUID DISC_MF_TRANSFORM_ASYNC_UNLOCK = {0xe5666d6b, 0x3422, 0x4eb6, {0xa4, 0x21, 0xda, 0x7d, 0xb1, 0xf8, 0xe2, 0x07}};
 static const GUID DISC_MF_SA_D3D11_AWARE = {0x206b4fc8, 0xfcf9, 0x4c51, {0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0}};
 
@@ -34,9 +35,13 @@ static const IID DISC_IID_ID3D11VideoDevice = {0x10EC4D5B, 0x975A, 0x4689, {0xB9
 static const IID DISC_IID_ID3D11VideoContext = {0x61F21C45, 0x3C0E, 0x4a74, {0x9C, 0xEA, 0x67, 0x10, 0x0D, 0x9A, 0xD5, 0xE4}};
 static const IID DISC_IID_ID3D10Multithread = {0x9B7E4E00, 0x342C, 0x4106, {0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0}};
 static const IID DISC_IID_ID3D11Texture2D = {0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
+static const IID DISC_IID_IMFMediaEventGenerator = {0x2cd0bd52, 0xbcd5, 0x4b89, {0xb6, 0x2c, 0xea, 0xdc, 0x0c, 0x03, 0x1e, 0x7d}};
 
+#define DISC_MFT_ENUM_FLAG_ASYNCMFT 0x00000002
 #define DISC_MFT_ENUM_FLAG_HARDWARE 0x00000008
 #define DISC_MFT_ENUM_FLAG_SORTANDFILTER 0x00000040
+#define DISC_METransformNeedInput 602
+#define DISC_METransformHaveOutput 603
 #define DISC_eAVEncCommonRateControlMode_CBR 0
 #define DISC_eAVEncH264VProfile_Base 66
 
@@ -46,10 +51,12 @@ struct MFHWEncoder {
     int height;
     int fps;
     int bitrate_kbps;
-    int com_init;
     int mf_started;
 
     IMFTransform* mft;
+    IMFMediaEventGenerator* event_gen;
+    int is_async;
+    int need_input_ready;
     DiscICodecAPI* codec_api;
     IMFDXGIDeviceManager* dev_mgr;
 
@@ -105,21 +112,41 @@ static void classify_mft_vendor(IMFActivate* act, char* out_vendor, int cap, cha
     if (out_backend && bcap > 0) snprintf(out_backend, (size_t)bcap, "%s", backend);
 }
 
+static volatile LONG g_mf_init_state = 0; // 0=uninit, 1=initing, 2=ready
+
+static HRESULT ensure_mf_started(void) {
+    for (;;) {
+        LONG st = InterlockedCompareExchange(&g_mf_init_state, 1, 0);
+        if (st == 2) return S_OK;
+        if (st == 0) {
+            HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+            if (SUCCEEDED(hr)) {
+                InterlockedExchange(&g_mf_init_state, 2);
+                return S_OK;
+            }
+            InterlockedExchange(&g_mf_init_state, 0);
+            return hr;
+        }
+        Sleep(1);
+    }
+}
+
 void mf_hw_probe(MFHWCapabilities* out_caps) {
     if (!out_caps) return;
     memset(out_caps, 0, sizeof(*out_caps));
 
     HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    HRESULT hr_mf = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    HRESULT hr_mf = ensure_mf_started();
     if (FAILED(hr_mf)) {
-        if (SUCCEEDED(hr_com)) CoUninitialize();
+        if (hr_com == S_OK) CoUninitialize();
         return;
     }
 
     MFT_REGISTER_TYPE_INFO out_h264 = {DISC_MFMediaType_Video, DISC_MFVideoFormat_H264};
     IMFActivate** acts = NULL;
     UINT32 count = 0;
-    if (SUCCEEDED(MFTEnumEx(DISC_MFT_CATEGORY_VIDEO_ENCODER, DISC_MFT_ENUM_FLAG_HARDWARE | DISC_MFT_ENUM_FLAG_SORTANDFILTER, NULL, &out_h264, &acts, &count)) && count > 0) {
+    const UINT32 enum_flags = DISC_MFT_ENUM_FLAG_HARDWARE | DISC_MFT_ENUM_FLAG_ASYNCMFT | DISC_MFT_ENUM_FLAG_SORTANDFILTER;
+    if (SUCCEEDED(MFTEnumEx(DISC_MFT_CATEGORY_VIDEO_ENCODER, enum_flags, NULL, &out_h264, &acts, &count)) && count > 0) {
         out_caps->has_h264_hw = 1;
         classify_mft_vendor(acts[0], out_caps->vendor, sizeof(out_caps->vendor), out_caps->backend_name, sizeof(out_caps->backend_name));
         for (UINT32 i = 0; i < count; i++) IMFActivate_Release(acts[i]);
@@ -129,7 +156,7 @@ void mf_hw_probe(MFHWCapabilities* out_caps) {
     MFT_REGISTER_TYPE_INFO out_av1 = {DISC_MFMediaType_Video, DISC_MFVideoFormat_AV1};
     acts = NULL;
     count = 0;
-    if (SUCCEEDED(MFTEnumEx(DISC_MFT_CATEGORY_VIDEO_ENCODER, DISC_MFT_ENUM_FLAG_HARDWARE | DISC_MFT_ENUM_FLAG_SORTANDFILTER, NULL, &out_av1, &acts, &count)) && count > 0) {
+    if (SUCCEEDED(MFTEnumEx(DISC_MFT_CATEGORY_VIDEO_ENCODER, enum_flags, NULL, &out_av1, &acts, &count)) && count > 0) {
         out_caps->has_av1_hw = 1;
         if (!out_caps->has_h264_hw) {
             classify_mft_vendor(acts[0], out_caps->vendor, sizeof(out_caps->vendor), out_caps->backend_name, sizeof(out_caps->backend_name));
@@ -138,8 +165,7 @@ void mf_hw_probe(MFHWCapabilities* out_caps) {
         CoTaskMemFree(acts);
     }
 
-    MFShutdown();
-    if (SUCCEEDED(hr_com)) CoUninitialize();
+    if (hr_com == S_OK) CoUninitialize();
 }
 
 static HRESULT init_video_processor(MFHWEncoder* enc) {
@@ -232,10 +258,9 @@ MFHWEncoder* mf_hw_create(
     enc->fps = fps > 0 ? fps : 30;
     enc->bitrate_kbps = bitrate_kbps > 0 ? bitrate_kbps : 4000;
 
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (SUCCEEDED(hr)) enc->com_init = 1;
+    (void)CoInitializeEx(NULL, COINIT_MULTITHREADED);
 
-    hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    HRESULT hr = ensure_mf_started();
     if (FAILED(hr)) {
         set_err(out_err, out_err_cap, "MFStartup failed", hr);
         mf_hw_destroy(enc);
@@ -291,7 +316,8 @@ MFHWEncoder* mf_hw_create(
     MFT_REGISTER_TYPE_INFO out_info = {DISC_MFMediaType_Video, target_sub};
     IMFActivate** acts = NULL;
     UINT32 count = 0;
-    hr = MFTEnumEx(DISC_MFT_CATEGORY_VIDEO_ENCODER, DISC_MFT_ENUM_FLAG_HARDWARE | DISC_MFT_ENUM_FLAG_SORTANDFILTER, NULL, &out_info, &acts, &count);
+    const UINT32 enum_flags = DISC_MFT_ENUM_FLAG_HARDWARE | DISC_MFT_ENUM_FLAG_ASYNCMFT | DISC_MFT_ENUM_FLAG_SORTANDFILTER;
+    hr = MFTEnumEx(DISC_MFT_CATEGORY_VIDEO_ENCODER, enum_flags, NULL, &out_info, &acts, &count);
     if (FAILED(hr) || count == 0) {
         set_err(out_err, out_err_cap, "no hardware MFT encoder found", FAILED(hr) ? hr : E_FAIL);
         if (acts) CoTaskMemFree(acts);
@@ -307,8 +333,13 @@ MFHWEncoder* mf_hw_create(
 
         classify_mft_vendor(acts[i], NULL, 0, out_name, out_name_cap);
 
+        int cand_async = 0;
         IMFAttributes* attrs = NULL;
         if (SUCCEEDED(IMFTransform_GetAttributes(cand, &attrs)) && attrs) {
+            UINT32 async_val = 0;
+            if (SUCCEEDED(IMFAttributes_GetUINT32(attrs, &DISC_MF_TRANSFORM_ASYNC, &async_val)) && async_val != 0) {
+                cand_async = 1;
+            }
             IMFAttributes_SetUINT32(attrs, &DISC_MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
             IMFAttributes_Release(attrs);
         }
@@ -317,16 +348,17 @@ MFHWEncoder* mf_hw_create(
         enc->use_d3d_manager = SUCCEEDED(hr) ? 1 : 0;
 
         IMFMediaType* out_type = NULL;
-        if (FAILED(IMFTransform_GetOutputAvailableType(cand, 0, 0, &out_type)) || !out_type) {
-            MFCreateMediaType(&out_type);
-            IMFMediaType_SetGUID(out_type, &DISC_MF_MT_MAJOR_TYPE, &DISC_MFMediaType_Video);
-            IMFMediaType_SetGUID(out_type, &DISC_MF_MT_SUBTYPE, &target_sub);
-        }
+        MFCreateMediaType(&out_type);
+        IMFMediaType_SetGUID(out_type, &DISC_MF_MT_MAJOR_TYPE, &DISC_MFMediaType_Video);
+        IMFMediaType_SetGUID(out_type, &DISC_MF_MT_SUBTYPE, &target_sub);
         IMFMediaType_SetUINT32(out_type, &DISC_MF_MT_AVG_BITRATE, (UINT32)(enc->bitrate_kbps * 1000));
         IMFMediaType_SetUINT32(out_type, &DISC_MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         IMFMediaType_SetUINT64(out_type, &DISC_MF_MT_FRAME_SIZE, pack_u32_pair((UINT32)enc->width, (UINT32)enc->height));
         IMFMediaType_SetUINT64(out_type, &DISC_MF_MT_FRAME_RATE, pack_u32_pair((UINT32)enc->fps, 1));
         IMFMediaType_SetUINT64(out_type, &DISC_MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1));
+        if (codec_id == 1) {
+            IMFMediaType_SetUINT32(out_type, &DISC_MF_MT_MPEG2_PROFILE, DISC_eAVEncH264VProfile_Base);
+        }
 
         IMFMediaType* in_type = NULL;
         MFCreateMediaType(&in_type);
@@ -355,6 +387,10 @@ MFHWEncoder* mf_hw_create(
 
         if (SUCCEEDED(hr)) {
             enc->mft = cand;
+            enc->is_async = cand_async;
+            if (cand_async) {
+                IMFTransform_QueryInterface(cand, &DISC_IID_IMFMediaEventGenerator, (void**)&enc->event_gen);
+            }
             mft_ready = 1;
             break;
         }
@@ -443,9 +479,54 @@ static int encode_nv12_surface(
     IMFSample_SetSampleTime(sample, pts_100ns);
     IMFSample_SetSampleDuration(sample, 10000000LL / enc->fps);
 
+    if (enc->is_async && enc->event_gen && !enc->need_input_ready) {
+        for (int ev_try = 0; ev_try < 16; ev_try++) {
+            IMFMediaEvent* ev = NULL;
+            hr = IMFMediaEventGenerator_GetEvent(enc->event_gen, 0, &ev);
+            if (FAILED(hr) || !ev) break;
+            MediaEventType met = 0;
+            IMFMediaEvent_GetType(ev, &met);
+            IMFMediaEvent_Release(ev);
+            if (met == DISC_METransformNeedInput) {
+                enc->need_input_ready = 1;
+                break;
+            }
+        }
+    }
+
     hr = IMFTransform_ProcessInput(enc->mft, 0, sample, 0);
     IMFSample_Release(sample);
     if (FAILED(hr)) return -2;
+    enc->need_input_ready = 0;
+
+    if (enc->is_async && enc->event_gen) {
+        int have_output = 0;
+        for (int ev_try = 0; ev_try < 16; ev_try++) {
+            IMFMediaEvent* ev = NULL;
+            hr = IMFMediaEventGenerator_GetEvent(enc->event_gen, 0, &ev);
+            if (FAILED(hr) || !ev) break;
+            MediaEventType met = 0;
+            IMFMediaEvent_GetType(ev, &met);
+            IMFMediaEvent_Release(ev);
+            if (met == DISC_METransformHaveOutput) {
+                have_output = 1;
+                break;
+            }
+            if (met == DISC_METransformNeedInput) {
+                enc->need_input_ready = 1;
+                *out_data = NULL;
+                *out_len = 0;
+                *out_is_keyframe = 0;
+                return 0;
+            }
+        }
+        if (!have_output) {
+            *out_data = NULL;
+            *out_len = 0;
+            *out_is_keyframe = 0;
+            return 0;
+        }
+    }
 
     MFT_OUTPUT_STREAM_INFO osi;
     memset(&osi, 0, sizeof(osi));
@@ -584,6 +665,7 @@ void mf_hw_destroy(MFHWEncoder* enc) {
         IMFTransform_ProcessMessage(enc->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         IMFTransform_Release(enc->mft);
     }
+    if (enc->event_gen) IMFMediaEventGenerator_Release(enc->event_gen);
     if (enc->codec_api) DiscICodecAPI_Release(enc->codec_api);
     if (enc->nv12_out_view) ID3D11VideoProcessorOutputView_Release(enc->nv12_out_view);
     if (enc->nv12_cpu_staging) ID3D11Texture2D_Release(enc->nv12_cpu_staging);
@@ -597,7 +679,5 @@ void mf_hw_destroy(MFHWEncoder* enc) {
     if (enc->d3d_ctx) ID3D11DeviceContext_Release(enc->d3d_ctx);
     if (enc->d3d_dev) ID3D11Device_Release(enc->d3d_dev);
     if (enc->out_buf) free(enc->out_buf);
-    if (enc->mf_started) MFShutdown();
-    if (enc->com_init) CoUninitialize();
     free(enc);
 }
