@@ -103,6 +103,13 @@ func TestNegotiate_SemTurnComRelayOnlyRecusa(t *testing.T) {
 }
 
 func TestNegotiate_ComTurnAceitaRelayOnly(t *testing.T) {
+	// O TURN abaixo é de exemplo e NÃO resolve: a espera de ICE gathering iria
+	// até o teto (8 s) e o teste ficava lento e sujeito a falha de ambiente.
+	// Encurta só para esta prova — o que ela valida é a REGRA de validação.
+	prevTimeout := iceGatheringTimeout
+	iceGatheringTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { iceGatheringTimeout = prevTimeout })
+
 	// Com TURN configurado, relayOnly é válido — a recusa é específica da
 	// AUSÊNCIA de TURN, não do modo.
 	policy := WebRtcPolicy{

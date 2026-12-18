@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -183,9 +184,13 @@ static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps
     // e desligamos o skip de frames do RC.
     {
         int idr_interval = (fps > 0 ? fps : 30) * 2;
-        enc->lpVtbl->SetOption(enc, DISC_ENCODER_OPTION_IDR_INTERVAL, &idr_interval);
+        if (enc->lpVtbl->SetOption(enc, DISC_ENCODER_OPTION_IDR_INTERVAL, &idr_interval) != 0) {
+            fprintf(stderr, "[openh264] SetOption(IDR_INTERVAL=%d) falhou; IDR periodico pode nao ser aplicado\n", idr_interval);
+        }
         unsigned char frame_skip = 0;
-        enc->lpVtbl->SetOption(enc, DISC_ENCODER_OPTION_RC_FRAME_SKIP, &frame_skip);
+        if (enc->lpVtbl->SetOption(enc, DISC_ENCODER_OPTION_RC_FRAME_SKIP, &frame_skip) != 0) {
+            fprintf(stderr, "[openh264] SetOption(RC_FRAME_SKIP=0) falhou; RC pode pular frames\n");
+        }
     }
 
     DiscOpenH264* ctx = (DiscOpenH264*)calloc(1, sizeof(DiscOpenH264));

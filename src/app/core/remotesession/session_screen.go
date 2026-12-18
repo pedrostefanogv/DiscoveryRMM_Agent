@@ -2073,7 +2073,11 @@ func (s *SessionScreen) publishMetrics(width, height int, framesSent, framesSkip
 		// Telemetria honesta do caminho de vídeo RTP (2026-12-18): antes o log
 		// somava RTP e data channel em "tx webrtc" e contava frame descartado
 		// como enviado, o que escondeu um stream que não decodificava no browser.
-		"rtpBound":            s.videoBound(),
+		"rtpBound": s.videoBound(),
+		// rtpSamples é o número de AMOSTRAS de vídeo entregues ao track (não de
+		// pacotes RTP — o pion fragmenta cada amostra). Nome honesto; "rtpPackets"
+		// fica mantido só para viewers antigos.
+		"rtpSamples":          s.videoRTPSamples.Load(),
 		"rtpPackets":          s.videoRTPSamples.Load(),
 		"rtpBytes":            s.videoRTPBytes.Load(),
 		"videoSkips":          s.videoSkips.Load(),
@@ -2197,6 +2201,11 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 
 	pts := time.Since(ptsStart)
 	sample, err := enc.EncodeD3D11Texture(texPtr, pts)
+	if err == nil && sample != nil && sample.IsKeyframe {
+		// Mesma contagem do caminho BGRA: sem isto a métrica videoIdr subconta
+		// em host com encoder de hardware real (zero-copy).
+		s.videoIDRs.Add(1)
+	}
 	if err != nil {
 		log.Printf("[remote-session-screen] EncodeD3D11Texture (%s) falhou, voltando para EncodeBGRA: %v\n", enc.Name(), err)
 		return nil, false, false

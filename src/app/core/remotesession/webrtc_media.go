@@ -640,7 +640,12 @@ func (s *WebRtcMediaStack) WriteVideoSample(sample media.Sample) error {
 }
 
 // iceGatheringTimeout limita a espera pelos candidatos ICE.
-const iceGatheringTimeout = 8 * time.Second
+//
+// É `var` (não const) para os testes poderem encurtá-la: com um servidor TURN
+// inalcançável a espera é sempre o teto inteiro, o que deixava a suíte lenta e
+// sujeita a falha por ambiente — o mesmo padrão já usado em
+// virtualDesktopBounds/keyStuckTimeout.
+var iceGatheringTimeout = 8 * time.Second
 
 // Limites de envio via data channel.
 //

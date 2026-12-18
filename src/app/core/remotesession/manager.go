@@ -1485,6 +1485,12 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 				return false
 			}
 			if lastCallbacksStack != stack {
+				// Só limpa a prova quando estamos TROCANDO de stack/track: na
+				// primeira vez (nil → stack) não há prova velha a descartar, e um
+				// video_ready que tenha chegado antes do 1º sample seria apagado.
+				if lastCallbacksStack != nil {
+					screenSession.ResetVideoProof()
+				}
 				lastCallbacksStack = stack
 				stack.SetVideoCallbacks(screenSession.RequestKeyFrame, screenSession.SetVideoBitrate)
 				// RTCP Receiver Report do browser = prova de que ele está RECEBENDO

@@ -54,6 +54,17 @@ func (s *SessionScreen) NoteVideoReceived(source string) {
 	}
 }
 
+// ResetVideoProof esquece a prova de recebimento do track ANTERIOR. Chamado
+// quando a sessão troca de stack/track (renegociação): a prova do track velho
+// não pode manter o track NOVO ativo sem que ele tenha provado receber.
+func (s *SessionScreen) ResetVideoProof() {
+	if s == nil {
+		return
+	}
+	s.videoProofReceived.Store(false)
+	s.videoRPTSendStartUnixMs.Store(0)
+}
+
 // SuspendVideo desliga o caminho de vídeo desta sessão e devolve o pipeline ao
 // caminho de frames. Idempotente. Motivos típicos: pedido do viewer
 // (video_suspend) e watchdog de egresso sem prova de recebimento.
