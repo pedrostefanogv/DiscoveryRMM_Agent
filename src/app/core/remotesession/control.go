@@ -38,6 +38,9 @@ const (
 	// transport_info corrente. É idempotente e existe para fechar a corrida de
 	// "o agent publica o estado antes de o viewer estar escutando".
 	ControlTypeWebRtcReady = "webrtcReady"
+	// ControlTypeViewerCapabilities informa os decoders WebCodecs suportados
+	// pelo navegador (ex.: ["av1","h264"]) para habilitar vídeo HW via NATS.
+	ControlTypeViewerCapabilities = "viewer_capabilities"
 )
 
 // DecodeRemoteSessionControl decodifica um frame recebido no .control.
@@ -59,11 +62,22 @@ func DecodeRemoteSessionControl(data []byte) (sessioncontrol.Envelope, error) {
 	}
 
 	var legacy struct {
-		Action string `json:"action"`
+		Action        string   `json:"action"`
+		VideoDecoders []string `json:"videoDecoders"`
 	}
-	if jerr := json.Unmarshal(data, &legacy); jerr == nil &&
-		strings.EqualFold(strings.TrimSpace(legacy.Action), ControlTypeKeyframe) {
-		return sessioncontrol.NewEnvelope(sessioncontrol.RoleViewer, ControlTypeKeyframe, "", 0, nil), nil
+	if jerr := json.Unmarshal(data, &legacy); jerr == nil {
+		if strings.EqualFold(strings.TrimSpace(legacy.Action), ControlTypeKeyframe) {
+			return sessioncontrol.NewEnvelope(sessioncontrol.RoleViewer, ControlTypeKeyframe, "", 0, nil), nil
+		}
+		if strings.EqualFold(strings.TrimSpace(legacy.Action), ControlTypeViewerCapabilities) {
+			return sessioncontrol.NewEnvelope(
+				sessioncontrol.RoleViewer,
+				ControlTypeViewerCapabilities,
+				"",
+				0,
+				map[string]any{"videoDecoders": legacy.VideoDecoders},
+			), nil
+		}
 	}
 	return sessioncontrol.Envelope{}, err
 }

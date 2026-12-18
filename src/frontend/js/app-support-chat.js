@@ -54,7 +54,9 @@
     pending: [],
     policy: {
       enabled: true,
-      allowedContentTypes: ["image/jpeg", "image/png", "image/webp", "application/pdf"],
+      filterMode: "allowlist",
+      allowedContentTypes: ["image/jpeg", "image/png", "image/webp", "video/mp4", "video/webm", "application/pdf"],
+      blockedContentTypes: [],
       maxFileSizeBytes: 10 * 1024 * 1024
     },
     sending: false,
@@ -162,6 +164,11 @@
    */
   function applyFileInputAccept() {
     if (!els.fileInput) return;
+
+    if (state.policy && state.policy.filterMode === "denylist") {
+      els.fileInput.removeAttribute("accept");
+      return;
+    }
 
     var allowed = (state.policy && state.policy.allowedContentTypes) || [];
     if (!allowed.length) {
@@ -1518,11 +1525,19 @@
       return;
     }
 
-    var allowed = (state.policy && state.policy.allowedContentTypes) || [];
-    var fileTypeLower = String(file.type || "").toLowerCase();
-    if (allowed.length && (!fileTypeLower || !allowed.some(function (ct) { return String(ct || "").toLowerCase() === fileTypeLower; }))) {
-      showBanner("Tipo de arquivo não permitido: " + (file.type || "desconhecido") + ".");
-      return;
+    var fileTypeLower = String(file.type || "application/octet-stream").split(";")[0].trim().toLowerCase();
+    if (state.policy && state.policy.filterMode === "denylist") {
+      var blocked = state.policy.blockedContentTypes || [];
+      if (blocked.some(function (ct) { return String(ct || "").split(";")[0].trim().toLowerCase() === fileTypeLower; })) {
+        showBanner("Tipo de arquivo bloqueado: " + (file.type || "application/octet-stream") + ".");
+        return;
+      }
+    } else {
+      var allowed = (state.policy && state.policy.allowedContentTypes) || [];
+      if (allowed.length && !allowed.some(function (ct) { return String(ct || "").split(";")[0].trim().toLowerCase() === fileTypeLower; })) {
+        showBanner("Tipo de arquivo não permitido: " + (file.type || "desconhecido") + ".");
+        return;
+      }
     }
 
     var maxBytes = (state.policy && state.policy.maxFileSizeBytes) || 10485760;

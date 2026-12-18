@@ -15,11 +15,13 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/pion/webrtc/v4/pkg/media"
 
 	"discovery/app/core/netproxy"
 	"discovery/app/core/remotesession/rdcleanpath"
 	"discovery/app/core/safego"
 	"discovery/app/core/screen"
+	"discovery/app/core/screen/videoenc"
 	"discovery/app/core/sessioncontrol"
 	"discovery/app/core/sessionlive"
 	"discovery/app/core/terminal"
@@ -1162,6 +1164,23 @@ func (m *Manager) handleControlFrame(session *Session, data []byte) {
 		if m.natsStream != nil {
 			_ = m.natsStream.PublishTransportInfo(session.ID, session.TransportInfo())
 		}
+	case ControlTypeViewerCapabilities:
+		if env.From != sessioncontrol.RoleViewer {
+			break
+		}
+		if ss := m.screenSessionFor(session.ID); ss != nil {
+			var decoders []string
+			if raw, ok := env.Payload["videoDecoders"].([]any); ok {
+				for _, item := range raw {
+					if s, ok := item.(string); ok {
+						decoders = append(decoders, s)
+					}
+				}
+			} else if rawStrs, ok := env.Payload["videoDecoders"].([]string); ok {
+				decoders = rawStrs
+			}
+			ss.SetViewerCapabilities(decoders)
+		}
 	case ControlTypePong, ControlTypeClosed:
 		// presenca ja registrada acima
 	}
@@ -1410,6 +1429,12 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 			screenSession.RequestKeyFrame()
 		},
 	})
+	basePolicy := disabledWebRtcPolicy()
+	if session.WebRtcPolicy != nil {
+		basePolicy = *session.WebRtcPolicy
+	}
+	videoPolicy := ParseVideoPolicy(session.Meta["video"], basePolicy)
+	screenSession.ConfigureVideoStream(videoPolicy)
 	screenSession.SetWebRtcSendFrame(func(data []byte) bool {
 		ws := m.webRtcSessionFor(session.ID)
 		if ws == nil {
@@ -1421,6 +1446,35 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 		}
 		return stack.Send(WebRtcChannelMedia, data)
 	})
+	var lastCallbacksStack *WebRtcMediaStack
+	screenSession.SetWebRtcSendVideo(
+		func(codec videoenc.Codec, data []byte, dur time.Duration) bool {
+			ws := m.webRtcSessionFor(session.ID)
+			if ws == nil {
+				return false
+			}
+			stack := ws.MediaStack()
+			if stack == nil || !stack.IsConnected() || !stack.HasVideoTrack() {
+				return false
+			}
+			if lastCallbacksStack != stack {
+				lastCallbacksStack = stack
+				stack.SetVideoCallbacks(screenSession.RequestKeyFrame, screenSession.SetVideoBitrate)
+			}
+			return stack.WriteVideoSample(media.Sample{Data: data, Duration: dur}) == nil
+		},
+		func() string {
+			ws := m.webRtcSessionFor(session.ID)
+			if ws == nil {
+				return ""
+			}
+			stack := ws.MediaStack()
+			if stack == nil || !stack.IsConnected() || !stack.HasVideoTrack() {
+				return ""
+			}
+			return stack.NegotiatedVideoCodec()
+		},
+	)
 
 	// ── KVM input lock (bloqueio de teclado/mouse do host remoto) ──
 	// O estado autoritativo é publicado no .control; a liberação é garantida
@@ -2741,7 +2795,7 @@ func (m *Manager) handleWebRtcPeerState(sessionID, state string) {
 	case "connected":
 		session.SetTransportState(TransportStateWebRtc, "")
 		if m.natsStream != nil {
-			_ = m.natsStream.PublishTransportInfo(sessionID, session.TransportInfo())
+			_ = m.natsStream.PublishTransportInfo(sessionID, m.transportInfoFor(session))
 		}
 		m.publishTransportEvent(sessionID, session)
 
@@ -2786,10 +2840,21 @@ func (m *Manager) markTransportFallback(sessionID, reason string) {
 	log.Printf("[remote-session-webrtc] FALLBACK para NATS: session=%s motivo=%q\n", sessionID, reason)
 
 	if m.natsStream != nil {
-		_ = m.natsStream.PublishTransportInfo(sessionID, session.TransportInfo())
+		_ = m.natsStream.PublishTransportInfo(sessionID, m.transportInfoFor(session))
 	}
 
 	m.publishTransportEvent(sessionID, session)
+}
+
+func (m *Manager) transportInfoFor(session *Session) TransportInfo {
+	if session == nil {
+		return TransportInfo{State: TransportStateNats, Active: TransportStateNats}
+	}
+	info := session.TransportInfo()
+	if ss := m.screenSessionFor(session.ID); ss != nil {
+		info.VideoCodec, info.VideoBackend, info.HWAccelerated, info.VideoPath = ss.VideoTelemetry()
+	}
+	return info
 }
 
 // publishTransportEvent publica o estado do transporte como evento da sessão,
@@ -2839,7 +2904,7 @@ func (m *Manager) runTransportInfoRepublisher(ctx context.Context, sessionID str
 		}
 
 		if m.natsStream != nil {
-			_ = m.natsStream.PublishTransportInfo(sessionID, session.TransportInfo())
+			_ = m.natsStream.PublishTransportInfo(sessionID, m.transportInfoFor(session))
 		}
 	}
 }
@@ -2942,6 +3007,11 @@ type TransportInfo struct {
 	HasTurn bool `json:"hasTurn"`
 	// RelayOnly indica que todo o tráfego está forçado pelo TURN.
 	RelayOnly bool `json:"relayOnly"`
+	// Telemetria opcional de vídeo HW (mantida compacta para respeitar o teto de 512 B).
+	VideoCodec    string `json:"videoCodec,omitempty"`
+	VideoBackend  string `json:"videoBackend,omitempty"`
+	HWAccelerated bool   `json:"hwAccelerated,omitempty"`
+	VideoPath     string `json:"videoPath,omitempty"`
 }
 
 // TransportInfo monta o bloco de diagnóstico a partir do estado corrente.

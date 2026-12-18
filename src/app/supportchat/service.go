@@ -1713,7 +1713,7 @@ func (s *Service) FetchAttachmentPolicy(ctx context.Context) (AttachmentPolicy, 
 
 	// Resposta vazia/parcial não pode desligar o seletor nem zerar o limite.
 	defaults := DefaultAttachmentPolicy()
-	if len(policy.AllowedContentTypes) == 0 {
+	if !strings.EqualFold(policy.FilterMode, "denylist") && len(policy.AllowedContentTypes) == 0 {
 		policy.AllowedContentTypes = defaults.AllowedContentTypes
 	}
 	if policy.MaxFileSizeBytes <= 0 {

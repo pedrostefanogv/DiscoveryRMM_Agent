@@ -534,3 +534,68 @@ func TestLimitesDeEnvio_GuardNaoExcedeOTetoSctpAnunciado(t *testing.T) {
 		t.Fatalf("teto SCTP efetivo (%d) é o default do pion: keyframes não passariam pelo data channel", sctpMaxMessageBytes)
 	}
 }
+
+func TestNegotiate_WithVideoTrackAndPlayoutDelay(t *testing.T) {
+	policy := WebRtcPolicy{
+		Enabled:           true,
+		FallbackToNats:    true,
+		VideoCodecMode:    "h264",
+		PlayoutDelayMaxMs: 0,
+		IceServers:        []IceServer{{Urls: []string{"stun:stun.l.google.com:19302"}}},
+	}
+
+	stack := NewWebRtcMediaStack("sess-vid-1", policy, nil, nil, nil, nil, nil)
+	defer stack.Close()
+
+	me := &webrtc.MediaEngine{}
+	if err := me.RegisterDefaultCodecs(); err != nil {
+		t.Fatalf("RegisterDefaultCodecs: %v", err)
+	}
+	if err := me.RegisterHeaderExtension(
+		webrtc.RTPHeaderExtensionCapability{URI: PlayoutDelayExtensionURI},
+		webrtc.RTPCodecTypeVideo,
+	); err != nil {
+		t.Fatalf("RegisterHeaderExtension: %v", err)
+	}
+	api := webrtc.NewAPI(webrtc.WithMediaEngine(me))
+	viewerConn, err := api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("NewPeerConnection: %v", err)
+	}
+	defer viewerConn.Close()
+
+	if _, err := viewerConn.CreateDataChannel(WebRtcChannelMedia, nil); err != nil {
+		t.Fatalf("CreateDataChannel: %v", err)
+	}
+	if _, err := viewerConn.AddTransceiverFromKind(
+		webrtc.RTPCodecTypeVideo,
+		webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly},
+	); err != nil {
+		t.Fatalf("AddTransceiverFromKind: %v", err)
+	}
+
+	offer, err := viewerConn.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+	gather := webrtc.GatheringCompletePromise(viewerConn)
+	if err := viewerConn.SetLocalDescription(offer); err != nil {
+		t.Fatalf("SetLocalDescription: %v", err)
+	}
+	<-gather
+
+	answer, err := stack.Negociate(viewerConn.LocalDescription().SDP)
+	if err != nil {
+		t.Fatalf("Negociate falhou: %v", err)
+	}
+
+	if !stack.HasVideoTrack() {
+		t.Fatal("esperava HasVideoTrack() == true")
+	}
+	if stack.NegotiatedVideoCodec() != webrtc.MimeTypeH264 {
+		t.Fatalf("esperava codec %s, obteve %s", webrtc.MimeTypeH264, stack.NegotiatedVideoCodec())
+	}
+	if !strings.Contains(answer, PlayoutDelayExtensionURI) {
+		t.Fatalf("resposta SDP deveria negociar extensão playout-delay")
+	}
+}

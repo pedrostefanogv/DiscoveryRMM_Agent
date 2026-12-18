@@ -8,7 +8,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
 )
 
 // Stack de mídia WebRTC (pion).
@@ -75,12 +78,14 @@ type WebRtcMediaStack struct {
 	sessionID string
 	policy    WebRtcPolicy
 
-	mu         sync.Mutex
-	peerConn   *webrtc.PeerConnection
-	channels   map[string]*webrtc.DataChannel
-	closed     bool
-	closeCh    chan struct{}
-	generation int
+	mu                  sync.Mutex
+	peerConn            *webrtc.PeerConnection
+	channels            map[string]*webrtc.DataChannel
+	videoTrack          *webrtc.TrackLocalStaticSample
+	negotiatedVideoMime string
+	closed              bool
+	closeCh             chan struct{}
+	generation          int
 
 	// onMedia entrega um frame recebido no data channel de mídia.
 	onMedia func([]byte)
@@ -101,6 +106,9 @@ type WebRtcMediaStack struct {
 	onStateChange func(state string)
 	// onMediaOpen é disparado quando o data channel "media" abre (solicita keyframe).
 	onMediaOpen func()
+	// Callbacks do stream de vídeo RTP (RTCP PLI/FIR e REMB).
+	onKeyframeRequest func()
+	onBitrateEstimate func(kbps int)
 }
 
 // SetOnMediaOpen registra callback disparado quando o canal "media" abre.
@@ -145,6 +153,17 @@ func (s *WebRtcMediaStack) SetProcessesHandler(fn func([]byte)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onProcesses = fn
+}
+
+// SetVideoCallbacks registra callbacks de controle RTCP para o track de vídeo RTP.
+func (s *WebRtcMediaStack) SetVideoCallbacks(onKeyframe func(), onBitrate func(kbps int)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onKeyframeRequest = onKeyframe
+	s.onBitrateEstimate = onBitrate
 }
 
 // NewWebRtcMediaStack cria o stack de mídia de uma sessão.
@@ -260,6 +279,82 @@ func newSettingEngine(policy WebRtcPolicy) webrtc.SettingEngine {
 // deliberado: sem trickle implementado do lado do viewer, uma resposta sem
 // candidatos faria o ICE falhar por timeout. A coleta completa é mais lenta,
 // porém determinística.
+func newMediaEngineAndInterceptors(policy WebRtcPolicy) (*webrtc.MediaEngine, *interceptor.Registry, error) {
+	me := &webrtc.MediaEngine{}
+
+	// Registra AV1 e H.264 (Constrained Baseline + Baseline) para negociação SDP.
+	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:  webrtc.MimeTypeAV1,
+			ClockRate: 90000,
+		},
+		PayloadType: 96,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, nil, err
+	}
+
+	for _, entry := range []struct {
+		pt   webrtc.PayloadType
+		fmtp string
+	}{
+		{98, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"},
+		{100, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"},
+	} {
+		if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:    webrtc.MimeTypeH264,
+				ClockRate:   90000,
+				SDPFmtpLine: entry.fmtp,
+			},
+			PayloadType: entry.pt,
+		}, webrtc.RTPCodecTypeVideo); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := me.RegisterHeaderExtension(
+		webrtc.RTPHeaderExtensionCapability{URI: PlayoutDelayExtensionURI},
+		webrtc.RTPCodecTypeVideo,
+	); err != nil {
+		return nil, nil, err
+	}
+
+	ir := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(me, ir); err != nil {
+		return nil, nil, err
+	}
+	ir.Add(&PlayoutDelayInterceptorFactory{MaxDelayMs: policy.PlayoutDelayMaxMs})
+	return me, ir, nil
+}
+
+func selectOfferedVideoMime(offerSDP string, mode string) string {
+	if strings.EqualFold(mode, "tiles") || !strings.Contains(offerSDP, "m=video ") {
+		return ""
+	}
+	lower := strings.ToLower(offerSDP)
+	hasAV1 := strings.Contains(lower, "av1/90000")
+	hasH264 := strings.Contains(lower, "h264/90000")
+
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "h264":
+		if hasH264 {
+			return webrtc.MimeTypeH264
+		}
+	case "av1":
+		if hasAV1 {
+			return webrtc.MimeTypeAV1
+		}
+	default: // "auto"
+		if hasAV1 {
+			return webrtc.MimeTypeAV1
+		}
+		if hasH264 {
+			return webrtc.MimeTypeH264
+		}
+	}
+	return ""
+}
+
 func (s *WebRtcMediaStack) Negociate(offerSDP string) (string, error) {
 	s.mu.Lock()
 	if s.closed {
@@ -276,7 +371,16 @@ func (s *WebRtcMediaStack) Negociate(offerSDP string) (string, error) {
 		return "", err
 	}
 
-	api := webrtc.NewAPI(webrtc.WithSettingEngine(newSettingEngine(s.policy)))
+	me, ir, err := newMediaEngineAndInterceptors(s.policy)
+	if err != nil {
+		return "", fmt.Errorf("configurar media engine: %w", err)
+	}
+
+	api := webrtc.NewAPI(
+		webrtc.WithSettingEngine(newSettingEngine(s.policy)),
+		webrtc.WithMediaEngine(me),
+		webrtc.WithInterceptorRegistry(ir),
+	)
 	peerConn, err := api.NewPeerConnection(config)
 	if err != nil {
 		return "", fmt.Errorf("criar peer connection: %w", err)
@@ -285,6 +389,30 @@ func (s *WebRtcMediaStack) Negociate(offerSDP string) (string, error) {
 	// Registra o handler único de data channels ANTES de aplicar a oferta: o
 	// viewer abre os canais dele e o casamento por label precisa estar pronto.
 	s.registerDataChannels(peerConn)
+
+	// Se a oferta do viewer inclui m=video e a política permite vídeo RTP,
+	// anexamos um TrackLocalStaticSample antes de SetRemoteDescription/CreateAnswer.
+	var videoTrack *webrtc.TrackLocalStaticSample
+	negotiatedMime := selectOfferedVideoMime(offerSDP, s.policy.VideoCodecMode)
+	if negotiatedMime != "" {
+		vt, vtErr := webrtc.NewTrackLocalStaticSample(
+			webrtc.RTPCodecCapability{MimeType: negotiatedMime, ClockRate: 90000},
+			"screen",
+			"discovery-screen-"+s.sessionID,
+		)
+		if vtErr != nil {
+			log.Printf("[remote-session-webrtc] falha ao criar track de vídeo (%s): session=%s err=%v\n",
+				negotiatedMime, s.sessionID, vtErr)
+			negotiatedMime = ""
+		} else if rtpSender, addErr := peerConn.AddTrack(vt); addErr != nil {
+			log.Printf("[remote-session-webrtc] falha ao anexar track de vídeo: session=%s err=%v\n",
+				s.sessionID, addErr)
+			negotiatedMime = ""
+		} else {
+			videoTrack = vt
+			go s.readVideoRTCP(rtpSender, closeCh)
+		}
+	}
 
 	peerConn.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		log.Printf("[remote-session-webrtc] estado do peer connection: session=%s state=%s\n",
@@ -344,16 +472,96 @@ func (s *WebRtcMediaStack) Negociate(offerSDP string) (string, error) {
 	}
 	prev := s.peerConn
 	s.peerConn = peerConn
+	s.videoTrack = videoTrack
+	s.negotiatedVideoMime = negotiatedMime
 	s.mu.Unlock()
 
 	if prev != nil {
 		_ = prev.Close()
 	}
 
-	log.Printf("[remote-session-webrtc] negociação concluída: session=%s generation=%d candidates=%d\n",
-		s.sessionID, generation, strings.Count(local.SDP, "a=candidate:"))
+	log.Printf("[remote-session-webrtc] negociação concluída: session=%s generation=%d video=%s candidates=%d\n",
+		s.sessionID, generation, negotiatedMime, strings.Count(local.SDP, "a=candidate:"))
 
 	return local.SDP, nil
+}
+
+func (s *WebRtcMediaStack) readVideoRTCP(sender *webrtc.RTPSender, closeCh <-chan struct{}) {
+	if sender == nil {
+		return
+	}
+	buf := make([]byte, 1500)
+	for {
+		select {
+		case <-closeCh:
+			return
+		default:
+		}
+		n, _, err := sender.Read(buf)
+		if err != nil {
+			return
+		}
+		pkts, err := rtcp.Unmarshal(buf[:n])
+		if err != nil {
+			continue
+		}
+		for _, pkt := range pkts {
+			switch p := pkt.(type) {
+			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+				s.mu.Lock()
+				cb := s.onKeyframeRequest
+				s.mu.Unlock()
+				if cb != nil {
+					cb()
+				}
+			case *rtcp.ReceiverEstimatedMaximumBitrate:
+				kbps := int(p.Bitrate / 1000)
+				if kbps > 0 {
+					s.mu.Lock()
+					cb := s.onBitrateEstimate
+					s.mu.Unlock()
+					if cb != nil {
+						cb(kbps)
+					}
+				}
+			}
+		}
+	}
+}
+
+// HasVideoTrack indica se o peer connection negociou um track RTP de vídeo.
+func (s *WebRtcMediaStack) HasVideoTrack() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.videoTrack != nil
+}
+
+// NegotiatedVideoCodec retorna o MIME type do track de vídeo negociado (ex.: "video/H264").
+func (s *WebRtcMediaStack) NegotiatedVideoCodec() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.negotiatedVideoMime
+}
+
+// WriteVideoSample envia uma amostra codificada (H.264 Annex-B ou AV1 OBU) pelo track RTP.
+func (s *WebRtcMediaStack) WriteVideoSample(sample media.Sample) error {
+	if s == nil {
+		return fmt.Errorf("webrtc stack nil")
+	}
+	s.mu.Lock()
+	vt := s.videoTrack
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || vt == nil {
+		return fmt.Errorf("track de vídeo não disponível")
+	}
+	return vt.WriteSample(sample)
 }
 
 // iceGatheringTimeout limita a espera pelos candidatos ICE.
@@ -559,6 +767,8 @@ func (s *WebRtcMediaStack) Close() {
 	}
 	peerConn := s.peerConn
 	s.peerConn = nil
+	s.videoTrack = nil
+	s.negotiatedVideoMime = ""
 	s.channels = make(map[string]*webrtc.DataChannel)
 	s.mu.Unlock()
 

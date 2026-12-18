@@ -2,13 +2,19 @@
 
 package screen
 
+import "discovery/app/core/screen/videoenc"
+
 // GPUCapability indica capacidades da GPU detectada.
 type GPUCapability struct {
 	DXGIAvailable bool
 	MemoryMB      int64
+	Vendor        string
+	H264HW        bool
+	AV1HW         bool
+	HWBackends    []string
 }
 
-// DetectGPU detecta se DXGI esta disponivel.
+// DetectGPU detecta se DXGI e encoders de hardware estão disponíveis.
 func DetectGPU() GPUCapability {
 	// Tenta criar um capturador DXGI para validar disponibilidade.
 	//
@@ -22,6 +28,8 @@ func DetectGPU() GPUCapability {
 		_ = c.Close()
 	}
 
+	caps := videoenc.ProbeCapabilities()
+
 	// GPU memory seria detectada via IDXGIAdapter::QueryVideoMemoryInfo
 	// Placeholder: assumir 256MB para fallback seguro
 	memoryMB := int64(256)
@@ -29,5 +37,9 @@ func DetectGPU() GPUCapability {
 	return GPUCapability{
 		DXGIAvailable: dxgiAvailable,
 		MemoryMB:      memoryMB,
+		Vendor:        caps.GPUVendor,
+		H264HW:        caps.H264HW,
+		AV1HW:         caps.AV1HW,
+		HWBackends:    caps.HWBackends,
 	}
 }

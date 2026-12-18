@@ -61,6 +61,16 @@ type FullFrameForcer interface {
 	ForceFullFrame()
 }
 
+// GPUFrameCapturer permite capturar diretamente para uma ID3D11Texture2D na VRAM
+// sem readback para staging/CPU, alimentando encoders HW (MF/NVENC/AMF/QSV)
+// em zero-copy integral.
+type GPUFrameCapturer interface {
+	D3D11Device() uintptr
+	CanZeroCopyGPU() bool
+	AcquireNextGPUFrame() (texPtr uintptr, width, height, originX, originY int, err error)
+	ReleaseGPUFrame()
+}
+
 // NativeAffinityExcluder indica que o capturer respeita nativamente
 // SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) no compositor DWM (ex.: WGC,
 // GDI), dispensando a máscara de pixels em software quando WDA_EXCLUDEFROMCAPTURE

@@ -299,6 +299,39 @@ func TestFetchAttachmentPolicy_RespostaParcialMantemDefaults(t *testing.T) {
 	}
 }
 
+func TestFetchAttachmentPolicy_DenylistPreservaAllowlistVazia(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/support-chat/attachment-policy") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"enabled":             true,
+			"filterMode":          "denylist",
+			"allowedContentTypes": []string{},
+			"blockedContentTypes": []string{"application/x-msdownload"},
+			"maxFileSizeBytes":    10485760,
+		})
+	}))
+	defer server.Close()
+
+	svc := servicePointingAt(server.URL)
+
+	policy, err := svc.FetchAttachmentPolicy(t.Context())
+	if err != nil {
+		t.Fatalf("política denylist deveria ser aceita: %v", err)
+	}
+	if policy.FilterMode != "denylist" {
+		t.Fatalf("filterMode=%q, esperado denylist", policy.FilterMode)
+	}
+	if len(policy.AllowedContentTypes) != 0 {
+		t.Fatalf("no modo denylist, allowedContentTypes não deveria ser sobrescrito: %+v", policy.AllowedContentTypes)
+	}
+	if len(policy.BlockedContentTypes) != 1 || policy.BlockedContentTypes[0] != "application/x-msdownload" {
+		t.Fatalf("blockedContentTypes inesperado: %+v", policy.BlockedContentTypes)
+	}
+}
+
 // ── Guarda de replay com bolha otimista ────────────────────────────────────
 //
 // BUG LATENTE: a guarda de sequência do applyMessage comparava com a ÚLTIMA

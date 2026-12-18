@@ -40,6 +40,13 @@ type WebRtcPolicy struct {
 	DisconnectedTimeoutSeconds int
 	FailedTimeoutSeconds       int
 	KeepAliveIntervalSeconds   int
+
+	// Política de vídeo acelerado por hardware (WebRTC RTP e NATS WebCodecs).
+	VideoCodecMode           string // "auto" | "h264" | "av1" | "tiles"
+	HardwareEncodeEnabled    bool
+	OpenH264FallbackEnabled  bool
+	NatsHardwareVideoEnabled bool
+	PlayoutDelayMaxMs        int
 }
 
 // IceServer é um servidor ICE no formato aceito pelo stack de WebRTC.
@@ -73,6 +80,11 @@ func disabledWebRtcPolicy() WebRtcPolicy {
 		DisconnectedTimeoutSeconds: defaultWebRtcDisconnectedTimeoutSeconds,
 		FailedTimeoutSeconds:       defaultWebRtcFailedTimeoutSeconds,
 		KeepAliveIntervalSeconds:   defaultWebRtcKeepAliveIntervalSeconds,
+		VideoCodecMode:             "auto",
+		HardwareEncodeEnabled:      true,
+		OpenH264FallbackEnabled:    true,
+		NatsHardwareVideoEnabled:   true,
+		PlayoutDelayMaxMs:          0,
 	}
 }
 
@@ -119,6 +131,11 @@ func ParseWebRtcPolicy(raw any) WebRtcPolicy {
 		DisconnectedTimeoutSeconds: defaultWebRtcDisconnectedTimeoutSeconds,
 		FailedTimeoutSeconds:       defaultWebRtcFailedTimeoutSeconds,
 		KeepAliveIntervalSeconds:   defaultWebRtcKeepAliveIntervalSeconds,
+		VideoCodecMode:             "auto",
+		HardwareEncodeEnabled:      true,
+		OpenH264FallbackEnabled:    true,
+		NatsHardwareVideoEnabled:   true,
+		PlayoutDelayMaxMs:          0,
 	}
 
 	// Um "false" explícito desliga o fallback; ausente ou tipo errado mantém true.
@@ -133,7 +150,52 @@ func ParseWebRtcPolicy(raw any) WebRtcPolicy {
 	policy.KeepAliveIntervalSeconds = toIntInRange(
 		block["keepAliveIntervalSeconds"], 1, 120, defaultWebRtcKeepAliveIntervalSeconds)
 
+	applyVideoFields(&policy, block)
+
 	return policy
+}
+
+// ParseVideoPolicy aplica os campos do bloco "video" do payload de start sobre uma
+// WebRtcPolicy já parseada, permitindo vídeo HW via NATS mesmo com WebRTC desligado.
+func ParseVideoPolicy(raw any, base WebRtcPolicy) WebRtcPolicy {
+	if base.VideoCodecMode == "" {
+		base.VideoCodecMode = "auto"
+	}
+	block, ok := raw.(map[string]any)
+	if !ok || block == nil {
+		return base
+	}
+	applyVideoFields(&base, block)
+	return base
+}
+
+func applyVideoFields(policy *WebRtcPolicy, block map[string]any) {
+	if modeRaw := toString(block["videoCodecMode"]); modeRaw != "" {
+		policy.VideoCodecMode = normalizeVideoCodecMode(modeRaw)
+	} else if modeRaw := toString(block["codecMode"]); modeRaw != "" {
+		policy.VideoCodecMode = normalizeVideoCodecMode(modeRaw)
+	}
+	if hw, ok := strictBool(block["hardwareEncodeEnabled"]); ok {
+		policy.HardwareEncodeEnabled = hw
+	}
+	if oh, ok := strictBool(block["openH264FallbackEnabled"]); ok {
+		policy.OpenH264FallbackEnabled = oh
+	}
+	if natsVid, ok := strictBool(block["natsHardwareVideoEnabled"]); ok {
+		policy.NatsHardwareVideoEnabled = natsVid
+	}
+	if _, exists := block["playoutDelayMaxMs"]; exists {
+		policy.PlayoutDelayMaxMs = toIntInRange(block["playoutDelayMaxMs"], 0, 500, 0)
+	}
+}
+
+func normalizeVideoCodecMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "auto", "h264", "av1", "tiles":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "auto"
+	}
 }
 
 // Validate confere a política já parseada e devolve a razão da recusa, ou "" se

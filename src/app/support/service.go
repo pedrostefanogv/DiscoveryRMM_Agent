@@ -1986,7 +1986,9 @@ func ticketAPIErrorMessage(status int, raw string) string {
 // a UI cai em MaxFileSizeBytes nesse caso.
 type TicketAttachmentSettings struct {
 	Enabled               bool     `json:"enabled"`
+	FilterMode            string   `json:"filterMode,omitempty"`
 	AllowedContentTypes   []string `json:"allowedContentTypes"`
+	BlockedContentTypes   []string `json:"blockedContentTypes,omitempty"`
 	MaxFileSizeBytes      int64    `json:"maxFileSizeBytes"`
 	MaxLargeFileSizeBytes int64    `json:"maxLargeFileSizeBytes"`
 	PresignedUploadURLTTL int      `json:"presignedUploadUrlTtlMinutes"`
@@ -1997,7 +1999,9 @@ type TicketAttachmentSettings struct {
 // validação continua sendo o servidor.
 type AIAttachmentSettings struct {
 	Enabled             bool     `json:"enabled"`
+	FilterMode          string   `json:"filterMode,omitempty"`
 	AllowedContentTypes []string `json:"allowedContentTypes"`
+	ImageContentTypes   []string `json:"imageContentTypes,omitempty"`
 	MaxFileSizeBytes    int64    `json:"maxFileSizeBytes"`
 }
 
@@ -2016,7 +2020,9 @@ func DefaultAIAttachmentSettings() AIAttachmentSettings {
 // sem ligar o seletor à força: um "enabled=false" explícito do servidor vale.
 func normalizeAIAttachmentSettings(settings AIAttachmentSettings) AIAttachmentSettings {
 	defaults := DefaultAIAttachmentSettings()
-	if len(settings.AllowedContentTypes) == 0 {
+	if strings.EqualFold(settings.FilterMode, "denylist") && len(settings.ImageContentTypes) > 0 {
+		settings.AllowedContentTypes = settings.ImageContentTypes
+	} else if len(settings.AllowedContentTypes) == 0 {
 		settings.AllowedContentTypes = defaults.AllowedContentTypes
 	}
 	if settings.MaxFileSizeBytes <= 0 {

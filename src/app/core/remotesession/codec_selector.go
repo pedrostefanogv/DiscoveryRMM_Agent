@@ -83,15 +83,13 @@ func (cs *CodecSelector) SelectChecked(preferredCodec string) (screen.Encoder, e
 			Reason: "este build do agente não inclui libwebp (compilado sem cgo); usando JPEG",
 		}
 
-	case "h264", "avc":
-		// H.264 NÃO é implementado no agente por decisão de licenciamento
-		// (patentes AVC) — ver ANALISE_RMM_OPEN_SOURCE_ACESSO_REMOTO. É a mesma
-		// classe de falha do incidente anterior: anunciar sem implementar. Aqui
-		// o pedido é recusado com motivo, em vez de virar JPEG silencioso.
-		return screen.NewJPEGEncoder(), &ErrCodecUnavailable{
-			Codec:  "h264",
-			Reason: "não implementado neste agente (política de licença AVC); usando JPEG",
+	case "h264", "avc", "av1":
+		// H.264/AV1 são gerenciados pelo pipeline videoenc (SessionScreen) com
+		// fallback para WebP/JPEG quando o encoder de vídeo não está ativo.
+		if enc := screen.NewWebPEncoder(); enc != nil {
+			return enc, nil
 		}
+		return screen.NewJPEGEncoder(), nil
 
 	default:
 		return screen.NewJPEGEncoder(), &ErrCodecUnavailable{

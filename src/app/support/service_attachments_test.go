@@ -137,3 +137,17 @@ func TestTicketAttachmentSettings_MaxLargeJSONRoundTrip(t *testing.T) {
 		t.Fatalf("maxLargeFileSizeBytes=%d", settings.MaxLargeFileSizeBytes)
 	}
 }
+
+func TestTicketAttachmentSettings_DenylistJSONRoundTrip(t *testing.T) {
+	var settings TicketAttachmentSettings
+	raw := []byte(`{"enabled":true,"filterMode":"denylist","maxFileSizeBytes":10485760,"maxLargeFileSizeBytes":2147483648,"allowedContentTypes":[],"blockedContentTypes":["application/x-msdownload","text/html"]}`)
+	if err := json.Unmarshal(raw, &settings); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if settings.FilterMode != "denylist" {
+		t.Fatalf("filterMode=%q, esperado denylist", settings.FilterMode)
+	}
+	if len(settings.BlockedContentTypes) != 2 || settings.BlockedContentTypes[0] != "application/x-msdownload" {
+		t.Fatalf("blockedContentTypes inesperado: %+v", settings.BlockedContentTypes)
+	}
+}

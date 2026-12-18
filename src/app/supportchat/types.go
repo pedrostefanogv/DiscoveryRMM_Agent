@@ -128,7 +128,9 @@ const (
 // erro só aparecia no envio.
 type AttachmentPolicy struct {
 	Enabled             bool     `json:"enabled"`
+	FilterMode          string   `json:"filterMode,omitempty"`
 	AllowedContentTypes []string `json:"allowedContentTypes"`
+	BlockedContentTypes []string `json:"blockedContentTypes,omitempty"`
 	MaxFileSizeBytes    int64    `json:"maxFileSizeBytes"`
 }
 
@@ -139,7 +141,8 @@ type AttachmentPolicy struct {
 func DefaultAttachmentPolicy() AttachmentPolicy {
 	return AttachmentPolicy{
 		Enabled:             true,
-		AllowedContentTypes: []string{"image/jpeg", "image/png", "image/webp", "application/pdf"},
+		FilterMode:          "allowlist",
+		AllowedContentTypes: []string{"image/jpeg", "image/png", "image/webp", "video/mp4", "video/webm", "application/pdf"},
 		MaxFileSizeBytes:    10 * 1024 * 1024,
 	}
 }

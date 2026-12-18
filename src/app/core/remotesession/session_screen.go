@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"image"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"discovery/app/core/screen"
+	"discovery/app/core/screen/videoenc"
 )
 
 // SessionScreen gerencia uma sessao de screen capture remota.
@@ -109,6 +111,30 @@ type SessionScreen struct {
 	stopCh          chan struct{}
 	doneCh          chan struct{}
 
+	// Pipeline de vídeo HW (H.264 / AV1 via WebRTC RTP ou NATS WebCodecs "HVID").
+	videoPolicy          WebRtcPolicy
+	webrtcSendVideo      func(codec videoenc.Codec, data []byte, dur time.Duration) bool
+	webrtcVideoCodecFn   func() string
+	viewerDecodersMu     sync.Mutex
+	viewerDecoders       []string
+	viewerWebCodecs      atomic.Bool
+	videoEncMu           sync.Mutex
+	videoEnc             videoenc.VideoEncoder
+	videoEncW, videoEncH int
+	videoEncCodec        videoenc.Codec
+	videoEncFailed       bool
+	gpuZeroCopyDisabled  atomic.Bool
+	lastVideoBitrateKbps atomic.Int64
+	lastRecvKbps         atomic.Int64
+	netProfileMu         sync.Mutex
+	lowBitrateWindows    int
+	highBitrateWindows   int
+	preferAV1LowBitrate  atomic.Bool
+	activeVideoCodec     atomic.Value
+	activeVideoBackend   atomic.Value
+	activeVideoPath      atomic.Value
+	activeVideoHW        atomic.Bool
+
 	// Controle de fluxo fim-a-fim estilo Guacamole (backwards-compatible):
 	// só ativa após o viewer enviar o primeiro frame_ack.
 	ackEnabled          atomic.Bool
@@ -168,6 +194,83 @@ func (s *SessionScreen) SetWebRtcSendFrame(fn func([]byte) bool) {
 		return
 	}
 	s.webrtcSendFrame = fn
+}
+
+// ConfigureVideoStream configura a política de vídeo acelerado por hardware (WebRTC e NATS).
+func (s *SessionScreen) ConfigureVideoStream(policy WebRtcPolicy) {
+	if s == nil {
+		return
+	}
+	s.videoPolicy = policy
+}
+
+// SetWebRtcSendVideo registra o envio de amostras codificadas pelo track RTP WebRTC.
+func (s *SessionScreen) SetWebRtcSendVideo(
+	sendFn func(codec videoenc.Codec, data []byte, dur time.Duration) bool,
+	activeCodecFn func() string,
+) {
+	if s == nil {
+		return
+	}
+	s.webrtcSendVideo = sendFn
+	s.webrtcVideoCodecFn = activeCodecFn
+}
+
+// SetViewerCapabilities registra os decoders WebCodecs suportados pelo viewer.
+func (s *SessionScreen) SetViewerCapabilities(decoders []string) {
+	if s == nil {
+		return
+	}
+	normalized := make([]string, 0, len(decoders))
+	for _, d := range decoders {
+		switch d {
+		case "h264", "av1":
+			normalized = append(normalized, d)
+		}
+	}
+	s.viewerDecodersMu.Lock()
+	s.viewerDecoders = normalized
+	s.viewerDecodersMu.Unlock()
+	s.viewerWebCodecs.Store(len(normalized) > 0)
+	if len(normalized) > 0 {
+		s.RequestKeyFrame()
+	}
+}
+
+// VideoTelemetry retorna codec, backend, aceleração HW e caminho ativo de vídeo.
+func (s *SessionScreen) VideoTelemetry() (codec, backend string, hw bool, path string) {
+	if s == nil {
+		return "", "", false, ""
+	}
+	if v := s.activeVideoCodec.Load(); v != nil {
+		codec, _ = v.(string)
+	}
+	if v := s.activeVideoBackend.Load(); v != nil {
+		backend, _ = v.(string)
+	}
+	if v := s.activeVideoPath.Load(); v != nil {
+		path, _ = v.(string)
+	}
+	hw = s.activeVideoHW.Load()
+	return codec, backend, hw, path
+}
+
+// SetVideoBitrate ajusta o bitrate do encoder de vídeo ativo de forma thread-safe.
+func (s *SessionScreen) SetVideoBitrate(kbps int) {
+	if s == nil {
+		return
+	}
+	if kbps < 300 {
+		kbps = 300
+	} else if kbps > 25000 {
+		kbps = 25000
+	}
+	s.videoEncMu.Lock()
+	enc := s.videoEnc
+	s.videoEncMu.Unlock()
+	if enc != nil {
+		_ = enc.SetBitrate(kbps)
+	}
 }
 
 // NewSessionScreen cria uma nova sessao de screen capture.
@@ -396,6 +499,14 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 	encodeWg.Add(1)
 	go func() {
 		defer encodeWg.Done()
+		defer func() {
+			s.videoEncMu.Lock()
+			if s.videoEnc != nil {
+				_ = s.videoEnc.Close()
+				s.videoEnc = nil
+			}
+			s.videoEncMu.Unlock()
+		}()
 		for job := range encodeChan {
 			// O item saiu da fila: o slot está livre para a captura. Avisa o
 			// produtor (não-bloqueante: um aviso pendente já basta).
@@ -405,9 +516,57 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			}
 
 			encStart := time.Now()
+			rawLen := int64(len(job.frame.Data))
+
+			// Tenta pipeline de vídeo HW (H.264/AV1) quando WebRTC RTP ou NATS WebCodecs está ativo.
+			rtpMime := ""
+			if s.webrtcVideoCodecFn != nil {
+				rtpMime = s.webrtcVideoCodecFn()
+			}
+			useNatsWebCodecs := rtpMime == "" && s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()
+			if (rtpMime != "" || useNatsWebCodecs) && !s.videoEncFailed && s.videoPolicy.VideoCodecMode != "tiles" {
+				hvidPayload, sentViaRTP, ok := s.tryEncodeVideoFrame(job.frame, job.width, job.height, job.pooled, rtpMime)
+				if ok {
+					if sentViaRTP {
+						// RTP já enviou diretamente pelo track Pion; atualiza apenas métricas básicas.
+						s.quality.RecordFrame(len(hvidPayload), time.Now())
+						s.inputCtrl.UpdateFrameMetrics(job.width, job.height, job.capW, job.capH)
+						s.inputCtrl.UpdateFrameOrigin(job.originX, job.originY)
+						continue
+					}
+					encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
+					buf := make([]byte, frameHeaderLen+len(hvidPayload))
+					binary.BigEndian.PutUint32(buf[0:4], uint32(job.seq))
+					binary.BigEndian.PutUint32(buf[4:8], uint32(time.Now().UnixMilli()))
+					binary.BigEndian.PutUint16(buf[8:10], uint16(job.width))
+					binary.BigEndian.PutUint16(buf[10:12], uint16(job.height))
+					copy(buf[frameHeaderLen:], hvidPayload)
+
+					select {
+					case resultChan <- frameResult{
+						data:     buf,
+						seq:      job.seq,
+						width:    job.width,
+						height:   job.height,
+						rawBytes: rawLen,
+						encodeMs: encMs,
+						capW:     job.capW,
+						capH:     job.capH,
+						originX:  job.originX,
+						originY:  job.originY,
+						inTiles:  false,
+					}:
+					case <-ctx.Done():
+						return
+					case <-s.stopCh:
+						return
+					}
+					continue
+				}
+			}
+
 			enc := s.getEncoder()
 			quality := s.quality.Current().EffectiveJpegQuality()
-			rawLen := int64(len(job.frame.Data))
 			var encoded []byte
 			if job.rects != nil {
 				// Modo tile: codifica apenas os rects alterados (economia de banda).
@@ -746,6 +905,92 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 
 		// ── Capture (timing) ──
 		cap := s.currentCapturer()
+		if s.canUseGPUZeroCopy(cap, q.ScaleFactor) {
+			rtpMime := ""
+			if s.webrtcVideoCodecFn != nil {
+				rtpMime = s.webrtcVideoCodecFn()
+			}
+			useNatsWebCodecs := rtpMime == "" && s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()
+			if rtpMime != "" || useNatsWebCodecs {
+				gfc := cap.(screen.GPUFrameCapturer)
+				gpuStart := time.Now()
+				texPtr, gw, gh, gx, gy, gerr := gfc.AcquireNextGPUFrame()
+				gpuCapMs := float64(time.Since(gpuStart).Microseconds()) / 1000.0
+				if gerr != nil {
+					if errors.Is(gerr, screen.ErrNoNewFrame) || gerr.Error() == "timeout" {
+						totalIdle++
+						consecutiveIdle++
+						if s.forceKeyFrame.Load() {
+							// Força IDR no próximo frame ou fallback se tela parada.
+							s.videoEncMu.Lock()
+							if s.videoEnc != nil {
+								s.videoEnc.ForceKeyframe()
+							}
+							s.videoEncMu.Unlock()
+						}
+						continue
+					}
+					skipped++
+					totalSkipped++
+					s.maybeFallbackToDXGI(gerr)
+					time.Sleep(idleDelay)
+					continue
+				}
+				captureMsTotal += gpuCapMs
+				encStart := time.Now()
+				s.frameSeq++
+				seq := s.frameSeq
+				hvidPayload, sentViaRTP, ok := s.tryEncodeGPUFrame(texPtr, gw, gh, rtpMime)
+				gfc.ReleaseGPUFrame()
+				if ok {
+					s.captureFailures = 0
+					encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
+					encodeTimeTotal += time.Duration(encMs * float64(time.Millisecond))
+					if sentViaRTP {
+						if len(hvidPayload) > 0 {
+							s.quality.RecordFrame(len(hvidPayload), time.Now())
+							s.inputCtrl.UpdateFrameMetrics(gw, gh, gw, gh)
+							s.inputCtrl.UpdateFrameOrigin(gx, gy)
+							s.lastSentSeq.Store(uint32(seq))
+							s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
+							encBytes += int64(len(hvidPayload))
+							sent++
+							totalSent++
+						}
+						continue
+					}
+					buf := make([]byte, frameHeaderLen+len(hvidPayload))
+					binary.BigEndian.PutUint32(buf[0:4], uint32(seq))
+					binary.BigEndian.PutUint32(buf[4:8], uint32(time.Now().UnixMilli()))
+					binary.BigEndian.PutUint16(buf[8:10], uint16(gw))
+					binary.BigEndian.PutUint16(buf[10:12], uint16(gh))
+					copy(buf[frameHeaderLen:], hvidPayload)
+					select {
+					case resultChan <- frameResult{
+						data:     buf,
+						seq:      seq,
+						width:    gw,
+						height:   gh,
+						rawBytes: int64(gw * gh * 4),
+						encodeMs: encMs,
+						capW:     gw,
+						capH:     gh,
+						originX:  gx,
+						originY:  gy,
+						inTiles:  false,
+					}:
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-s.stopCh:
+						return nil
+					}
+					continue
+				}
+				// EncodeD3D11Texture falhou: desativa zero-copy e segue pelo caminho padrão no próximo frame.
+				s.gpuZeroCopyDisabled.Store(true)
+			}
+		}
+
 		capStart := time.Now()
 		frame, err := cap.AcquireNextFrame()
 		capMs := float64(time.Since(capStart).Microseconds()) / 1000.0
@@ -1566,6 +1811,8 @@ func (s *SessionScreen) UpdateNetworkMetrics(rttMs, recvKbps float64, recvFrames
 	if s.bandwidthGate != nil {
 		s.bandwidthGate.Observe(recvKbps, recvFrames)
 	}
+	s.observeNetworkProfile(recvKbps, recvFrames)
+	s.syncVideoBitrateFromGate()
 }
 
 // ResetAutoToProfile volta à qualidade do perfil e re-semeia a escada
@@ -1590,6 +1837,69 @@ func (s *SessionScreen) ConfigureBandwidth(cfg BandwidthGateConfig) {
 		ceiling = 0
 	}
 	s.bandwidthGate.SetMode(cfg.Mode, ceiling)
+	s.syncVideoBitrateFromGate()
+}
+
+// syncVideoBitrateFromGate conecta o teto corrente do BandwidthGate ao encoder
+// de vídeo (85% de folga para cabeçalhos RTP/NATS e histerese de 10%).
+func (s *SessionScreen) syncVideoBitrateFromGate() {
+	if s == nil {
+		return
+	}
+	snap := s.BandwidthSnapshot()
+	if snap.CeilingKbps <= 0 {
+		return
+	}
+	target := int(snap.CeilingKbps * 0.85)
+	if target < 400 {
+		target = 400
+	} else if target > 20000 {
+		target = 20000
+	}
+	last := int(s.lastVideoBitrateKbps.Load())
+	if last > 0 {
+		diff := target - last
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff*10 < last {
+			return
+		}
+	}
+	s.lastVideoBitrateKbps.Store(int64(target))
+	s.SetVideoBitrate(target)
+}
+
+// observeNetworkProfile detecta links lentos (< 1,5 Mbps) com histerese para
+// priorizar AV1 HW (maior nitidez de texto pequeno em baixo bitrate).
+func (s *SessionScreen) observeNetworkProfile(recvKbps float64, recvFrames int) {
+	if s == nil || recvFrames <= 0 {
+		return
+	}
+	s.lastRecvKbps.Store(int64(recvKbps))
+	snap := s.BandwidthSnapshot()
+
+	s.netProfileMu.Lock()
+	defer s.netProfileMu.Unlock()
+
+	isLow := recvKbps < 1500 || (snap.CeilingKbps > 0 && snap.CeilingKbps < 1500)
+	isHigh := recvKbps >= 2200 && (snap.CeilingKbps <= 0 || snap.CeilingKbps >= 2200)
+
+	if isLow {
+		s.lowBitrateWindows++
+		s.highBitrateWindows = 0
+		if s.lowBitrateWindows >= 3 {
+			s.preferAV1LowBitrate.Store(true)
+		}
+	} else if isHigh {
+		s.highBitrateWindows++
+		s.lowBitrateWindows = 0
+		if s.highBitrateWindows >= 3 {
+			s.preferAV1LowBitrate.Store(false)
+		}
+	} else {
+		// Zona neutra (1500..2200 kbps): não zera bruscamente, evita flapping.
+	}
 }
 
 // BandwidthSnapshot devolve o estado atual do gate de banda (log/UI).
@@ -1656,4 +1966,254 @@ func (s *SessionScreen) publishMetrics(width, height int, framesSent, framesSkip
 	}
 
 	s.natsStream.PublishEvent(s.sessionID, "metrics", metrics)
+}
+
+func (s *SessionScreen) selectTargetVideoCodec(rtpMime string) videoenc.Codec {
+	if rtpMime != "" {
+		if strings.Contains(strings.ToLower(rtpMime), "av1") {
+			return videoenc.CodecAV1
+		}
+		return videoenc.CodecH264
+	}
+
+	s.viewerDecodersMu.Lock()
+	decs := append([]string(nil), s.viewerDecoders...)
+	s.viewerDecodersMu.Unlock()
+
+	mode := strings.ToLower(strings.TrimSpace(s.videoPolicy.VideoCodecMode))
+	hasDec := func(target string) bool {
+		for _, d := range decs {
+			if d == target {
+				return true
+			}
+		}
+		return false
+	}
+	switch mode {
+	case "av1":
+		if hasDec("av1") {
+			return videoenc.CodecAV1
+		}
+	case "h264":
+		if hasDec("h264") {
+			return videoenc.CodecH264
+		}
+	default: // "auto": prioriza AV1 HW em links lentos (< 1,5 Mbps) para nitidez de texto pequeno
+		caps := videoenc.ProbeCapabilities()
+		if s.preferAV1LowBitrate.Load() && caps.AV1HW && hasDec("av1") {
+			return videoenc.CodecAV1
+		}
+		if hasDec("h264") {
+			return videoenc.CodecH264
+		}
+		if caps.AV1HW && hasDec("av1") {
+			return videoenc.CodecAV1
+		}
+	}
+	return ""
+}
+
+func (s *SessionScreen) canUseGPUZeroCopy(cap screen.Capturer, scaleFactor float64) bool {
+	if s == nil || cap == nil || s.videoEncFailed || s.gpuZeroCopyDisabled.Load() {
+		return false
+	}
+	if s.videoPolicy.VideoCodecMode == "tiles" || !s.videoPolicy.HardwareEncodeEnabled {
+		return false
+	}
+	if scaleFactor > 0 && scaleFactor < 1.0 {
+		return false
+	}
+	if screen.RegionMaskAvailable() {
+		return false
+	}
+	gfc, ok := cap.(screen.GPUFrameCapturer)
+	if !ok || !gfc.CanZeroCopyGPU() {
+		return false
+	}
+	s.videoEncMu.Lock()
+	enc := s.videoEnc
+	s.videoEncMu.Unlock()
+	return enc != nil && enc.IsHardware()
+}
+
+func (s *SessionScreen) tryEncodeGPUFrame(
+	texPtr uintptr,
+	width, height int,
+	rtpMime string,
+) (hvidPayload []byte, sentViaRTP bool, ok bool) {
+	targetCodec := s.selectTargetVideoCodec(rtpMime)
+	if targetCodec == "" || texPtr == 0 {
+		return nil, false, false
+	}
+
+	ew, eh := videoenc.AlignEvenDimensions(width, height)
+	s.videoEncMu.Lock()
+	enc := s.videoEnc
+	s.videoEncMu.Unlock()
+	if enc == nil || !enc.IsHardware() || s.videoEncW != ew || s.videoEncH != eh || s.videoEncCodec != targetCodec {
+		return nil, false, false
+	}
+
+	if s.forceKeyFrame.Swap(false) {
+		enc.ForceKeyframe()
+	}
+
+	pts := time.Duration(time.Now().UnixNano())
+	sample, err := enc.EncodeD3D11Texture(texPtr, pts)
+	if err != nil {
+		log.Printf("[remote-session-screen] EncodeD3D11Texture (%s) falhou, voltando para EncodeBGRA: %v\n", enc.Name(), err)
+		return nil, false, false
+	}
+	if sample == nil || len(sample.Data) == 0 {
+		return nil, true, true
+	}
+
+	if rtpMime != "" && s.webrtcSendVideo != nil {
+		s.activeVideoPath.Store("webrtc-rtp-zerocopy")
+		if s.webrtcSendVideo(enc.Codec(), sample.Data, sample.Duration) {
+			return sample.Data, true, true
+		}
+	}
+
+	if s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load() {
+		s.activeVideoPath.Store("nats-webcodecs-zerocopy")
+		codecID := HvidCodecH264
+		if enc.Codec() == videoenc.CodecAV1 {
+			codecID = HvidCodecAV1
+		}
+		return EncodeHvidPayload(codecID, sample.IsKeyframe, enc.IsHardware(), sample.Data), false, true
+	}
+
+	return nil, false, false
+}
+
+func (s *SessionScreen) tryEncodeVideoFrame(
+	frame *screen.Frame,
+	width, height int,
+	pooled bool,
+	rtpMime string,
+) (hvidPayload []byte, sentViaRTP bool, ok bool) {
+	targetCodec := s.selectTargetVideoCodec(rtpMime)
+	if targetCodec == "" {
+		return nil, false, false
+	}
+
+	ew, eh := videoenc.AlignEvenDimensions(width, height)
+	s.videoEncMu.Lock()
+	enc := s.videoEnc
+	needInit := enc == nil || s.videoEncW != ew || s.videoEncH != eh || s.videoEncCodec != targetCodec
+	if needInit {
+		if enc != nil {
+			_ = enc.Close()
+			s.videoEnc = nil
+			enc = nil
+		}
+		var d3dPtr uintptr
+		if cap := s.currentCapturer(); cap != nil {
+			if gfc, ok := cap.(interface{ D3D11Device() uintptr }); ok {
+				d3dPtr = gfc.D3D11Device()
+			}
+		}
+		fps := s.quality.Current().EffectiveFps()
+		if fps <= 0 {
+			fps = 30
+		}
+		bitrateKbps := 4000
+		if snap := s.BandwidthSnapshot(); snap.CeilingKbps > 0 {
+			bitrateKbps = int(snap.CeilingKbps)
+			if bitrateKbps < 500 {
+				bitrateKbps = 500
+			} else if bitrateKbps > 20000 {
+				bitrateKbps = 20000
+			}
+		}
+		created, err := videoenc.NewEncoder(videoenc.Config{
+			Codec:          targetCodec,
+			Width:          ew,
+			Height:         eh,
+			FPS:            fps,
+			BitrateKbps:    bitrateKbps,
+			LowLatency:     true,
+			D3D11DevicePtr: d3dPtr,
+		}, videoenc.SelectOptions{
+			Mode:                    s.videoPolicy.VideoCodecMode,
+			HardwareEncodeEnabled:   s.videoPolicy.HardwareEncodeEnabled,
+			OpenH264FallbackEnabled: s.videoPolicy.OpenH264FallbackEnabled,
+		})
+		if err != nil {
+			s.videoEncFailed = true
+			s.videoEncMu.Unlock()
+			log.Printf("[remote-session-screen] videoenc indisponível (%s), usando Dirty-Rect WebP/JPEG: %v\n", targetCodec, err)
+			return nil, false, false
+		}
+		enc = created
+		s.videoEnc = enc
+		s.videoEncW = ew
+		s.videoEncH = eh
+		s.videoEncCodec = targetCodec
+		enc.ForceKeyframe()
+
+		s.activeVideoCodec.Store(string(enc.Codec()))
+		s.activeVideoBackend.Store(enc.Name())
+		s.activeVideoHW.Store(enc.IsHardware())
+		if rtpMime != "" {
+			s.activeVideoPath.Store("webrtc-rtp")
+		} else {
+			s.activeVideoPath.Store("nats-webcodecs")
+		}
+		log.Printf("[remote-session-screen] videoenc ativo: codec=%s backend=%s hw=%v %dx%d bitrate=%dkbps\n",
+			enc.Codec(), enc.Name(), enc.IsHardware(), ew, eh, bitrateKbps)
+	}
+	s.videoEncMu.Unlock()
+
+	if s.forceKeyFrame.Swap(false) {
+		enc.ForceKeyframe()
+	}
+
+	pts := time.Duration(time.Now().UnixNano())
+	sample, err := enc.EncodeBGRA(frame.Data, frame.Stride, pts)
+	if err != nil {
+		log.Printf("[remote-session-screen] erro EncodeBGRA (%s), fallback para tiles: %v\n", enc.Name(), err)
+		s.videoEncMu.Lock()
+		if s.videoEnc == enc {
+			_ = enc.Close()
+			s.videoEnc = nil
+		}
+		s.videoEncFailed = true
+		s.videoEncMu.Unlock()
+		// Não devolve frame ao pool aqui: caller cairá no pipeline JPEG/WebP e devolverá após encode.
+		return nil, false, false
+	}
+	if sample == nil || len(sample.Data) == 0 {
+		if pooled {
+			screen.PutPooledFrame(frame)
+		}
+		return nil, true, true
+	}
+
+	if rtpMime != "" && s.webrtcSendVideo != nil {
+		s.activeVideoPath.Store("webrtc-rtp")
+		if s.webrtcSendVideo(enc.Codec(), sample.Data, sample.Duration) {
+			if pooled {
+				screen.PutPooledFrame(frame)
+			}
+			return sample.Data, true, true
+		}
+	}
+
+	// Caminho NATS WebCodecs ("HVID")
+	if s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load() {
+		s.activeVideoPath.Store("nats-webcodecs")
+		codecID := HvidCodecH264
+		if enc.Codec() == videoenc.CodecAV1 {
+			codecID = HvidCodecAV1
+		}
+		out := EncodeHvidPayload(codecID, sample.IsKeyframe, enc.IsHardware(), sample.Data)
+		if pooled {
+			screen.PutPooledFrame(frame)
+		}
+		return out, false, true
+	}
+
+	return nil, false, false
 }

@@ -2614,10 +2614,14 @@ function dataUrlToBase64(dataUrl) {
 
 // Icone de arquivo (PDF, zip...) quando nao ha miniatura de imagem.
 var ATTACHMENT_FILE_ICON_SVG = '<svg viewBox="0 -960 960 960" width="22" height="22" fill="none" aria-hidden="true" focusable="false"><path d="M240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h287q16 0 30.5 6t25.5 17l194 194q11 11 17 25.5t6 30.5v447q0 33-23.5 56.5T720-80H240Zm280-560v-160H240v640h480v-440H560q-17 0-28.5-11.5T520-640ZM240-800v200-200 640-640Z" fill="currentColor" /></svg>';
+var ATTACHMENT_SETTINGS_TTL_MS = 60 * 1000;
 var commentAttachmentSettings = null;
+var commentAttachmentSettingsFetchedAt = 0;
 
 async function ensureCommentAttachmentSettings() {
-  if (commentAttachmentSettings) return commentAttachmentSettings;
+  if (commentAttachmentSettings && (Date.now() - commentAttachmentSettingsFetchedAt) < ATTACHMENT_SETTINGS_TTL_MS) {
+    return commentAttachmentSettings;
+  }
   try {
     var raw = await appApi().TicketCommentAttachmentSettings();
     var parsed = raw;
@@ -2625,9 +2629,11 @@ async function ensureCommentAttachmentSettings() {
       try { parsed = JSON.parse(raw); } catch (_) { parsed = null; }
     }
     commentAttachmentSettings = parsed && typeof parsed === 'object' ? parsed : null;
+    if (commentAttachmentSettings) commentAttachmentSettingsFetchedAt = Date.now();
   } catch (err) {
     // Sem policy do servidor: cai no padrao local (o backend revalida sempre).
     commentAttachmentSettings = null;
+    commentAttachmentSettingsFetchedAt = 0;
   }
   return commentAttachmentSettings;
 }
@@ -2638,11 +2644,18 @@ function commentAttachmentLimitBytes() {
 }
 
 function commentAttachmentAllowed(contentType) {
+  var wanted = String(contentType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+  if (commentAttachmentSettings && commentAttachmentSettings.filterMode === 'denylist') {
+    var blocked = commentAttachmentSettings.blockedContentTypes || [];
+    for (var j = 0; j < blocked.length; j++) {
+      if (String(blocked[j]).split(';')[0].trim().toLowerCase() === wanted) return false;
+    }
+    return true;
+  }
   var list = (commentAttachmentSettings && commentAttachmentSettings.allowedContentTypes) || [];
   if (!list.length) return true;
-  var wanted = String(contentType || '').toLowerCase();
   for (var i = 0; i < list.length; i++) {
-    if (String(list[i]).toLowerCase() === wanted) return true;
+    if (String(list[i]).split(';')[0].trim().toLowerCase() === wanted) return true;
   }
   return false;
 }
@@ -2980,19 +2993,23 @@ function commentAttachmentsUploading() {
 // chamado já ter sido criado, com o anexo perdido e sem explicação.
 var ticketAttachmentSettings = null;
 var ticketAttachmentSettingsLoaded = false;
+var ticketAttachmentSettingsFetchedAt = 0;
 // Promise em voo: dois anexos escolhidos em sequência compartilham UMA busca em
 // vez de o segundo passar sem policy (e sem validação).
 var ticketAttachmentSettingsPending = null;
 
-// ensureTicketAttachmentSettings busca a policy UMA vez. Sem ela (binding
-// ausente, servidor sem policy, erro de rede) NÃO bloqueia nada: o backend
-// revalida no upload e o padrão local só serve para dar uma mensagem melhor.
+// ensureTicketAttachmentSettings busca a policy com TTL curto (60s). Sem ela
+// (binding ausente, servidor sem policy, erro de rede) NÃO bloqueia nada: o
+// backend revalida no upload e o padrão local só serve para dar uma mensagem melhor.
 function ensureTicketAttachmentSettings() {
-  if (ticketAttachmentSettingsLoaded) return Promise.resolve(ticketAttachmentSettings);
+  if (ticketAttachmentSettingsLoaded && (Date.now() - ticketAttachmentSettingsFetchedAt) < ATTACHMENT_SETTINGS_TTL_MS) {
+    return Promise.resolve(ticketAttachmentSettings);
+  }
   if (ticketAttachmentSettingsPending) return ticketAttachmentSettingsPending;
   ticketAttachmentSettingsPending = loadTicketAttachmentSettings().then(function (settings) {
     ticketAttachmentSettings = settings;
     ticketAttachmentSettingsLoaded = true;
+    ticketAttachmentSettingsFetchedAt = Date.now();
     ticketAttachmentSettingsPending = null;
     return settings;
   });
@@ -3037,12 +3054,19 @@ function ticketAttachmentLimitBytes() {
 }
 
 function ticketAttachmentAllowed(contentType) {
+  var wanted = String(contentType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+  if (ticketAttachmentSettings && ticketAttachmentSettings.filterMode === 'denylist') {
+    var blocked = ticketAttachmentSettings.blockedContentTypes || [];
+    for (var j = 0; j < blocked.length; j += 1) {
+      if (String(blocked[j]).split(';')[0].trim().toLowerCase() === wanted) return false;
+    }
+    return true;
+  }
   var list = (ticketAttachmentSettings && ticketAttachmentSettings.allowedContentTypes) || [];
   // Settings indisponíveis => lista vazia => não bloqueia.
   if (!list.length) return true;
-  var wanted = String(contentType || '').toLowerCase();
   for (var i = 0; i < list.length; i += 1) {
-    if (String(list[i]).toLowerCase() === wanted) return true;
+    if (String(list[i]).split(';')[0].trim().toLowerCase() === wanted) return true;
   }
   return false;
 }

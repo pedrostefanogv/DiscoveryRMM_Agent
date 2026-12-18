@@ -1,0 +1,171 @@
+package videoenc
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Codec identifica o codec de vídeo suportado pelo pipeline de streaming.
+type Codec string
+
+const (
+	CodecH264 Codec = "h264"
+	CodecAV1  Codec = "av1"
+)
+
+// ErrNoVideoEncoder é retornado quando nenhum encoder de vídeo (HW ou OpenH264)
+// pôde ser inicializado; o chamador deve cair para Dirty-Rect WebP/JPEG.
+var ErrNoVideoEncoder = errors.New("nenhum encoder de vídeo disponível")
+
+// Config define os parâmetros de inicialização do encoder.
+type Config struct {
+	Codec       Codec
+	Width       int
+	Height      int
+	FPS         int
+	BitrateKbps int
+	LowLatency  bool
+	// D3D11DevicePtr opcional (*ID3D11Device) para zero-copy GPU no Windows.
+	D3D11DevicePtr uintptr
+}
+
+// SelectOptions controla a cascata de seleção de encoder.
+type SelectOptions struct {
+	Mode                    string // "auto" | "h264" | "av1" | "tiles"
+	HardwareEncodeEnabled   bool
+	OpenH264FallbackEnabled bool
+}
+
+// Capabilities descreve os encoders disponíveis na máquina.
+type Capabilities struct {
+	GPUVendor  string
+	H264HW     bool
+	AV1HW      bool
+	HWBackends []string
+}
+
+// EncodedSample representa um quadro codificado pronto para RTP ou "HVID".
+type EncodedSample struct {
+	Data       []byte
+	Duration   time.Duration
+	IsKeyframe bool
+}
+
+// VideoEncoder abstrai encoders de hardware (NVENC/AMF/QSV/MF/VideoToolbox) e
+// fallback CPU (OpenH264).
+type VideoEncoder interface {
+	Name() string
+	Codec() Codec
+	IsHardware() bool
+	EncodeBGRA(bgra []byte, stride int, pts time.Duration) (*EncodedSample, error)
+	EncodeD3D11Texture(texPtr uintptr, pts time.Duration) (*EncodedSample, error)
+	SetBitrate(kbps int) error
+	ForceKeyframe()
+	Close() error
+}
+
+// AlignEvenDimensions garante dimensões pares (exigência do formato NV12/I420).
+func AlignEvenDimensions(w, h int) (int, int) {
+	w = w &^ 1
+	h = h &^ 1
+	if w < 2 {
+		w = 2
+	}
+	if h < 2 {
+		h = 2
+	}
+	return w, h
+}
+
+type backendConstructor func(cfg Config) (VideoEncoder, error)
+
+var (
+	directHWFactory func(cfg Config) (VideoEncoder, error)
+	osHWFactory     func(cfg Config) (VideoEncoder, error)
+	openh264Factory func(cfg Config) (VideoEncoder, error)
+	probeHook       func() Capabilities
+)
+
+// ProbeCapabilities retorna as capacidades de codificação por hardware do host.
+func ProbeCapabilities() Capabilities {
+	if probeHook != nil {
+		return probeHook()
+	}
+	return Capabilities{}
+}
+
+// NewEncoder seleciona o melhor encoder disponível conforme a política e o hardware.
+func NewEncoder(cfg Config, opts SelectOptions) (VideoEncoder, error) {
+	if opts.Mode == "tiles" {
+		return nil, ErrNoVideoEncoder
+	}
+	cfg.Width, cfg.Height = AlignEvenDimensions(cfg.Width, cfg.Height)
+	if cfg.FPS <= 0 {
+		cfg.FPS = 30
+	}
+	if cfg.BitrateKbps <= 0 {
+		cfg.BitrateKbps = 4000
+	}
+
+	var order []Codec
+	switch cfg.Codec {
+	case CodecAV1:
+		order = []Codec{CodecAV1}
+	case CodecH264:
+		order = []Codec{CodecH264}
+	default:
+		switch opts.Mode {
+		case "av1":
+			order = []Codec{CodecAV1}
+		case "h264":
+			order = []Codec{CodecH264}
+		default: // "auto": prefere AV1 HW se disponível, depois H.264 HW
+			caps := ProbeCapabilities()
+			if caps.AV1HW {
+				order = []Codec{CodecAV1, CodecH264}
+			} else {
+				order = []Codec{CodecH264}
+			}
+		}
+	}
+
+	var lastErr error
+	if opts.HardwareEncodeEnabled {
+		for _, codec := range order {
+			c := cfg
+			c.Codec = codec
+			if directHWFactory != nil {
+				if enc, err := directHWFactory(c); err == nil && enc != nil {
+					return enc, nil
+				} else if err != nil {
+					lastErr = err
+				}
+			}
+			if osHWFactory != nil {
+				if enc, err := osHWFactory(c); err == nil && enc != nil {
+					return enc, nil
+				} else if err != nil {
+					lastErr = err
+				}
+			}
+		}
+	}
+
+	// Fallback CPU Cisco OpenH264 (apenas H.264).
+	allowsH264 := cfg.Codec == CodecH264 || (cfg.Codec == "" && opts.Mode != "av1")
+	if opts.OpenH264FallbackEnabled && allowsH264 && openh264Factory != nil {
+		c := cfg
+		c.Codec = CodecH264
+		if enc, err := openh264Factory(c); err == nil && enc != nil {
+			return enc, nil
+		} else if err != nil {
+			lastErr = err
+		}
+	}
+
+	if lastErr != nil {
+		return nil, fmt.Errorf("%w (mode=%q): %v", ErrNoVideoEncoder, opts.Mode, lastErr)
+	}
+	return nil, fmt.Errorf("%w (mode=%q)", ErrNoVideoEncoder, opts.Mode)
+}

@@ -150,6 +150,15 @@ func NewDXGIGoD3dCapturer(monitorIndex int) (Capturer, error) {
 	return NewDXGIGoD3dCapturerMode(monitorIndex, true)
 }
 
+// D3D11Device retorna o ponteiro nativo (*ID3D11Device) para compartilhamento
+// zero-copy com encoders de vídeo por hardware (Media Foundation / NVENC / AMF / QSV).
+func (c *dxgiGoD3dCapturer) D3D11Device() uintptr {
+	if c == nil || c.device == nil {
+		return 0
+	}
+	return uintptr(unsafe.Pointer(c.device))
+}
+
 // NewDXGIGoD3dCapturerMode cria um capturador DXGI usando go-d3d.
 // drawCursor=true desenha o cursor no frame (comportamento antigo/compatível);
 // drawCursor=false deixa o frame limpo (cursor enviado separadamente pelo viewer).

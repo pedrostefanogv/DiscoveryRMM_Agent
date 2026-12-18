@@ -49,32 +49,19 @@ func TestCodecSelectorJPEGNaoReportaErro(t *testing.T) {
 	}
 }
 
-// TestCodecSelectorH264FalhaExplicito é o teste da lição do incidente: pedir
-// H.264 tem de devolver erro, nunca JPEG silencioso.
-func TestCodecSelectorH264FalhaExplicito(t *testing.T) {
+// TestCodecSelectorH264NaoRetornaErroDeLicenca verifica que h264/avc/av1 não são mais
+// recusados por erro de licença (o streaming de vídeo usa videoenc e o selector
+// entrega fallback WebP/JPEG utilizável).
+func TestCodecSelectorH264NaoRetornaErroDeLicenca(t *testing.T) {
 	cs := NewCodecSelector()
-	enc, err := cs.SelectChecked("h264")
-	if err == nil {
-		t.Fatal("h264 precisa reportar erro (não é implementado neste agente)")
-	}
-	var unavail *ErrCodecUnavailable
-	if !errors.As(err, &unavail) {
-		t.Fatalf("erro deve ser *ErrCodecUnavailable, veio %T: %v", err, err)
-	}
-	if unavail.Codec != "h264" {
-		t.Fatalf("codec no erro deve ser h264, veio %q", unavail.Codec)
-	}
-	if unavail.Reason == "" {
-		t.Fatal("o motivo precisa ser informado ao operador")
-	}
-	// O fallback AINDA entrega um encoder utilizável: a sessão não pode
-	// quebrar só porque o codec pedido não existe.
-	if enc == nil || enc.Name() != "jpeg" {
-		t.Fatalf("deve entregar fallback jpeg utilizável, veio %v", enc)
-	}
-	// Alias AVC.
-	if _, err := cs.SelectChecked("avc"); err == nil {
-		t.Fatal("avc deve ser tratado como h264 (erro explícito)")
+	for _, name := range []string{"h264", "avc", "av1"} {
+		enc, err := cs.SelectChecked(name)
+		if err != nil {
+			t.Fatalf("%q não deveria mais retornar erro: %v", name, err)
+		}
+		if enc == nil {
+			t.Fatalf("%q deve entregar encoder fallback não-nulo", name)
+		}
 	}
 }
 

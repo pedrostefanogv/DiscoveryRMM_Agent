@@ -105,7 +105,9 @@ func (a *App) supportChatAttachmentPolicy() map[string]any {
 	policy := a.cachedSupportChatAttachmentPolicy()
 	return map[string]any{
 		"enabled":             policy.Enabled,
+		"filterMode":          policy.FilterMode,
 		"allowedContentTypes": policy.AllowedContentTypes,
+		"blockedContentTypes": policy.BlockedContentTypes,
 		"maxFileSizeBytes":    policy.MaxFileSizeBytes,
 	}
 }
