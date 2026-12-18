@@ -46,18 +46,21 @@ var (
 
 // InputEvent representa um evento de input do viewer (contrato canônico v1).
 type InputEvent struct {
-	Version     int            `json:"version"`
-	Type        string         `json:"type"` // mouse.move|mouse.down|mouse.up|mouse.wheel|key.down|key.up|clipboard
-	FrameWidth  int            `json:"frameWidth"`
-	FrameHeight int            `json:"frameHeight"`
-	X           int            `json:"x"`
-	Y           int            `json:"y"`
-	Button      int            `json:"button"` // 0=left, 1=middle, 2=right
-	DeltaX      int            `json:"deltaX"`
-	DeltaY      int            `json:"deltaY"`
-	Code        string         `json:"code"` // KeyboardEvent.code
-	Key         string         `json:"key"`  // KeyboardEvent.key
-	Modifiers   InputModifiers `json:"modifiers"`
+	Version     int    `json:"version"`
+	Type        string `json:"type"` // mouse.move|mouse.down|mouse.up|mouse.wheel|key.down|key.up|clipboard
+	FrameWidth  int    `json:"frameWidth"`
+	FrameHeight int    `json:"frameHeight"`
+	X           int    `json:"x"`
+	Y           int    `json:"y"`
+	Button      int    `json:"button"` // 0=left, 1=middle, 2=right
+	// deltaX/deltaY chegam do browser como FLOAT (e.deltaY pode ser 9.35, etc.).
+	// Eram int: todo wheel fracionário falhava no Unmarshal ("cannot unmarshal
+	// number 9.35 into ... of type int") e caía no parser legado a cada evento.
+	DeltaX    float64        `json:"deltaX"`
+	DeltaY    float64        `json:"deltaY"`
+	Code      string         `json:"code"` // KeyboardEvent.code
+	Key       string         `json:"key"`  // KeyboardEvent.key
+	Modifiers InputModifiers `json:"modifiers"`
 	// Combo é o id canônico de uma combinação de teclas especiais (ex.:
 	// "ctrl+alt+del"), usado pelo type "key.combo" no contrato v1.
 	Combo    string `json:"combo"`
@@ -418,7 +421,7 @@ func (c *InputController) HandleInput(data []byte) {
 	switch evt.Type {
 	case "mouse.move", "key.down", "key.up":
 	default:
-		log.Printf("[input-controller] recebido: type=%s x=%d y=%d button=%d deltaX=%d deltaY=%d",
+		log.Printf("[input-controller] recebido: type=%s x=%d y=%d button=%d deltaX=%.1f deltaY=%.1f",
 			evt.Type, evt.X, evt.Y, evt.Button, evt.DeltaX, evt.DeltaY)
 	}
 
@@ -491,13 +494,27 @@ func (c *InputController) handleMouseClick(evt *InputEvent, down bool) {
 }
 
 func (c *InputController) handleMouseWheel(evt *InputEvent) {
-	delta := int16(evt.DeltaY)
+	delta := wheelDeltaToInt16(evt.DeltaY)
 	if delta == 0 {
-		delta = int16(evt.DeltaX)
+		delta = wheelDeltaToInt16(evt.DeltaX)
 	}
 	if err := injectMouseWheel(delta); err != nil {
 		c.logInputFailure("mouse wheel", err)
 	}
+}
+
+// wheelDeltaToInt16 converte o delta do wheel (float, e às vezes maior que a
+// faixa do int16) para o valor que o SendInput aceita. O cast direto int16(v)
+// podia "dar a volta" (ex.: 40000 → -25536) e inverter o sentido do scroll.
+func wheelDeltaToInt16(v float64) int16 {
+	r := math.Round(v)
+	if r > math.MaxInt16 {
+		return math.MaxInt16
+	}
+	if r < math.MinInt16 {
+		return math.MinInt16
+	}
+	return int16(r)
 }
 
 // handleKey processa um evento de teclado do viewer (formato v1 e legado).
@@ -788,12 +805,12 @@ func (c *InputController) handleLegacyInput(data []byte) {
 		dx, _ := toFloat64(raw["deltaX"])
 		dy, _ := toFloat64(raw["deltaY"])
 		if dy != 0 {
-			if err := screen.InjectMouseWheel(int16(dy)); err != nil {
-				log.Printf("[input-controller] wheel falhou (dy=%d): %v", int(dy), err)
+			if err := screen.InjectMouseWheel(wheelDeltaToInt16(dy)); err != nil {
+				log.Printf("[input-controller] wheel falhou (dy=%.1f): %v", dy, err)
 			}
 		} else if dx != 0 {
-			if err := screen.InjectMouseWheel(int16(dx)); err != nil {
-				log.Printf("[input-controller] wheel falhou (dx=%d): %v", int(dx), err)
+			if err := screen.InjectMouseWheel(wheelDeltaToInt16(dx)); err != nil {
+				log.Printf("[input-controller] wheel falhou (dx=%.1f): %v", dx, err)
 			}
 		}
 	case "keydown":

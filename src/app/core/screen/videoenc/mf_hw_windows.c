@@ -63,9 +63,13 @@ struct MFHWEncoder {
     DiscICodecAPI* codec_api;
     IMFDXGIDeviceManager* dev_mgr;
 
-    ID3D11Device* d3d_dev;
-    ID3D11DeviceContext* d3d_ctx;
-    int owns_d3d;
+	ID3D11Device* d3d_dev;
+	ID3D11DeviceContext* d3d_ctx;
+	int owns_d3d;
+	// device_shared: 1 quando usamos o MESMO ID3D11Device do capturer (textura
+	// zero-copy é válida). Se o MF precisou criar um device próprio com
+	// VIDEO_SUPPORT, texturas do capturer NÃO podem ser usadas (outro device).
+	int device_shared;
 
     ID3D11VideoDevice* vid_dev;
     ID3D11VideoContext* vid_ctx;
@@ -236,12 +240,29 @@ void mf_hw_probe(MFHWCapabilities* out_caps) {
     if (hr_com == S_OK) CoUninitialize();
 }
 
-static HRESULT init_video_processor(MFHWEncoder* enc) {
+// O device expõe ID3D11VideoDevice? Só devices criados com
+// D3D11_CREATE_DEVICE_VIDEO_SUPPORT (ou drivers que exponham a interface)
+// respondem. O device do capturer go-d3d é criado com flags=0 →
+// QueryInterface devolve E_NOINTERFACE (0x80004002).
+static int d3d11_supports_video_device(ID3D11Device* dev) {
+    if (!dev) return 0;
+    ID3D11VideoDevice* vd = NULL;
+    HRESULT hr = ID3D11Device_QueryInterface(dev, &DISC_IID_ID3D11VideoDevice, (void**)&vd);
+    if (FAILED(hr) || !vd) return 0;
+    ID3D11VideoDevice_Release(vd);
+    return 1;
+}
+
+static HRESULT init_video_processor(MFHWEncoder* enc, const char** stage) {
+    if (stage) *stage = "QueryInterface(ID3D11VideoDevice)";
     HRESULT hr = ID3D11Device_QueryInterface(enc->d3d_dev, &DISC_IID_ID3D11VideoDevice, (void**)&enc->vid_dev);
     if (FAILED(hr)) return hr;
 
+    if (stage) *stage = "QueryInterface(ID3D11VideoContext)";
     hr = ID3D11DeviceContext_QueryInterface(enc->d3d_ctx, &DISC_IID_ID3D11VideoContext, (void**)&enc->vid_ctx);
     if (FAILED(hr)) return hr;
+
+    if (stage) *stage = "CreateVideoProcessorEnumerator";
 
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc;
     memset(&desc, 0, sizeof(desc));
@@ -255,9 +276,11 @@ static HRESULT init_video_processor(MFHWEncoder* enc) {
     hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(enc->vid_dev, &desc, &enc->vp_enum);
     if (FAILED(hr)) return hr;
 
+    if (stage) *stage = "CreateVideoProcessor";
     hr = ID3D11VideoDevice_CreateVideoProcessor(enc->vid_dev, enc->vp_enum, 0, &enc->vp);
     if (FAILED(hr)) return hr;
 
+    if (stage) *stage = "CreateTexture2D(BGRA)";
     D3D11_TEXTURE2D_DESC bgra_desc;
     memset(&bgra_desc, 0, sizeof(bgra_desc));
     bgra_desc.Width = (UINT)enc->width;
@@ -271,6 +294,7 @@ static HRESULT init_video_processor(MFHWEncoder* enc) {
     hr = ID3D11Device_CreateTexture2D(enc->d3d_dev, &bgra_desc, NULL, &enc->staging_bgra);
     if (FAILED(hr)) return hr;
 
+    if (stage) *stage = "CreateTexture2D(NV12)";
     D3D11_TEXTURE2D_DESC nv12_desc;
     memset(&nv12_desc, 0, sizeof(nv12_desc));
     nv12_desc.Width = (UINT)enc->width;
@@ -289,12 +313,14 @@ static HRESULT init_video_processor(MFHWEncoder* enc) {
         if (FAILED(hr)) return hr;
     }
 
+    if (stage) *stage = "CreateVideoProcessorOutputView";
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd;
     memset(&ovd, 0, sizeof(ovd));
     ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
     hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(enc->vid_dev, (ID3D11Resource*)enc->nv12_tex, enc->vp_enum, &ovd, &enc->nv12_out_view);
     if (FAILED(hr)) return hr;
 
+    if (stage) *stage = "CreateTexture2D(NV12 staging)";
     D3D11_TEXTURE2D_DESC st_nv12 = nv12_desc;
     st_nv12.Usage = D3D11_USAGE_STAGING;
     st_nv12.BindFlags = 0;
@@ -337,11 +363,12 @@ MFHWEncoder* mf_hw_create(
     enc->mf_started = 1;
 
     if (d3d11_device_ptr != 0) {
-        enc->d3d_dev = (ID3D11Device*)d3d11_device_ptr;
-        ID3D11Device_AddRef(enc->d3d_dev);
-        ID3D11Device_GetImmediateContext(enc->d3d_dev, &enc->d3d_ctx);
-        enc->owns_d3d = 0;
-    } else {
+		enc->d3d_dev = (ID3D11Device*)d3d11_device_ptr;
+		ID3D11Device_AddRef(enc->d3d_dev);
+		ID3D11Device_GetImmediateContext(enc->d3d_dev, &enc->d3d_ctx);
+		enc->owns_d3d = 0;
+		enc->device_shared = 1;
+	} else {
         D3D_FEATURE_LEVEL fl;
         UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, NULL, 0, D3D11_SDK_VERSION, &enc->d3d_dev, &fl, &enc->d3d_ctx);
@@ -351,6 +378,35 @@ MFHWEncoder* mf_hw_create(
             return NULL;
         }
         enc->owns_d3d = 1;
+    }
+
+    // BUG DE HARDWARE (2026-12-18): o device do capturer go-d3d é criado com
+    // flags=0 (sem D3D11_CREATE_DEVICE_VIDEO_SUPPORT). O QueryInterface de
+    // ID3D11VideoDevice devolvia E_NOINTERFACE (0x80004002) e o MF falhava
+    // ANTES de enumerar o MFT — mesmo havendo encoder de hardware no host, o
+    // agent caía para o OpenH264 (software). Se o device recebido não expõe a
+    // interface de vídeo, criamos um DEVICE PRÓPRIO com VIDEO_SUPPORT|BGRA só
+    // para o VideoProcessor/encode (o caminho por BGRA usa staging +
+    // UpdateSubresource e funciona nesse device).
+    if (!d3d11_supports_video_device(enc->d3d_dev)) {
+        if (enc->d3d_ctx) {
+            ID3D11DeviceContext_Release(enc->d3d_ctx);
+            enc->d3d_ctx = NULL;
+        }
+        if (enc->d3d_dev) {
+            ID3D11Device_Release(enc->d3d_dev);
+            enc->d3d_dev = NULL;
+        }
+        D3D_FEATURE_LEVEL fl2;
+        UINT flags2 = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags2, NULL, 0, D3D11_SDK_VERSION, &enc->d3d_dev, &fl2, &enc->d3d_ctx);
+        if (FAILED(hr)) {
+            set_err(out_err, out_err_cap, "D3D11CreateDevice(VIDEO_SUPPORT) failed", hr);
+            mf_hw_destroy(enc);
+            return NULL;
+        }
+        enc->owns_d3d = 1;
+        enc->device_shared = 0;
     }
 
     ID3D10Multithread* mt = NULL;
@@ -373,9 +429,12 @@ MFHWEncoder* mf_hw_create(
         return NULL;
     }
 
-    hr = init_video_processor(enc);
+    const char* vp_stage = NULL;
+    hr = init_video_processor(enc, &vp_stage);
     if (FAILED(hr)) {
-        set_err(out_err, out_err_cap, "init_video_processor failed", hr);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "init_video_processor(%s) failed", vp_stage ? vp_stage : "?");
+        set_err(out_err, out_err_cap, msg, hr);
         mf_hw_destroy(enc);
         return NULL;
     }
@@ -770,6 +829,10 @@ int mf_hw_set_bitrate(MFHWEncoder* enc, int bitrate_kbps) {
     HRESULT hr = DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonMeanBitRate, &v);
     if (SUCCEEDED(hr)) enc->bitrate_kbps = bitrate_kbps;
     return SUCCEEDED(hr) ? 0 : -1;
+}
+
+int mf_hw_device_shared(MFHWEncoder* enc) {
+    return enc ? enc->device_shared : 0;
 }
 
 void mf_hw_last_sample_info(MFHWEncoder* enc, MFHWLastSampleInfo* out) {

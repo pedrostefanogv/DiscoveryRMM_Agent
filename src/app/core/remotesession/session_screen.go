@@ -2154,7 +2154,19 @@ func (s *SessionScreen) canUseGPUZeroCopy(cap screen.Capturer, scaleFactor float
 	s.videoEncMu.Lock()
 	enc := s.videoEnc
 	s.videoEncMu.Unlock()
-	return enc != nil && enc.IsHardware()
+	if enc == nil || !enc.IsHardware() {
+		return false
+	}
+	// Encoder de hardware que teve de criar um device D3D11 próprio (ex.: MF
+	// quando o device do capturer não expõe ID3D11VideoDevice) não pode
+	// receber a TEXTURA do capturer: recurso D3D11 de outro device → o
+	// EncodeD3D11Texture falharia e o flag gpuZeroCopyDisabled ficaria ligado.
+	// Nesse caso o pipeline usa o caminho BGRA (UpdateSubresource), que
+	// funciona no device próprio.
+	if ts, ok := any(enc).(interface{ SharesCapturerDevice() bool }); ok && !ts.SharesCapturerDevice() {
+		return false
+	}
+	return true
 }
 
 func (s *SessionScreen) tryEncodeGPUFrame(

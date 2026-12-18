@@ -56,6 +56,10 @@ type mfHWEncoder struct {
 	seqHeaderLogged bool
 	nonAnnexBWarned bool
 	prependLogged   bool
+	// sharedDevice: true quando o MF usa o MESMO ID3D11Device do capturer. Se o
+	// MF criou device próprio com VIDEO_SUPPORT (capturer sem VIDEO_SUPPORT),
+	// texturas do capturer NÃO podem ser passadas a este encoder.
+	sharedDevice bool
 }
 
 func newMFHWEncoder(cfg Config) (VideoEncoder, error) {
@@ -86,16 +90,23 @@ func newMFHWEncoder(cfg Config) (VideoEncoder, error) {
 		name = "mf-hw"
 	}
 	return &mfHWEncoder{
-		handle: h,
-		name:   name,
-		codec:  cfg.Codec,
-		fps:    cfg.FPS,
+		handle:       h,
+		name:         name,
+		codec:        cfg.Codec,
+		fps:          cfg.FPS,
+		sharedDevice: C.mf_hw_device_shared(h) != 0,
 	}, nil
 }
 
 func (e *mfHWEncoder) Name() string     { return e.name }
 func (e *mfHWEncoder) Codec() Codec     { return e.codec }
 func (e *mfHWEncoder) IsHardware() bool { return true }
+
+// SharesCapturerDevice informa se o encoder usa o MESMO device D3D11 do
+// capturer (necessário para zero-copy de textura). Quando o MF precisou criar
+// um device próprio com VIDEO_SUPPORT, uma textura do capturer pertenceria a
+// outro device e o EncodeD3D11Texture falharia — o pipeline deve usar BGRA.
+func (e *mfHWEncoder) SharesCapturerDevice() bool { return e.sharedDevice }
 
 func (e *mfHWEncoder) ForceKeyframe() {
 	e.forceKeyNext.Store(true)

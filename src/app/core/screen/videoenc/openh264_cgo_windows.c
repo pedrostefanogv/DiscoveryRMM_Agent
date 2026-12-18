@@ -95,6 +95,11 @@ typedef void (*PFN_WelsDestroySVCEncoder)(DiscISVCEncoder* pEncoder);
 
 #define DISC_ENCODER_OPTION_BITRATE 5
 #define DISC_ENCODER_OPTION_MAX_BITRATE 6
+// Valores de ENCODER_OPTION em codec_app_def.h (OpenH264 2.4.1):
+//   ENCODER_OPTION_IDR_INTERVAL = 1  (int*, periodo de IDR em frames)
+//   ENCODER_OPTION_RC_FRAME_SKIP = 9 (bool*, permite o RC pular frames)
+#define DISC_ENCODER_OPTION_IDR_INTERVAL 1
+#define DISC_ENCODER_OPTION_RC_FRAME_SKIP 9
 
 typedef struct {
     HMODULE dll;
@@ -168,6 +173,19 @@ static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps
         destroy_fn(enc);
         FreeLibrary(dll);
         return NULL;
+    }
+
+    // DESEMPENHO (2026-12-18): com Initialize(SEncParamBase) o OpenH264 2.4.1
+    // acabava gerando IDR em TODO frame (all-intra: a sonda mostrou SPS+PPS+IDR
+    // em f=0..5). Em tela 1400x990 isso dava encode de ~100-140 ms e o rate
+    // control entrava em iContinualSkipFrames (fps real ~1,6). Definimos
+    // explicitamente o período de IDR (~2 s) — os frames inter passam a ser P —
+    // e desligamos o skip de frames do RC.
+    {
+        int idr_interval = (fps > 0 ? fps : 30) * 2;
+        enc->lpVtbl->SetOption(enc, DISC_ENCODER_OPTION_IDR_INTERVAL, &idr_interval);
+        unsigned char frame_skip = 0;
+        enc->lpVtbl->SetOption(enc, DISC_ENCODER_OPTION_RC_FRAME_SKIP, &frame_skip);
     }
 
     DiscOpenH264* ctx = (DiscOpenH264*)calloc(1, sizeof(DiscOpenH264));

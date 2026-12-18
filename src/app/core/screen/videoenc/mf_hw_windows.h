@@ -98,6 +98,9 @@ typedef struct {
     char msg[160];             // descricao legivel para o log do lado Go
 } MFHWLastSampleInfo;
 
+// 1 = o encoder usa o MESMO ID3D11Device do capturer (textura zero-copy válida).
+// 0 = o MF criou device próprio com VIDEO_SUPPORT (usar EncodeBGRA).
+int mf_hw_device_shared(MFHWEncoder* enc);
 void mf_hw_last_sample_info(MFHWEncoder* enc, MFHWLastSampleInfo* out);
 
 void mf_hw_destroy(MFHWEncoder* enc);
