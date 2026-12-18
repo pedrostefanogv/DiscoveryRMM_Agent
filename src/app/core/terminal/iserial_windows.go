@@ -113,15 +113,20 @@ func NewShellInteractive(shell ShellKind, cols, rows int, onOutput func(string))
 }
 
 // NewShellInteractiveRunAs cria o shell com a identidade pedida e devolve
-// (shell, runAs efetivo, erro). O efetivo vai no term.ready ("user"/"system"/
-// "inherit"): quando runAs=user não há usuário logado, o shell degrada para a
-// identidade herdada com aviso no log (o terminal nunca deixa de abrir).
+// (shell, runAs efetivo, erro).
 func NewShellInteractiveRunAs(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs) (IShell, string, error) {
+	s, info, err := NewShellInteractiveRunAsOpts(shell, cols, rows, onOutput, runAs, nil)
+	return s, info.RunAs, err
+}
+
+// NewShellInteractiveRunAsOpts cria o shell com identidade RunAs e credenciais
+// opcionais (runAs=custom), devolvendo a identidade/elevação efetiva.
+func NewShellInteractiveRunAsOpts(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs, creds *RunAsCredentials) (IShell, RunAsEffectiveInfo, error) {
 	policy := ResolveBackendPolicy()
 	if policy == BackendLegacy {
 		log.Printf("[terminal] backend=legacy forçado por DISCOVERY_TERM_BACKEND")
-		s, err := NewLegacyShellRunAs(shell, cols, rows, onOutput, runAs)
-		return s, EffectiveRunAs(runAs), err
+		s, info, err := NewLegacyShellRunAsOpts(shell, cols, rows, onOutput, runAs, creds)
+		return s, info, err
 	}
 
 	// Fase 5 (spike): console-buffer estilo MeshCentral. Opt-in EXPLICITO —
@@ -129,36 +134,28 @@ func NewShellInteractiveRunAs(shell ShellKind, cols, rows int, onOutput func(str
 	if policy == BackendConsoleBuffer {
 		log.Printf("[terminal] backend=console-buffer (spike) forçado por DISCOVERY_TERM_BACKEND")
 		s, err := NewConsoleBufferShellRunAs(shell, cols, rows, onOutput, runAs)
-		return s, EffectiveRunAs(runAs), err
+		return s, RunAsEffectiveInfo{RunAs: EffectiveRunAs(runAs)}, err
 	}
 
 	if !IsConPTYAvailable() {
 		// Sem as APIs de pseudoconsole não existe alternativa: o console real
 		// (pipes) é o único shell possível nesta máquina.
 		log.Printf("[terminal] ConPTY indisponível neste sistema (requer Windows 10 1809+); usando console real (legacy)")
-		s, err := NewLegacyShellRunAs(shell, cols, rows, onOutput, runAs)
-		return s, EffectiveRunAs(runAs), err
+		s, info, err := NewLegacyShellRunAsOpts(shell, cols, rows, onOutput, runAs, creds)
+		return s, info, err
 	}
 
-	// Hint de saúde vindo do serviço (payload do worker): a máquina acabou de
-	// falhar a escada INTEIRA por injeção de DLL. 2026-10-27 (2ª rodada): em vez
-	// de abrir legacy DIRETO, faz UMA sonda rápida de ConPTY (morte prematura é
-	// detectada em ~20-40ms) — o bloqueio do AV é INTERMITENTE e quando ele já
-	// levantou o shell nasce direto em VT, sem o banner de compatibilidade.
-	// Falhou a sonda → legacy imediato (sem dispatcher, que já falhou junto).
-	// Só vale no modo AUTO: o upgrade forçado (DISCOVERY_TERM_BACKEND=conpty)
-	// precisa tentar de verdade.
 	if policy == BackendAuto && ConptyBlocked() {
 		log.Printf("[terminal] hint: ConPTY bloqueado até %s — sonda única antes do legacy",
 			ConptyBlockedUntil().UTC().Format(time.RFC3339))
-		if s, err := tryConPTYAttempts(shell, cols, rows, onOutput, runAs, 0); err == nil {
+		if s, err := tryConPTYAttemptsOpts(shell, cols, rows, onOutput, runAs, creds, 0); err == nil {
 			// Bloqueio levantou: ConPTY saudável, hint limpo, VT desde o início.
-			return s, shellEffectiveRunAs(s, runAs), nil
+			return s, shellEffectiveRunAsInfo(s, runAs), nil
 		}
 		MarkConptyBlocked("0xC0000142 (probe)")
 		log.Printf("[terminal] hint: sonda ConPTY morreu — iniciando legacy (upgrade automático em ~3s)")
-		s, err := NewLegacyShellRunAs(shell, cols, rows, onOutput, runAs)
-		return s, EffectiveRunAs(runAs), err
+		s, info, err := NewLegacyShellRunAsOpts(shell, cols, rows, onOutput, runAs, creds)
+		return s, info, err
 	}
 
 	// Acumula TODAS as causas: se a escada inteira falhar, o operador precisa
@@ -166,32 +163,23 @@ func NewShellInteractiveRunAs(shell ShellKind, cols, rows int, onOutput func(str
 	var failures []string
 
 	// 1) ConPTY in-process: caminho preferido.
-	if s, err := tryConPTY(shell, cols, rows, onOutput, runAs); err != nil {
+	if s, err := tryConPTYOpts(shell, cols, rows, onOutput, runAs, creds); err != nil {
 		failures = append(failures, "conpty: "+err.Error())
 	} else {
-		// O efetivo REAL vem do shell (tryConPTY pode ter degradado
-		// run-as=user → herdado quando o host rejeitou o token) — reportar
-		// "user" quando o shell roda como SYSTEM enganaria o operador.
-		return s, shellEffectiveRunAs(s, runAs), nil
+		return s, shellEffectiveRunAsInfo(s, runAs), nil
 	}
 
 	// 2) ConPTY isolado em processo filho (dispatcher).
 	if DispatchersAvailable() {
-		if ds, err := tryDispatcher(shell, cols, rows, onOutput, runAs); err != nil {
+		if ds, err := tryDispatcherOpts(shell, cols, rows, onOutput, runAs, creds); err != nil {
 			failures = append(failures, "dispatcher: "+err.Error())
 		} else {
-			// O dispatcher resolve o run-as no processo filho; o pai não vê o
-			// degradé interno — efetivo estimado pelo pedido (o dispatcher
-			// loga o fallback real com [term-dispatcher]).
-			return ds, EffectiveRunAs(runAs), nil
+			return ds, shellEffectiveRunAsInfo(ds, runAs), nil
 		}
 	} else {
 		log.Printf("[terminal] dispatcher desabilitado (DISCOVERY_TERM_DISPATCHER=0)")
 	}
 
-	// 3) ConPTY existe mas não subiu. Entregar o shell de pipe produziria o
-	// terminal "quebrado" (prompt repetindo, nada executa) — melhor falhar com
-	// causa explícita, que o viewer mostra no banner de erro.
 	detail := strings.Join(failures, "; ")
 	if detail == "" {
 		detail = "nenhum backend ConPTY disponivel"
@@ -202,32 +190,19 @@ func NewShellInteractiveRunAs(shell ShellKind, cols, rows int, onOutput func(str
 		if injectionFailure {
 			MarkConptyBlocked("0xC0000142")
 		}
-		s, err := NewLegacyShellRunAs(shell, cols, rows, onOutput, runAs)
-		return s, EffectiveRunAs(runAs), err
+		s, info, err := NewLegacyShellRunAsOpts(shell, cols, rows, onOutput, runAs, creds)
+		return s, info, err
 	}
 
-	// ── Fallback automático: console real quando o ConPTY morre por injeção ──
-	// Padrão medido em campo (2026-10-26, Kaspersky klhk): TODAS as tentativas
-	// ConPTY (in-process e dispatcher) morrem com 0xC0000142 no boot do filho,
-	// enquanto o spawn legacy (CREATE_NEW_CONSOLE + pipes) sobrevive — a
-	// injeção de DLL do AV mata especificamente os filhos do pseudoconsole.
-	// Nesse cenário, um terminal degradado (sem VT: sem setas/TAB/histórico,
-	// com edição local no viewer) é infinitamente melhor que um terminal
-	// morto: degrada AUTOMATICAMENTE e o banner do legacy avisa o operador.
-	// DISCOVERY_TERM_NO_AUTO_LEGACY=1 desliga este fallback.
 	if injectionFailure && !envFlagOn("DISCOVERY_TERM_NO_AUTO_LEGACY") {
 		log.Printf("[terminal] ConPTY morto por injecao de DLL (0xC0000142) em todas as tentativas — degradando automaticamente para o console real: %s", detail)
-		// A escada INTEIRA (in-process + dispatcher) falhou por injeção: registra
-		// o hint para a próxima abertura desta máquina ir direto ao legacy.
 		MarkConptyBlocked("0xC0000142")
-		s, err := NewLegacyShellRunAs(shell, cols, rows, onOutput, runAs)
-		return s, EffectiveRunAs(runAs), err
+		s, info, err := NewLegacyShellRunAsOpts(shell, cols, rows, onOutput, runAs, creds)
+		return s, info, err
 	}
 
-	// A dica da variável de ambiente fica no LOG (diagnóstico), não na mensagem
-	// que chega ao operador no banner do terminal.
 	log.Printf("[terminal] ConPTY indisponivel na pratica (%s); para forcar o console real (pipes, sem VT) use DISCOVERY_TERM_ALLOW_LEGACY=1", detail)
-	return nil, EffectiveRunAs(runAs), fmt.Errorf("nao foi possivel iniciar o terminal ConPTY neste computador (%s)", detail)
+	return nil, RunAsEffectiveInfo{RunAs: EffectiveRunAs(runAs)}, fmt.Errorf("nao foi possivel iniciar o terminal ConPTY neste computador (%s)", detail)
 }
 
 // tryConPTY tenta o ConPTY in-process com retry/backoff. Com runAs=user, o
@@ -235,28 +210,31 @@ func NewShellInteractiveRunAs(shell ShellKind, cols, rows int, onOutput func(str
 // recorrente do CreateProcessAsUserW (token rejeitado pelo host, ex.: política
 // corporativa) degrada para a identidade herdada nas tentativas seguintes.
 func tryConPTY(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs) (IShell, error) {
-	return tryConPTYAttempts(shell, cols, rows, onOutput, runAs, conptyMaxRetries)
+	return tryConPTYAttemptsOpts(shell, cols, rows, onOutput, runAs, nil, conptyMaxRetries)
 }
 
-// tryConPTYAttempts é a versão parametrizável do teto de tentativas:
-// maxRetries=conptyMaxRetries na escada normal; 0 na sonda única do hint
-// (uma tentativa — a morte prematura é detectada em ~20-40ms).
-func tryConPTYAttempts(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs, maxRetries int) (IShell, error) {
+func tryConPTYOpts(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs, creds *RunAsCredentials) (IShell, error) {
+	return tryConPTYAttemptsOpts(shell, cols, rows, onOutput, runAs, creds, conptyMaxRetries)
+}
+
+func tryConPTYAttemptsOpts(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs, creds *RunAsCredentials, maxRetries int) (IShell, error) {
 	var lastErr error
-	effRunAs := runAs
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		firstOutput := &atomic.Bool{}
-		s, err := NewConPTYShellRunAs(shell, cols, rows, func(out string) {
+		s, err := NewConPTYShellRunAsOpts(shell, cols, rows, func(out string) {
 			firstOutput.Store(true)
 			onOutput(out)
-		}, effRunAs)
+		}, runAs, creds)
 		if err != nil {
 			lastErr = err
-			if effRunAs == RunAsUser && strings.Contains(err.Error(), "CreateProcessAsUserW") {
-				log.Printf("[terminal] spawn run-as=user rejeitado (%v); tentando novamente com identidade herdada", err)
-				effRunAs = RunAsInherit
-			}
 			log.Printf("[terminal] ConPTY falhou no spawn (tentativa %d/%d): %v", attempt+1, maxRetries+1, err)
+			// Se a falha veio de autenticação ou resolução de runAs (não transitório),
+			// não adianta martelar retries.
+			if runAs == RunAsCustom || runAs == RunAsAdmin || runAs == RunAsUser {
+				if strings.Contains(err.Error(), "autentica") || strings.Contains(err.Error(), "indisponivel") || strings.Contains(err.Error(), "credenciais") {
+					return nil, err
+				}
+			}
 		} else if probeForEarlyDeath(s, conptyProbeTimeout, firstOutput) {
 			lastErr = fmt.Errorf("ConPTY morreu prematuramente no startup")
 			// Exit code do filho: 0xC0000142 (DLL injection de AV) vs outros
@@ -301,12 +279,12 @@ func tryConPTYAttempts(shell ShellKind, cols, rows int, onOutput func(string), r
 // pronto" publicado com shell morto, viewer em tela branca e "shell saiu"
 // ~1s depois. O acceptance agora exige SAÍDA REAL do shell (o dispatcher só
 // escreve no pipe quando um ConPTY vivo começa a emitir).
-func tryDispatcher(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs) (IShell, error) {
+func tryDispatcherOpts(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs, creds *RunAsCredentials) (IShell, error) {
 	firstOutput := &atomic.Bool{}
-	ds, err := NewDispatcherShell(shell, cols, rows, func(out string) {
+	ds, err := NewDispatcherShellOpts(shell, cols, rows, func(out string) {
 		firstOutput.Store(true)
 		onOutput(out)
-	}, runAs)
+	}, runAs, creds)
 	if err != nil {
 		log.Printf("[terminal] dispatcher indisponivel (%v)", err)
 		return nil, err
@@ -410,11 +388,17 @@ func retryLabel(attempt, maxRetries int) string {
 // shellEffectiveRunAs devolve a identidade EFETIVA do shell criado: quando o
 // shell é um ConPTYShell ele carrega o run-as real usado no spawn (o tryConPTY
 // pode ter degradado o pedido); senão, a estimativa pelo pedido.
-func shellEffectiveRunAs(s IShell, requested RunAs) string {
-	if c, ok := s.(*ConPTYShell); ok && c.runAs != "" {
-		return string(c.runAs)
+func shellEffectiveRunAsInfo(s IShell, requested RunAs) RunAsEffectiveInfo {
+	if ep, ok := s.(interface{ EffectiveRunAsInfo() RunAsEffectiveInfo }); ok {
+		info := ep.EffectiveRunAsInfo()
+		if info.RunAs != "" {
+			return info
+		}
 	}
-	return EffectiveRunAs(requested)
+	if c, ok := s.(*ConPTYShell); ok && c.runAs != "" {
+		return RunAsEffectiveInfo{RunAs: string(c.runAs)}
+	}
+	return RunAsEffectiveInfo{RunAs: EffectiveRunAs(requested)}
 }
 
 // ShellBackendName retorna o nome legível do backend de shell em uso, para
@@ -449,24 +433,32 @@ func NewLegacyShell(shell ShellKind, cols, rows int, onOutput func(string)) (ISh
 	return NewLegacyShellRunAs(shell, cols, rows, onOutput, RunAsInherit)
 }
 
-// NewLegacyShellRunAs é a variante run-as do legacy: com token do usuário, o
-// processo é criado via CreateProcessAsUser (SysProcAttr.Token do Go).
+// NewLegacyShellRunAs cria um shell legado com o RunAs pedido.
 func NewLegacyShellRunAs(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs) (IShell, error) {
+	s, _, err := NewLegacyShellRunAsOpts(shell, cols, rows, onOutput, runAs, nil)
+	return s, err
+}
+
+// NewLegacyShellRunAsOpts é a variante com credenciais opcionais do legacy.
+func NewLegacyShellRunAsOpts(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs, creds *RunAsCredentials) (IShell, RunAsEffectiveInfo, error) {
 	key := string(shell)
 	if strings.HasPrefix(key, "wsl") {
 		key = "wsl"
 	}
-	ra, raerr := resolveRunAs(runAs)
+	ra, raerr := resolveRunAsWithCreds(runAs, creds)
 	if raerr != nil {
-		// Fail-closed (F13): runAs=user sem usuário disponível não vira SYSTEM.
-		return nil, raerr
+		// Fail-closed (F13): runAs=user/custom sem credencial/sessão válida não vira SYSTEM.
+		return nil, RunAsEffectiveInfo{RunAs: EffectiveRunAs(runAs)}, raerr
+	}
+	if ra.closeTok != nil {
+		defer ra.closeTok()
 	}
 	if ra.tok != 0 {
-		stdLog("[terminal] legacy shell spawnado como %s (requested=%s)", ra.identity, string(runAs))
+		stdLog("[terminal] legacy shell spawnado como %s (requested=%s effective=%s elevated=%t)", ra.identity, string(runAs), ra.effectiveRunAs, ra.elevated)
 	}
 	s, err := NewShellWithToken(key, onOutput, ra.tok)
 	if err != nil {
-		return nil, err
+		return nil, ra.info(), err
 	}
 	_ = s.Resize(cols, rows)
 	// Banner sintético no stream: no legacy o stdout do shell é um PIPE e o
@@ -476,7 +468,7 @@ func NewLegacyShellRunAs(shell ShellKind, cols, rows int, onOutput func(string),
 		"O console tenta o modo nativo (VT completo) automaticamente em ~3s.\r\n" +
 		"Enquanto isso: setas, TAB, Home/End/Delete e Ctrl+C NAO funcionam no shell;\r\n" +
 		"edicao local no viewer (historico, Backspace, Home/End/Delete, clear/cls e Ctrl+L).\x1b[0m\r\n\r\n")
-	return s, nil
+	return s, ra.info(), nil
 }
 
 // Compila: garante que o pointer do Shell (legado) implementa IShell.

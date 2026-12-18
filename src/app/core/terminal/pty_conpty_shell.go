@@ -32,9 +32,10 @@ type ConPTYShell struct {
 	// Object com KILL_ON_JOB_CLOSE que garante a limpeza dos filhos do shell.
 	// tok é propriedade do CACHE de tokens (ver runas_windows.go) — o shell
 	// NÃO o fecha; o job é fechado em Close().
-	tok   windows.Token
-	job   *jobObject
-	runAs RunAs
+	tok       windows.Token
+	job       *jobObject
+	runAs     RunAs
+	runAsInfo RunAsEffectiveInfo
 
 	stdinPipe  *os.File // escrita: dados enviados ao processo filho
 	stdoutPipe *os.File // leitura: saida do processo filho
@@ -61,11 +62,14 @@ func NewConPTYShell(shell ShellKind, cols, rows int, onOutput func(string)) (*Co
 	return NewConPTYShellRunAs(shell, cols, rows, onOutput, RunAsInherit)
 }
 
-// NewConPTYShellRunAs cria um shell ConPTY que, quando runAs == RunAsUser e
-// existe sessão de console ativa, roda o shell na identidade do USUÁRIO
-// (CreateProcessW com o token primário + CreateEnvironmentBlock). Sem usuário
-// logado, degrada para a identidade herdada com log de aviso (nunca falha).
+// NewConPTYShellRunAs cria um shell ConPTY usando o modo RunAs informado.
 func NewConPTYShellRunAs(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs) (*ConPTYShell, error) {
+	return NewConPTYShellRunAsOpts(shell, cols, rows, onOutput, runAs, nil)
+}
+
+// NewConPTYShellRunAsOpts cria um shell ConPTY com identidade RunAs e credenciais
+// opcionais (quando runAs == RunAsCustom).
+func NewConPTYShellRunAsOpts(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs, creds *RunAsCredentials) (*ConPTYShell, error) {
 	if cols <= 0 {
 		cols = 120
 	}
@@ -89,9 +93,12 @@ func NewConPTYShellRunAs(shell ShellKind, cols, rows int, onOutput func(string),
 	// Run-as (F13, fail-closed): resolve a identidade ANTES de abrir
 	// pipes/pseudoconsole. runAs=user sem usuário logado (console/RDP) FALHA
 	// a criação — nunca nasce como SYSTEM para "não falhar".
-	ra, raerr := resolveRunAs(runAs)
+	ra, raerr := resolveRunAsWithCreds(runAs, creds)
 	if raerr != nil {
 		return nil, raerr
+	}
+	if ra.closeTok != nil {
+		defer ra.closeTok()
 	}
 
 	stdinRead, stdinWrite, err := os.Pipe()
@@ -204,16 +211,27 @@ func NewConPTYShellRunAs(shell ShellKind, cols, rows int, onOutput func(string),
 		tok:        ra.tok,
 		job:        job,
 		runAs:      runAs,
+		runAsInfo:  ra.info(),
+	}
+	if ra.closeTok != nil {
+		// Token de sessão custom não pertence ao cache e foi fechado no defer;
+		// zera o campo para não manter referência a handle fechado.
+		s.tok = 0
 	}
 	if ra.effectiveRunAs != "" {
 		s.runAs = RunAs(ra.effectiveRunAs)
 	}
-	stdLog("[terminal] ConPTY shell spawnado como %s (requested=%s)", ra.identity, string(runAs))
+	stdLog("[terminal] ConPTY shell spawnado como %s (requested=%s effective=%s elevated=%t)", ra.identity, string(runAs), ra.effectiveRunAs, ra.elevated)
 
 	go s.readLoop(stdoutRead)
 	go s.stdinWriterLoop()
 
 	return s, nil
+}
+
+// EffectiveRunAsInfo retorna a identidade e elevação efetivas deste shell.
+func (s *ConPTYShell) EffectiveRunAsInfo() RunAsEffectiveInfo {
+	return s.runAsInfo
 }
 
 // stdinWriterLoop drena a fila de input para o pipe do ConPTY em goroutine

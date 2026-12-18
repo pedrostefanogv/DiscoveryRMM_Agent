@@ -23,6 +23,12 @@ func NewShellInteractiveRunAs(shell ShellKind, cols, rows int, onOutput func(str
 	return s, "inherit", err
 }
 
+// NewShellInteractiveRunAsOpts mantém compatibilidade de assinatura com Windows.
+func NewShellInteractiveRunAsOpts(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs, creds *RunAsCredentials) (IShell, RunAsEffectiveInfo, error) {
+	s, err := NewShellInteractive(shell, cols, rows, onOutput)
+	return s, RunAsEffectiveInfo{RunAs: "inherit"}, err
+}
+
 // Compila: garante que o Shell implementa IShell.
 var _ IShell = (*Shell)(nil)
 

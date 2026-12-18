@@ -885,9 +885,10 @@ type SessionTerminal struct {
 	readyRequested bool
 
 	// runAsEffective é a identidade EFETIVA do console corrente
-	// ("user"/"system"/"inherit"), devolvida por NewShellInteractiveRunAs no
+	// ("user"/"admin"/"system"/"custom"/"inherit"), devolvida por NewShellInteractiveRunAsOpts no
 	// Start. Vai no term.ready (campo aditivo "runAs") para o viewer exibir.
 	runAsEffective string
+	runAsInfo      terminal.RunAsEffectiveInfo
 
 	// cwd guarda o diretório reportado pelo shell (OSC 633) e o fallback
 	// heurístico de cd/Set-Location — ver terminal_cwd.go.
@@ -1438,6 +1439,11 @@ func (st *SessionTerminal) Start(ctx context.Context, shellKind terminal.ShellKi
 // como SYSTEM para "não falhar". O runAs EFETIVO fica em st.runAsEffective
 // para o term.ready.
 func (st *SessionTerminal) StartRunAs(ctx context.Context, shellKind terminal.ShellKind, cols, rows int, runAs terminal.RunAs) (*TerminalSession, error) {
+	return st.StartRunAsOpts(ctx, shellKind, cols, rows, runAs, nil)
+}
+
+// StartRunAsOpts é a variante com credenciais opcionais (runAs=custom).
+func (st *SessionTerminal) StartRunAsOpts(ctx context.Context, shellKind terminal.ShellKind, cols, rows int, runAs terminal.RunAs, creds *terminal.RunAsCredentials) (*TerminalSession, error) {
 	st.mu.Lock()
 	// Detach ATÔMICO do console antigo: ele é desanexado (st.terminal = nil)
 	// mas permanece VIVO até a criação do novo concluir — falha de criação
@@ -1576,7 +1582,7 @@ func (st *SessionTerminal) StartRunAs(ctx context.Context, shellKind terminal.Sh
 	// REMOVE a sequência do fluxo (o viewer não pode renderizar ESC ] 633 como
 	// lixo) e atualiza o estado da sessão, mesmo fragmentada entre chunks.
 	scanner := &osc633Scanner{}
-	shell, shRunAs, err := terminal.NewShellInteractiveRunAs(shellKind, cols, rows, func(output string) {
+	shell, shInfo, err := terminal.NewShellInteractiveRunAsOpts(shellKind, cols, rows, func(output string) {
 		clean, cwds := scanner.Scan(output)
 		for _, c := range cwds {
 			st.applyReportedCwd(c)
@@ -1584,7 +1590,7 @@ func (st *SessionTerminal) StartRunAs(ctx context.Context, shellKind terminal.Sh
 		if clean != "" {
 			coalescer.Write(clean)
 		}
-	}, runAs)
+	}, runAs, creds)
 	if err != nil {
 		// ATÔMICO: restaura o console antigo (nunca foi fechado) — o shell
 		// que funciona continua no ar e o upgrade pode tentar de novo.
@@ -1618,7 +1624,8 @@ func (st *SessionTerminal) StartRunAs(ctx context.Context, shellKind terminal.Sh
 	// reportado, que era de outro processo de shell).
 	st.resetCwdState()
 
-	st.runAsEffective = shRunAs
+	st.runAsInfo = shInfo
+	st.runAsEffective = shInfo.RunAs
 
 	term.Shell = shell
 	st.terminal = term

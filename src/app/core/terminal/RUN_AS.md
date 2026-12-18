@@ -2,16 +2,20 @@
 
 ## Contrato
 
-- `session.Meta["runAs"]` (payload da sessão `kind=terminal`): `"user"` (default) ou `"system"`. Valores inválidos → `user` com aviso no log.
-- `term.ready["runAs"]` (aditivo): identidade **efetiva** — `"user"`, `"system"` ou `"inherit"` (fallback quando não há usuário logado).
+- `session.Meta["runAs"]` (payload da sessão `kind=terminal`): `"user"` (default), `"admin"`, `"system"` ou `"custom"`. Valores inválidos → `user` com aviso no log.
+- `term.ready["runAs"]` (aditivo): identidade **efetiva** — `"user"`, `"admin"`, `"system"`, `"custom"` ou `"inherit"`.
+- `term.ready["elevated"]` (bool), `term.ready["identity"]` (string), `term.ready["runAsWarning"]` (string opcional, ex.: quando `admin` é pedido mas o usuário logado não é administrador — mantém como `"user"` com aviso).
 
 ## Comportamento
 
 | Meta `runAs` | Usuário logado | Identidade do shell | Log |
 |---|---|---|---|
-| `user` | sim | `CreateProcessAsUserW` com token primário da sessão de console + `CreateEnvironmentBlock` | `[terminal] ConPTY shell spawnado como user <domain\\name>` |
-| `user` | não | identidade herdada (SYSTEM no serviço) | aviso `runAs=user sem usuário logado` |
-| `system`/herdado | — | herda o processo do agente | — |
+| `user` | sim | `CreateProcessAsUserW` com token filtrado da sessão + `CreateEnvironmentBlock` | `[terminal] ConPTY shell spawnado como <domain\\name>` |
+| `user` | não | falha fechado (`terminal_start_failed`) | `[terminal] runAs=user NEGADO (fail-closed)` |
+| `admin` | sim (Admin UAC) | `TokenLinkedToken` elevado (High IL) do usuário logado | `[terminal] ConPTY shell spawnado como <domain\\name> (elevated=true)` |
+| `admin` | sim (não-Admin) | Mantém como `user` padrão + `runAsWarning` no `term.ready` | `effective=user elevated=false` |
+| `custom` | — | `LogonUserW` (credenciais nunca logadas/cacheadas) + elevação opcional | `[terminal] ConPTY shell spawnado como <domain\\name>` |
+| `system`/herdado | — | herda o processo do agente (`NT AUTHORITY\SYSTEM`) | — |
 
 - ConPTY: `CreateProcessAsUserW` com `STARTUPINFOEX` + atributo `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` + `STARTF_USESTDHANDLES` (como antes) + `lpEnvironment` do usuário.
 - Legacy: `SysProcAttr.Token` (`CreateProcessAsUser` via `exec`).

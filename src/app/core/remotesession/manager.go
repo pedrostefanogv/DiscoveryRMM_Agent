@@ -1618,16 +1618,32 @@ func (m *Manager) runTerminalSession(ctx context.Context, session *Session) {
 	cols := sessionMetaInt(session, "termCols", 120)
 	rows := sessionMetaInt(session, "termRows", 40)
 
-	// Run-as do terminal (Meta "runAs": "system"|"user"). Default: user —
-	// o console roda na identidade do usuário logado quando há sessão de
-	// console ativa; sem usuário, degrada para a identidade herdada (SYSTEM
-	// no serviço) com aviso no log. Valor inválido do servidor → aviso + default.
+	// Run-as do terminal (Meta "runAs": "user"|"admin"|"system"|"custom"). Default: user.
 	runAs := terminal.RunAsUser
 	if raw, ok := sessionMetaString(session, "runAs"); ok {
 		if !terminal.ValidRunAs(raw) {
 			log.Printf("[remote-session-term] runAs invalido %q do servidor — usando default (user)", raw)
 		} else {
 			runAs = terminal.ParseRunAs(raw)
+		}
+	}
+
+	var customCreds *terminal.RunAsCredentials
+	if runAs == terminal.RunAsCustom {
+		username, _ := sessionMetaString(session, "runAsUsername")
+		domain, _ := sessionMetaString(session, "runAsDomain")
+		password, _ := sessionMetaString(session, "runAsPassword")
+		elevate := true
+		if ev, ok := session.Meta["runAsElevate"].(bool); ok {
+			elevate = ev
+		}
+		// Remove imediatamente a senha do mapa de metadados da sessão.
+		delete(session.Meta, "runAsPassword")
+		customCreds = &terminal.RunAsCredentials{
+			Username: username,
+			Domain:   domain,
+			Password: password,
+			Elevate:  elevate,
 		}
 	}
 
@@ -1686,7 +1702,11 @@ func (m *Manager) runTerminalSession(ctx context.Context, session *Session) {
 	go func() { shellsCh <- terminal.AvailableShellKinds() }()
 
 	// Console único — cria o terminal (subjects fixos term.out / term.in)
-	console, err := sessTerm.StartRunAs(ctx, defaultShell, cols, rows, runAs)
+	console, err := sessTerm.StartRunAsOpts(ctx, defaultShell, cols, rows, runAs, customCreds)
+	if customCreds != nil {
+		customCreds.Password = ""
+		customCreds = nil
+	}
 	if err != nil {
 		log.Printf("[remote-session-term] ERRO ao iniciar console (conptyDisponivel=%v): %v",
 			terminal.IsConPTYAvailable(), err)
@@ -1739,6 +1759,13 @@ func (m *Manager) runTerminalSession(ctx context.Context, session *Session) {
 		effRunAs = terminal.EffectiveRunAs(runAs)
 	}
 	ready := buildTermReadyPayload(availableShells, console.ID, console.Cols, console.Rows, shellKind, shellPath, backend, cwd, effRunAs)
+	ready["elevated"] = sessTerm.runAsInfo.Elevated
+	if sessTerm.runAsInfo.Identity != "" {
+		ready["identity"] = sessTerm.runAsInfo.Identity
+	}
+	if sessTerm.runAsInfo.Warning != "" {
+		ready["runAsWarning"] = sessTerm.runAsInfo.Warning
+	}
 	startupMs := time.Since(startedAt).Milliseconds()
 	ready["startupMs"] = startupMs
 	if err := m.natsStream.PublishTermReady(session.ID, ready); err != nil {
@@ -1760,7 +1787,7 @@ func (m *Manager) runTerminalSession(ctx context.Context, session *Session) {
 	// spawns ÚNICOS (sem rajada) a cada 60s não reativam o bloqueio; se um
 	// sobreviver, o console é substituído na MESMA sessão (hot-swap atômico
 	// do StartRunAs) e o operador recupera VT completo sem reabrir.
-	if backend == "legacy" {
+	if backend == "legacy" && runAs != terminal.RunAsCustom {
 		go func() {
 			// 2026-10-27 (2ª rodada): primeira tentativa em 3s (era 15s) — o
 			// bloqueio do AV/EDR é INTERMITENTE (rajadas) e um spawn ÚNICO não

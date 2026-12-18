@@ -14,6 +14,7 @@ package terminal
 
 import (
 	"log"
+	"os"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -48,7 +49,13 @@ func userProfileDir(tok windows.Token) string {
 		log.Printf("[terminal] perfil do usuário: GetUserProfileDirectory falhou")
 		return ""
 	}
-	return windows.UTF16ToString(buf)
+	dir := windows.UTF16ToString(buf)
+	if dir != "" {
+		if st, serr := os.Stat(dir); serr != nil || !st.IsDir() {
+			return ""
+		}
+	}
+	return dir
 }
 
 // resolveShellStartDir decide o diretório inicial do shell:

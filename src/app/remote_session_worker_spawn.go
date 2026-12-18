@@ -391,7 +391,7 @@ func spawnRemoteSessionWorkerAttempt(parent context.Context, payload map[string]
 			delete(remoteSessionWorkers.byID, entry.sessionID)
 		}
 		ww.sessionID = sessionID
-		ww.payload = cloneWorkerPayload(payload)
+		ww.payload = cloneWorkerPayloadWithoutSecrets(payload)
 		ww.intentionalExit.Store(false)
 		remoteSessionWorkers.byID[sessionID] = ww
 		if werr := writeWorkerPayload(ww, payload); werr != nil {
@@ -446,7 +446,7 @@ func spawnRemoteSessionWorkerAttempt(parent context.Context, payload map[string]
 		sessionID:       sessionID,
 		proc:            proc,
 		stdin:           stdin,
-		payload:         cloneWorkerPayload(payload),
+		payload:         cloneWorkerPayloadWithoutSecrets(payload),
 		parent:          parent,
 		stderrDrainDone: make(chan struct{}),
 		handshake:       make(chan struct{}),
@@ -791,6 +791,14 @@ func cloneWorkerPayload(payload map[string]any) map[string]any {
 	for k, v := range payload {
 		cp[k] = v
 	}
+	return cp
+}
+
+// cloneWorkerPayloadWithoutSecrets clona o payload removendo credenciais
+// transitórias (runAsPassword) para não reter senha na memória do watchdog.
+func cloneWorkerPayloadWithoutSecrets(payload map[string]any) map[string]any {
+	cp := cloneWorkerPayload(payload)
+	delete(cp, "runAsPassword")
 	return cp
 }
 

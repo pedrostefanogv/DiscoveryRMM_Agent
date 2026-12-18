@@ -4,6 +4,7 @@ package terminal
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -397,15 +398,41 @@ func RunDispatcher() {
 	// (produzir output = ConPTY saudável), em vez de esperar o timeout inteiro.
 	// T6: o callback do ConPTY apenas enfileira (nunca bloqueia); a escrita no
 	// named pipe fica numa goroutine dedicada com deadline curto.
+	var customCreds *RunAsCredentials
+	if runAs == RunAsCustom {
+		_ = inConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		authLine, rerr := readPipeAuthLine(inConn, 16*1024)
+		_ = inConn.SetReadDeadline(time.Time{})
+		if rerr != nil || !strings.HasPrefix(authLine, "auth:") {
+			log.Printf("[dispatcher] credenciais custom não recebidas no pipe: %v", rerr)
+			os.Exit(1)
+		}
+		rawB64 := strings.TrimSpace(strings.TrimPrefix(authLine, "auth:"))
+		rawJSON, derr := base64.StdEncoding.DecodeString(rawB64)
+		if derr != nil {
+			log.Printf("[dispatcher] credenciais custom inválidas no pipe")
+			os.Exit(1)
+		}
+		var c RunAsCredentials
+		if uerr := json.Unmarshal(rawJSON, &c); uerr != nil {
+			log.Printf("[dispatcher] json de credenciais inválido no pipe")
+			os.Exit(1)
+		}
+		for i := range rawJSON {
+			rawJSON[i] = 0
+		}
+		customCreds = &c
+	}
+
 	outWriter := newBufferedWriter(outConn, pipeOutQueueItems, pipeOutQueueBytes)
 	defer outWriter.Close()
 
 	var firstOutput atomic.Bool
 	newShell := func() (IShell, error) {
-		return NewConPTYShellRunAs(ShellKind(shellKind), cols, rows, func(output string) {
+		return NewConPTYShellRunAsOpts(ShellKind(shellKind), cols, rows, func(output string) {
 			firstOutput.Store(true)
 			outWriter.Write([]byte(output))
-		}, runAs)
+		}, runAs, customCreds)
 	}
 	var ish IShell
 	var lastErr error
@@ -430,9 +457,13 @@ func RunDispatcher() {
 			}
 			_ = cand.Close()
 		} else {
-			ish = cand
-			break
-		}
+		ish = cand
+		break
+	}
+	if customCreds != nil {
+		customCreds.Password = ""
+		customCreds = nil
+	}
 		// Backoff progressivo (150ms → 1s): rajada de spawns aciona regras
 		// comportamentais de AV/EDR (diagnóstico 2026-10-26).
 		if attempt < dispatcherInnerRetries {
@@ -609,4 +640,24 @@ func startParentDeathMonitor() {
 		log.Printf("[term-dispatcher] processo pai (pid=%d) morreu — dispatcher encerrando (B23)", ppid)
 		os.Exit(0)
 	}()
+}
+
+// readPipeAuthLine lê uma linha terminada em '\n' diretamente do pipe sem bufio,
+// evitando que bytes subsequentes fiquem presos em buffer intermediário.
+func readPipeAuthLine(conn net.Conn, maxBytes int) (string, error) {
+	buf := make([]byte, 0, 256)
+	one := make([]byte, 1)
+	for len(buf) < maxBytes {
+		n, err := conn.Read(one)
+		if n > 0 {
+			buf = append(buf, one[0])
+			if one[0] == '\n' {
+				return string(buf), nil
+			}
+		}
+		if err != nil {
+			return string(buf), err
+		}
+	}
+	return "", fmt.Errorf("linha auth excedeu %d bytes", maxBytes)
 }

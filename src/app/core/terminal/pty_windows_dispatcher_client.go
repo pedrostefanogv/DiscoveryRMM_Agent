@@ -5,6 +5,7 @@ package terminal
 import (
 	"bufio"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -56,11 +57,14 @@ type dispatcherShell struct {
 }
 
 // NewDispatcherShell cria um shell via ConPTY num processo filho (dispatcher).
-// O run-as é propagado por flag: o dispatcher (filho do agente, ainda SYSTEM
-// quando o serviço é) resolve o token do usuário localmente — o processo
-// dispatcher NUNCA recebe token.
-// Só é chamado por NewShellInteractive quando DispatchersAvailable() é true.
 func NewDispatcherShell(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs) (IShell, error) {
+	return NewDispatcherShellOpts(shell, cols, rows, onOutput, runAs, nil)
+}
+
+// NewDispatcherShellOpts cria um shell via ConPTY num processo filho (dispatcher),
+// enviando credenciais opcionais (runAs=custom) pelo named pipe autenticado
+// (nunca pela linha de comando).
+func NewDispatcherShellOpts(shell ShellKind, cols, rows int, onOutput func(string), runAs RunAs, creds *RunAsCredentials) (IShell, error) {
 	if cols <= 0 {
 		cols = 120
 	}
@@ -145,6 +149,28 @@ func NewDispatcherShell(shell ShellKind, cols, rows int, onOutput func(string), 
 		}
 		_ = cmd.Process.Kill()
 		return nil, fmt.Errorf("dispatcher não conectou aos pipes em 5s")
+	}
+
+	if runAs == RunAsCustom && creds != nil {
+		rawCreds, jerr := json.Marshal(creds)
+		if jerr != nil {
+			_ = inConn.Close()
+			_ = outConn.Close()
+			_ = cmd.Process.Kill()
+			return nil, fmt.Errorf("marshal credenciais dispatcher: %w", jerr)
+		}
+		authLine := "auth:" + base64.StdEncoding.EncodeToString(rawCreds) + "\n"
+		for i := range rawCreds {
+			rawCreds[i] = 0
+		}
+		_ = inConn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		if _, werr := inConn.Write([]byte(authLine)); werr != nil {
+			_ = inConn.Close()
+			_ = outConn.Close()
+			_ = cmd.Process.Kill()
+			return nil, fmt.Errorf("envio de credenciais ao dispatcher: %w", werr)
+		}
+		_ = inConn.SetWriteDeadline(time.Time{})
 	}
 
 	ds := &dispatcherShell{
