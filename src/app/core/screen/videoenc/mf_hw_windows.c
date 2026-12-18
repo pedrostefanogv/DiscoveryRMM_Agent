@@ -40,11 +40,19 @@ static const IID DISC_IID_ID3D10Multithread = {0x9B7E4E00, 0x342C, 0x4106, {0xA1
 static const IID DISC_IID_ID3D11Texture2D = {0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
 static const IID DISC_IID_IMFMediaEventGenerator = {0x2cd0bd52, 0xbcd5, 0x4b89, {0xb6, 0x2c, 0xea, 0xdc, 0x0c, 0x03, 0x1e, 0x7d}};
 
+// ATENÇÃO: valores do enum MFT_ENUM_FLAG (Windows SDK). HARDWARE = 0x4 —
+// 0x8 é FIELDOFUSE. Estava 0x8 e por isso MFTEnumEx(HARDWARE) nunca retornava
+// nada: a sonda dizia h264HW=false e o encoder caía para OpenH264 (SW) em
+// qualquer GPU. Confirmado nesta máquina (AMD Radeon): 0x4 → AMDh264Encoder.
 #define DISC_MFT_ENUM_FLAG_ASYNCMFT 0x00000002
-#define DISC_MFT_ENUM_FLAG_HARDWARE 0x00000008
+#define DISC_MFT_ENUM_FLAG_HARDWARE 0x00000004
 #define DISC_MFT_ENUM_FLAG_SORTANDFILTER 0x00000040
 #define DISC_METransformNeedInput 602
 #define DISC_METransformHaveOutput 603
+// Codigos de retorno (mferror.h) usados no caminho async (ex.: Intel Quick Sync).
+#define DISC_MF_EVENT_FLAG_NO_WAIT 0x00000001
+#define DISC_MF_E_NOTACCEPTING 0xC00D36B5
+#define DISC_MF_E_TRANSFORM_STREAM_CHANGE 0xC00D6D61
 #define DISC_eAVEncCommonRateControlMode_CBR 0
 #define DISC_eAVEncH264VProfile_Base 66
 
@@ -149,8 +157,28 @@ static int annexb_has_sps_or_pps(const uint8_t* buf, int len) {
         if (sc == 0) return 0;
         off += sc;
         if (off >= len) return 0;
-        int nal_type = (buf[off] >> 1) & 0x1F;
+        // H.264: nal_unit_type está nos 5 BITS BAIXOS do header (byte & 0x1F).
+        // Estava (buf[off] >> 1) & 0x1F → nunca batia com 7/8 e o SPS/PPS
+        // in-band deixava de ser detectado (prefixo errado/desnecessário).
+        int nal_type = buf[off] & 0x1F;
         if (nal_type == 7 || nal_type == 8) return 1;
+        int next = off + 1;
+        while (next + 3 <= len && annexb_start_code_len(buf + next, len - next) == 0) next++;
+        if (next + 3 > len) return 0;
+        off = next;
+    }
+    return 0;
+}
+
+// Caminha os NALs Annex-B procurando um IDR (NAL type 5).
+static int annexb_has_idr(const uint8_t* buf, int len) {
+    int off = 0;
+    while (off + 3 <= len) {
+        int sc = annexb_start_code_len(buf + off, len - off);
+        if (sc == 0) return 0;
+        off += sc;
+        if (off >= len) return 0;
+        if ((buf[off] & 0x1F) == 5) return 1;
         int next = off + 1;
         while (next + 3 <= len && annexb_start_code_len(buf + next, len - next) == 0) next++;
         if (next + 3 > len) return 0;
@@ -526,7 +554,10 @@ MFHWEncoder* mf_hw_create(
     for (UINT32 i = 0; i < count; i++) IMFActivate_Release(acts[i]);
     CoTaskMemFree(acts);
     if (!mft_ready || !enc->mft) {
-        set_err(out_err, out_err_cap, "SetInput/OutputType failed for all HW MFTs", hr);
+        char msg[200];
+        snprintf(msg, sizeof(msg), "SetInput/OutputType failed for all HW MFTs (ultimo backend=%s)",
+            out_name && out_name[0] ? out_name : "?");
+        set_err(out_err, out_err_cap, msg, hr);
         mf_hw_destroy(enc);
         return NULL;
     }
@@ -550,6 +581,25 @@ MFHWEncoder* mf_hw_create(
     IMFTransform_ProcessMessage(enc->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
     return enc;
+}
+
+// Espera por um evento do MFT assincrono com TETO de tempo. GetEvent com
+// flags=0 BLOQUEIA indefinidamente: num MFT async (Intel Quick Sync, NVENC)
+// que engasgue, isso travava a thread de encode. Com MF_EVENT_FLAG_NO_WAIT +
+// Sleep(1) esperamos ate max_ms e devolvemos 0 (sem evento) se estourar.
+static MediaEventType wait_transform_event(MFHWEncoder* enc, int max_ms) {
+    for (int waited = 0; waited < max_ms; waited++) {
+        IMFMediaEvent* ev = NULL;
+        HRESULT hr = IMFMediaEventGenerator_GetEvent(enc->event_gen, DISC_MF_EVENT_FLAG_NO_WAIT, &ev);
+        if (SUCCEEDED(hr) && ev) {
+            MediaEventType met = 0;
+            IMFMediaEvent_GetType(ev, &met);
+            IMFMediaEvent_Release(ev);
+            return met;
+        }
+        Sleep(1);
+    }
+    return 0;
 }
 
 static int encode_nv12_surface(
@@ -611,39 +661,41 @@ static int encode_nv12_surface(
     IMFSample_SetSampleDuration(sample, 10000000LL / enc->fps);
 
     if (enc->is_async && enc->event_gen && !enc->need_input_ready) {
-        for (int ev_try = 0; ev_try < 16; ev_try++) {
-            IMFMediaEvent* ev = NULL;
-            hr = IMFMediaEventGenerator_GetEvent(enc->event_gen, 0, &ev);
-            if (FAILED(hr) || !ev) break;
-            MediaEventType met = 0;
-            IMFMediaEvent_GetType(ev, &met);
-            IMFMediaEvent_Release(ev);
-            if (met == DISC_METransformNeedInput) {
-                enc->need_input_ready = 1;
-                break;
-            }
+        // Espera (com teto) o MFT pedir entrada — antes era GetEvent bloqueante.
+        for (int ev_try = 0; ev_try < 8 && !enc->need_input_ready; ev_try++) {
+            MediaEventType met = wait_transform_event(enc, 50);
+            if (met == 0) break;
+            if (met == DISC_METransformNeedInput) enc->need_input_ready = 1;
         }
     }
 
     hr = IMFTransform_ProcessInput(enc->mft, 0, sample, 0);
+    if (hr == DISC_MF_E_NOTACCEPTING && enc->is_async && enc->event_gen) {
+        // Intel QSV/async: se a entrada anterior ainda não foi consumida o
+        // ProcessInput devolve MF_E_NOTACCEPTING — não é falha fatal. Espera
+        // NeedInput (com teto) e tenta de novo algumas vezes.
+        for (int attempt = 0; attempt < 20 && hr == DISC_MF_E_NOTACCEPTING; attempt++) {
+            MediaEventType met = wait_transform_event(enc, 50);
+            if (met == DISC_METransformNeedInput) {
+                hr = IMFTransform_ProcessInput(enc->mft, 0, sample, 0);
+            } else if (met == 0) {
+                break;
+            }
+        }
+    }
     IMFSample_Release(sample);
     if (FAILED(hr)) return -2;
     enc->need_input_ready = 0;
 
+
     if (enc->is_async && enc->event_gen) {
         int have_output = 0;
-        for (int ev_try = 0; ev_try < 16; ev_try++) {
-            IMFMediaEvent* ev = NULL;
-            hr = IMFMediaEventGenerator_GetEvent(enc->event_gen, 0, &ev);
-            if (FAILED(hr) || !ev) break;
-            MediaEventType met = 0;
-            IMFMediaEvent_GetType(ev, &met);
-            IMFMediaEvent_Release(ev);
+        for (int ev_try = 0; ev_try < 8 && !have_output; ev_try++) {
+            MediaEventType met = wait_transform_event(enc, 50);
+            if (met == 0) break;
             if (met == DISC_METransformHaveOutput) {
                 have_output = 1;
-                break;
-            }
-            if (met == DISC_METransformNeedInput) {
+            } else if (met == DISC_METransformNeedInput) {
                 enc->need_input_ready = 1;
                 *out_data = NULL;
                 *out_len = 0;
@@ -682,6 +734,19 @@ static int encode_nv12_surface(
 
     DWORD status = 0;
     hr = IMFTransform_ProcessOutput(enc->mft, 0, 1, &odb, &status);
+    if (hr == E_UNEXPECTED) {
+        // QUIRK AMD (AMDh264Encoder, Radeon 780M): se ProcessOutput for chamado
+        // imediatamente após o ProcessInput o MFT devolve E_UNEXPECTED
+        // (0x8000FFFF) — não MF_E_TRANSFORM_NEED_MORE_INPUT. Com ~2 ms de
+        // folga a saída fica pronta (3/3 falham sem espera; 3/3 passam com).
+        // Retry curto em vez de sleep fixo: em outros drivers a falha não some
+        // e o erro continua sendo reportado.
+        for (int retry = 0; retry < 20 && hr == E_UNEXPECTED; retry++) {
+            Sleep(1);
+            status = 0;
+            hr = IMFTransform_ProcessOutput(enc->mft, 0, 1, &odb, &status);
+        }
+    }
     if (odb.pEvents) IMFCollection_Release(odb.pEvents);
     if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
         if (!driver_allocates && odb.pSample) IMFSample_Release(odb.pSample);
@@ -690,7 +755,19 @@ static int encode_nv12_surface(
         *out_is_keyframe = 0;
         return 0;
     }
+    if (hr == DISC_MF_E_TRANSFORM_STREAM_CHANGE) {
+        // Não é erro: o MFT avisa que o tipo de saída disponível mudou (comum
+        // em HW encoders async). Antes caía no -4 e o pipeline marcava
+        // videoEncFailed — o HW era abandonado para sempre. Descarta o ciclo.
+        if (!driver_allocates && odb.pSample) IMFSample_Release(odb.pSample);
+        *out_data = NULL;
+        *out_len = 0;
+        *out_is_keyframe = 0;
+        return 0;
+    }
     if (FAILED(hr) || !odb.pSample) {
+        fprintf(stderr, "[mf-hw][diag] ProcessOutput falhou hr=0x%08lx status=0x%08x sample=%p driver_alloc=%d async=%d d3d=%d outsize=%u\n",
+            (unsigned long)hr, (unsigned)status, (void*)odb.pSample, driver_allocates, enc->is_async, enc->use_d3d_manager, (unsigned)osi.cbSize);
         if (odb.pSample) IMFSample_Release(odb.pSample);
         return -4;
     }
@@ -712,6 +789,12 @@ static int encode_nv12_surface(
         // expoe o sequence header, prefixamos o header para o decoder iniciar.
         // Um sample nao-Annex-B nunca fica silencioso: vai para o diag/log.
         int start_code = annexb_start_code_len(ptr, (int)cur_len);
+        // Alguns MFTs (AMDh264Encoder) NÃO setam MFSampleExtension_CleanPoint:
+        // o 1º quadro vinha com SPS+PPS+IDR mas IsKeyframe=false. Sem isso o
+        // RTP não marcava keyframe. Detecta pelo próprio bitstream (NAL 5).
+        if (!*out_is_keyframe && start_code > 0 && annexb_has_idr(ptr, (int)cur_len)) {
+            *out_is_keyframe = 1;
+        }
         int inband_ps = 0;
         int prefix = 0;
 

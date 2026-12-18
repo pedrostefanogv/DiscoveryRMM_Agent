@@ -156,9 +156,19 @@ try {
     # Wails v3: o frontend é embedado via //go:embed all:frontend e os bindings
     # já estão gerados em frontend/bindings. Usamos `go build` direto para ter
     # controle total sobre -o e -ldflags (injeção de versão/commit).
+    # cgo é OBRIGATÓRIO: os arquivos //go:build windows && cgo
+    # (mf_hw_windows.go / openh264_windows.go) ficam de fora se CGO_ENABLED=0
+    # e o agente sai SEM encoder de hardware. No Windows o default do Go vira
+    # 0 quando o gcc não está no PATH — por isso fixamos e falhamos alto.
+    if (-not $env:CGO_ENABLED) { $env:CGO_ENABLED = "1" }
+    $cgoEnabled = (go env CGO_ENABLED).Trim()
+    if ($cgoEnabled -ne "1") {
+        throw "CGO_ENABLED=${cgoEnabled}: build do agente precisa de cgo (MinGW/gcc no PATH) para incluir o encoder de hardware."
+    }
+
     $goBuildArgs = @(
         "build",
-        "-tags", "desktop,production",
+        "-tags", "desktop,production,wailsui",
         "-o", $agentExe
     )
     if ($ldflags.Count -gt 0) {

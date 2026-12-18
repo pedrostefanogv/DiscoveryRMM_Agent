@@ -36,6 +36,9 @@ jobs:
       contents: read
     env:
       GOWORK: off
+      # cgo é obrigatório: sem ele mf_hw_windows.go/openh264_windows.go ficam
+      # fora (//go:build windows && cgo) e o agente sai sem encoder de HW.
+      CGO_ENABLED: "1"
 
     steps:
       - name: Checkout

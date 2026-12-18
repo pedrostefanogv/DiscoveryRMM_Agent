@@ -16,6 +16,8 @@ jobs:
       contents: write
     env:
       GOWORK: off
+      # cgo é obrigatório (mf_hw_windows.go / openh264_windows.go)
+      CGO_ENABLED: "1"
 
     steps:
       - name: Checkout

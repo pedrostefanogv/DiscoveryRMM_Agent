@@ -102,6 +102,16 @@ if [[ "$WRITE_INSTALLER_JSON" != "0" && "$WRITE_INSTALLER_JSON" != "1" ]]; then
   exit 1
 fi
 
+# CGO_ENABLED configurável pelo menu do servidor: discovery.env grava
+# DISCOVERY_AGENT_CGO_ENABLED (1 = ligado, default; 0 = desligado).
+# Desligado: builda sem cgo -> sem encoder de hardware/OpenH264 (cai para tiles).
+CGO_AGENT="${DISCOVERY_AGENT_CGO_ENABLED:-1}"
+case "$CGO_AGENT" in
+  0|false|no|n|nao) CGO_AGENT=0 ;;
+  *) CGO_AGENT=1 ;;
+esac
+echo "[info] CGO_ENABLED=${CGO_AGENT} (DISCOVERY_AGENT_CGO_ENABLED=${DISCOVERY_AGENT_CGO_ENABLED:-<nao definida>})"
+
 # Auto-detect version from build/config.yml (Wails v3 schema: info.version).
 # Fallback legado: src/wails.json (v2: info.productVersion) — removido na migracao v3.
 if [[ -z "$VERSION" ]]; then
@@ -131,7 +141,7 @@ if ! command -v go >/dev/null 2>&1; then
   exit 1
 fi
 
-if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+if [[ "$CGO_AGENT" == "1" ]] && ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
   echo "[erro] x86_64-w64-mingw32-gcc nao encontrado no PATH" >&2
   echo "[dica] sudo apt-get install -y gcc-mingw-w64-x86-64" >&2
   exit 1
@@ -244,7 +254,7 @@ x86_64-w64-mingw32-windres --target=pe-x86-64 -i "$TMP_RC" -o "$TMP_SYSO"
 
 echo "[2/4] Build do discovery-agent.exe (windows/amd64)..."
 pushd "$SRC_ROOT" >/dev/null
-export CGO_ENABLED=1
+export CGO_ENABLED="$CGO_AGENT"
 export GOOS=windows
 export GOARCH=amd64
 export CC=x86_64-w64-mingw32-gcc
@@ -277,7 +287,7 @@ echo "[3/4] Build do discovery-service.exe (windows/amd64)..."
 # SYSTEM/IPC do agente não existe na máquina instalada. O serviço NÃO embute
 # frontend: build direto (sem tag desktop), via go cross-compile MinGW.
 pushd "$SRC_ROOT" >/dev/null
-export CGO_ENABLED=1
+export CGO_ENABLED="$CGO_AGENT"
 export GOOS=windows
 export GOARCH=amd64
 export CC=x86_64-w64-mingw32-gcc

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
     [Parameter(Mandatory = $true)]
@@ -173,7 +173,15 @@ try {
     # Wails v3: o frontend é embedado via //go:embed all:frontend e os bindings
     # já estão gerados em frontend/bindings. Usamos `go build` direto para ter
     # controle total sobre -o e -ldflags (injeção de versão/commit).
-    $goBuildArgs = @("build", "-tags", "desktop,production", "-o", $agentExe)
+    # cgo obrigatório (ver build-install-installer.ps1): sem ele o agente sai
+    # sem mf_hw_windows.go/openh264_windows.go (//go:build windows && cgo).
+    if (-not $env:CGO_ENABLED) { $env:CGO_ENABLED = "1" }
+    $cgoEnabled = (go env CGO_ENABLED).Trim()
+    if ($cgoEnabled -ne "1") {
+        throw "CGO_ENABLED=${cgoEnabled}: build do agente precisa de cgo (MinGW/gcc no PATH) para incluir o encoder de hardware."
+    }
+
+    $goBuildArgs = @("build", "-tags", "desktop,production,wailsui", "-o", $agentExe)
     if ($ldflags.Count -gt 0) {
         $goBuildArgs += "-ldflags"
         $goBuildArgs += ($ldflags -join ' ')
