@@ -259,7 +259,7 @@ export GOOS=windows
 export GOARCH=amd64
 export CC=x86_64-w64-mingw32-gcc
 
-LDFLAGS="-H=windowsgui"
+LDFLAGS="-w -s -H=windowsgui"
 if [[ -n "$VERSION" ]]; then
   LDFLAGS+=" -X discovery/app.Version=$VERSION"
   LDFLAGS+=" -X discovery/app/core/buildinfo.Version=$VERSION"
@@ -278,7 +278,7 @@ fi
 # Tag wailsui: os metodos de wiring da UI (SetApplicationWails etc.) vivem
 # em arquivos taggados — sem a tag, o main.go da UI nao compila
 # (App.RemoteDebugService undefined).
-go build -tags "desktop,production,wailsui" -ldflags "$LDFLAGS" -o "$OUT_DIR/$OUTPUT_NAME" .
+go build -trimpath -buildvcs=false -tags "desktop,production,wailsui" -ldflags "$LDFLAGS" -o "$OUT_DIR/$OUTPUT_NAME" .
 popd >/dev/null
 
 echo "[3/4] Build do discovery-service.exe (windows/amd64)..."
@@ -292,7 +292,7 @@ export GOOS=windows
 export GOARCH=amd64
 export CC=x86_64-w64-mingw32-gcc
 
-LDFLAGS_SVC=""
+LDFLAGS_SVC="-w -s"
 if [[ -n "$VERSION" ]]; then
   LDFLAGS_SVC+=" -X discovery/app/core/buildinfo.Version=$VERSION"
 fi
@@ -300,7 +300,7 @@ if [[ "$COMMIT" != "unknown" ]]; then
   LDFLAGS_SVC+=" -X discovery/app/core/buildinfo.Commit=$COMMIT"
 fi
 
-go build -tags "production" -ldflags "$LDFLAGS_SVC" -o "$OUT_DIR/discovery-service.exe" ./cmd/discovery-service
+go build -trimpath -buildvcs=false -tags "production" -ldflags "$LDFLAGS_SVC" -o "$OUT_DIR/discovery-service.exe" ./cmd/discovery-service
 popd >/dev/null
 
 echo "[4/4] Finalizando artefatos..."

@@ -137,7 +137,7 @@ try {
     }
 
     # Build Windows AMD64 (go build direto — Wails v3 embeda o frontend via //go:embed).
-    $ldflags = @("-H=windowsgui")
+    $ldflags = @("-w", "-s", "-H=windowsgui")
     if ($Version -ne "") {
         $ldflags += "-X discovery/app.Version=$Version"
         $ldflags += "-X discovery/app/core/buildinfo.Version=$Version"
@@ -168,6 +168,8 @@ try {
 
     $goBuildArgs = @(
         "build",
+        "-trimpath",
+        "-buildvcs=false",
         "-tags", "desktop,production,wailsui",
         "-o", $agentExe
     )

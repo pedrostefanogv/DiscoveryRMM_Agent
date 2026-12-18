@@ -154,7 +154,7 @@ try {
     }
 
     # Build Windows AMD64 (go build direto — Wails v3 embeda o frontend via //go:embed).
-    $ldflags = @()
+    $ldflags = @("-w", "-s", "-H=windowsgui")
     if ($Version -ne "") {
         $ldflags += "-X discovery/app.Version=$Version"
         $ldflags += "-X discovery/app/core/buildinfo.Version=$Version"
@@ -181,7 +181,7 @@ try {
         throw "CGO_ENABLED=${cgoEnabled}: build do agente precisa de cgo (MinGW/gcc no PATH) para incluir o encoder de hardware."
     }
 
-    $goBuildArgs = @("build", "-tags", "desktop,production,wailsui", "-o", $agentExe)
+    $goBuildArgs = @("build", "-trimpath", "-buildvcs=false", "-tags", "desktop,production,wailsui", "-o", $agentExe)
     if ($ldflags.Count -gt 0) {
         $goBuildArgs += "-ldflags"
         $goBuildArgs += ($ldflags -join ' ')
