@@ -532,7 +532,6 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				if ok {
 					if sentViaRTP {
 						encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
-						s.lastSentSeq.Store(uint32(job.seq))
 						s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
 						s.quality.RecordFrame(len(hvidPayload), time.Now())
 						s.inputCtrl.UpdateFrameMetrics(job.width, job.height, job.capW, job.capH)
@@ -670,7 +669,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 	// canais abertos, zero frames por eles. Atômicos porque o consumer escreve e
 	// o loop de métricas (outra goroutine) lê.
 	var webrtcFrames, natsFrames, webrtcTooLarge, webrtcNotReady atomic.Int64
-	var webrtcFirstFrame atomic.Bool
+	var webrtcFirstFrame, rtpFirstFrame atomic.Bool
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -770,7 +769,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		case result := <-resultChan:
 			if result.rtpSent {
 				webrtcFrames.Add(1)
-				if webrtcFirstFrame.CompareAndSwap(false, true) {
+				if rtpFirstFrame.CompareAndSwap(false, true) {
 					log.Printf("[remote-session-screen] primeiro frame de vídeo enviado por WebRTC RTP (bytes=%d) session=%s\n", result.encBytes, s.sessionID)
 				}
 				rawBytes += result.rawBytes
@@ -932,7 +931,11 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 
 		// Backpressure fim-a-fim (FRAME_ACK estilo Guacamole): limita a 3 frames
 		// em voo quando o viewer suporta ack, com timeout de segurança de 1500ms.
-		if s.ackEnabled.Load() && !s.forceKeyFrame.Load() {
+		// Quando WebRTC RTP está ativo, o viewer não envia frame_ack para
+		// frames de vídeo RTP, então não devemos frear o pipeline aqui.
+		rtpVideoActive := !s.videoEncFailed && s.videoPolicy.VideoCodecMode != "tiles" &&
+			s.webrtcVideoCodecFn != nil && s.webrtcVideoCodecFn() != ""
+		if !rtpVideoActive && s.ackEnabled.Load() && !s.forceKeyFrame.Load() {
 			inFlight := int32(s.lastSentSeq.Load() - s.lastAckedSeq.Load())
 			lastSentMs := s.lastFrameSentUnixMs.Load()
 			if inFlight >= 3 && lastSentMs > 0 && time.Now().UnixMilli()-lastSentMs < 1500 {
@@ -989,7 +992,6 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 							s.quality.RecordFrame(len(hvidPayload), time.Now())
 							s.inputCtrl.UpdateFrameMetrics(gw, gh, gw, gh)
 							s.inputCtrl.UpdateFrameOrigin(gx, gy)
-							s.lastSentSeq.Store(uint32(seq))
 							s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
 							encBytes += int64(len(hvidPayload))
 							sent++

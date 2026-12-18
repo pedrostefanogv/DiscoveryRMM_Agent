@@ -90,7 +90,8 @@ struct DiscISVCEncoder {
 typedef int (*PFN_WelsCreateSVCEncoder)(DiscISVCEncoder** ppEncoder);
 typedef void (*PFN_WelsDestroySVCEncoder)(DiscISVCEncoder* pEncoder);
 
-#define DISC_ENCODER_OPTION_BITRATE 6
+#define DISC_ENCODER_OPTION_BITRATE 5
+#define DISC_ENCODER_OPTION_MAX_BITRATE 6
 
 typedef struct {
     HMODULE dll;
@@ -99,6 +100,7 @@ typedef struct {
     int width;
     int height;
     int fps;
+    int bitrate_kbps;
     uint8_t* i420;
     uint8_t* out_buf;
     int out_cap;
@@ -172,6 +174,7 @@ static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps
     ctx->width = w;
     ctx->height = h;
     ctx->fps = fps > 0 ? fps : 30;
+    ctx->bitrate_kbps = bitrate_kbps > 0 ? bitrate_kbps : 4000;
     ctx->i420 = (uint8_t*)malloc((size_t)(w * h * 3 / 2));
     return ctx;
 }
@@ -246,8 +249,20 @@ static int oh264_encode_bgra(
 static int oh264_set_bitrate(DiscOpenH264* ctx, int bitrate_kbps) {
     if (!ctx || !ctx->enc || bitrate_kbps <= 0) return -1;
     typedef struct { int iLayer; int iBitrate; } SBitrateInfo;
+    SBitrateInfo max_bi = {0, bitrate_kbps * 1500};
     SBitrateInfo bi = {0, bitrate_kbps * 1000};
-    return ctx->enc->lpVtbl->SetOption(ctx->enc, DISC_ENCODER_OPTION_BITRATE, &bi);
+    int rc;
+    if (bitrate_kbps > ctx->bitrate_kbps) {
+        ctx->enc->lpVtbl->SetOption(ctx->enc, DISC_ENCODER_OPTION_MAX_BITRATE, &max_bi);
+        rc = ctx->enc->lpVtbl->SetOption(ctx->enc, DISC_ENCODER_OPTION_BITRATE, &bi);
+    } else {
+        rc = ctx->enc->lpVtbl->SetOption(ctx->enc, DISC_ENCODER_OPTION_BITRATE, &bi);
+        ctx->enc->lpVtbl->SetOption(ctx->enc, DISC_ENCODER_OPTION_MAX_BITRATE, &max_bi);
+    }
+    if (rc == 0) {
+        ctx->bitrate_kbps = bitrate_kbps;
+    }
+    return rc;
 }
 
 static void oh264_destroy(DiscOpenH264* ctx) {

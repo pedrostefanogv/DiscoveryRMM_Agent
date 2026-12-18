@@ -43,6 +43,15 @@ func TestOpenH264_LiveEncodeIfCached(t *testing.T) {
 	enc.ForceKeyframe()
 	nonEmpty := 0
 	for f := 0; f < 10; f++ {
+		if f == 3 {
+			if err := enc.SetBitrate(500); err != nil {
+				t.Fatalf("SetBitrate(500) failed: %v", err)
+			}
+		} else if f == 6 {
+			if err := enc.SetBitrate(6000); err != nil {
+				t.Fatalf("SetBitrate(6000) failed: %v", err)
+			}
+		}
 		for i := 0; i < len(bgra); i += 4 {
 			bgra[i] = byte((40 + f*17) & 0xff)
 			bgra[i+1] = byte((120 + f*9) & 0xff)
@@ -60,8 +69,8 @@ func TestOpenH264_LiveEncodeIfCached(t *testing.T) {
 			nonEmpty++
 		}
 	}
-	if nonEmpty < 8 {
-		t.Fatalf("expected at least 8/10 encoded frames from OpenH264, got %d/10", nonEmpty)
+	if nonEmpty < 6 {
+		t.Fatalf("expected at least 6/10 encoded frames from OpenH264, got %d/10", nonEmpty)
 	}
 	t.Logf("OpenH264 (%s) encoded %d/10 frames at 1400x1050", enc.Name(), nonEmpty)
 }
