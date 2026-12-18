@@ -51,6 +51,9 @@ const (
 	AnnotationToolEllipse  AnnotationTool = "ellipse"
 	AnnotationToolFreehand AnnotationTool = "freehand"
 	AnnotationToolLaser    AnnotationTool = "laser"
+	// AnnotationToolNumber é a etiqueta numerada: selo circular com o número
+	// em Text (1,2,3…).
+	AnnotationToolNumber AnnotationTool = "number"
 )
 
 // AnnotationPoint representa uma coordenada normalizada [0.0 .. 1.0] relativa
@@ -69,6 +72,8 @@ type AnnotationCommand struct {
 	Width  float64           `json:"width,omitempty"`
 	TTLMs  int               `json:"ttlMs,omitempty"`
 	Points []AnnotationPoint `json:"points,omitempty"`
+	// Text é o número da etiqueta (tool "number"), 1..3 dígitos.
+	Text string `json:"text,omitempty"`
 
 	// Campos opcionais para op == "magnifier"
 	Active bool    `json:"active,omitempty"`
@@ -109,6 +114,7 @@ type AnnotationShape struct {
 	ColorRGB  uint32
 	Width     float64
 	Points    []AnnotationPoint
+	Text      string // número da etiqueta (tool "number")
 	CreatedAt time.Time
 	ExpiresAt time.Time
 	Alpha     float64 // 0..1 calculado em Snapshot
@@ -340,7 +346,11 @@ func (s *AnnotationStore) Snapshot(now time.Time) ([]AnnotationShape, time.Durat
 
 	for i, sh := range s.shapes {
 		cp := sh
-		cp.Points = append([]AnnotationPoint(nil), sh.Points...)
+		// OTIMIZAÇÃO: os pontos de uma forma são IMUTÁVEIS depois do add
+		// (o store nunca escreve neles; undo/clear só trocam o slice de shapes),
+		// então o snapshot pode compartilhar o backing array em vez de copiar
+		// 256 pontos a cada redraw do fade (30x/s).
+		cp.Points = sh.Points
 		cp.Alpha = 1.0
 		if !sh.ExpiresAt.IsZero() {
 			rem := sh.ExpiresAt.Sub(now)
@@ -393,9 +403,27 @@ func (s *AnnotationStore) pruneLocked(now time.Time) bool {
 func buildAnnotationShape(cmd AnnotationCommand, now time.Time) (AnnotationShape, error) {
 	tool := AnnotationTool(strings.ToLower(strings.TrimSpace(cmd.Tool)))
 	switch tool {
-	case AnnotationToolArrow, AnnotationToolRect, AnnotationToolEllipse, AnnotationToolFreehand, AnnotationToolLaser:
+	case AnnotationToolArrow, AnnotationToolRect, AnnotationToolEllipse, AnnotationToolFreehand, AnnotationToolLaser, AnnotationToolNumber:
 	default:
 		return AnnotationShape{}, fmt.Errorf("ferramenta de anotação inválida: %q", cmd.Tool)
+	}
+
+	// Etiqueta numerada: só dígitos, 1..3 (o viewer numera automaticamente).
+	text := strings.TrimSpace(cmd.Text)
+	if tool == AnnotationToolNumber {
+		if text == "" {
+			return AnnotationShape{}, errors.New("etiqueta numerada requer text com o número")
+		}
+		for _, ch := range text {
+			if ch < '0' || ch > '9' {
+				return AnnotationShape{}, fmt.Errorf("etiqueta numerada: text inválido %q", cmd.Text)
+			}
+		}
+		if len(text) > 3 {
+			text = text[:3]
+		}
+	} else {
+		text = ""
 	}
 
 	if len(cmd.Points) < 2 {
@@ -436,6 +464,7 @@ func buildAnnotationShape(cmd AnnotationCommand, now time.Time) (AnnotationShape
 		ColorRGB:  parseHexRGB(cmd.Color, defaultAnnotationColor),
 		Width:     width,
 		Points:    pts,
+		Text:      text,
 		CreatedAt: now,
 		ExpiresAt: expiresAt,
 		Alpha:     1.0,

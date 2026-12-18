@@ -2049,6 +2049,13 @@ func (s *SessionScreen) publishMetrics(width, height int, framesSent, framesSkip
 	// não criar um subject novo por um dado que já é periódico.
 	bandwidth := s.BandwidthSnapshot()
 
+	// Identificação do pipeline ativo (codec/backend/HW/caminho/captura).
+	videoCodec, videoBackend, videoHW, videoPath := s.VideoTelemetry()
+	capturerName := ""
+	if cap := s.currentCapturer(); cap != nil {
+		capturerName = cap.Name()
+	}
+
 	metrics := map[string]any{
 		"eventType":        "metrics",
 		"bandwidth":        bandwidth,
@@ -2085,6 +2092,17 @@ func (s *SessionScreen) publishMetrics(width, height int, framesSent, framesSkip
 		"videoDisabled":       s.videoDisabled.Load(),
 		"videoProof":          s.videoProofReceived.Load(),
 		"videoFallbackReason": s.videoFallbackReason(),
+		// Identificação do pipeline (o operador precisa saber O QUE está vendo:
+		// codec nativo, aceleração por hardware e tipo de captura). Sem estes
+		// campos o HUD só sabia "0 FPS" e o operador não tinha como distinguir
+		// um decode por hardware de um software lento.
+		"videoCodec":      videoCodec,
+		"videoBackend":    videoBackend,
+		"videoHW":         videoHW,
+		"videoStreamPath": videoPath,
+		"capturer":        capturerName,
+		"capturerHW":      s.hwDirtyRects,
+		"tileMode":        s.tileMode,
 	}
 	if framesSent > 0 {
 		metrics["frameBytesAvg"] = encBytes / framesSent

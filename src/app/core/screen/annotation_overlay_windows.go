@@ -1142,6 +1142,77 @@ func drawAnnotationShapeGDIPlus(canvas *winui.PARGBCanvas, w, h int, sh Annotati
 			coreARGB := (coreAlpha << 24) | 0x00FFFFFF
 			canvas.FillPolygons(buildPolylinePolygons(pts, math.Max(1.5, stroke*0.42)), coreARGB, true)
 		}
+
+	case AnnotationToolNumber:
+		// Selo circular da etiqueta numerada, centrado no ponto clicado.
+		if len(sh.Points) < 1 {
+			return
+		}
+		cx := sh.Points[0].X * float64(w)
+		cy := sh.Points[0].Y * float64(h)
+		r := math.Max(16, math.Min(float64(w), float64(h))*0.02)
+		if haloAlpha > 0 {
+			canvas.FillPolygons([][]winui.PointF{buildCirclePolygon(cx, cy, r+3, 32)}, haloARGB, true)
+		}
+		canvas.FillPolygons([][]winui.PointF{buildCirclePolygon(cx, cy, r, 32)}, mainARGB, true)
+		drawAnnotationNumberGlyphs(canvas, cx, cy, r, sh.Text, alphaByte)
+	}
+}
+
+// drawAnnotationNumberGlyphs desenha os dígitos da etiqueta em 7-segmentos
+// (traços grossos brancos) dentro do selo. O PARGBCanvas só oferece
+// FillPolygons (não há GDI+ text), então os dígitos são vetoriais.
+func drawAnnotationNumberGlyphs(canvas *winui.PARGBCanvas, cx, cy, r float64, text string, alphaByte uint32) {
+	if canvas == nil || text == "" {
+		return
+	}
+	// bits: A=1, B=2, C=4, D=8, E=16, F=32, G=64
+	segTable := [10]uint8{63, 6, 91, 79, 102, 109, 125, 7, 127, 111}
+	digits := make([]uint8, 0, len(text))
+	for _, ch := range text {
+		if ch >= '0' && ch <= '9' {
+			digits = append(digits, segTable[ch-'0'])
+		}
+	}
+	if len(digits) == 0 {
+		return
+	}
+
+	boxW := r * 0.62
+	boxH := r * 1.25
+	gap := r * 0.12
+	totalW := float64(len(digits))*boxW + float64(len(digits)-1)*gap
+	x0 := cx - totalW/2
+	y0 := cy - boxH/2
+	thick := math.Max(2, r*0.16)
+	argb := (alphaByte << 24) | 0x00FFFFFF
+
+	// Um segmento é um par de pontos normalizados (0..1) na caixa do dígito.
+	type seg struct {
+		x1, y1, x2, y2 float64
+	}
+	segs := [7]seg{
+		{0.16, 0.12, 0.84, 0.12}, // A topo
+		{0.88, 0.20, 0.88, 0.48}, // B dir. cima
+		{0.88, 0.55, 0.88, 0.82}, // C dir. baixo
+		{0.16, 0.88, 0.84, 0.88}, // D base
+		{0.12, 0.55, 0.12, 0.82}, // E esq. baixo
+		{0.12, 0.20, 0.12, 0.48}, // F esq. cima
+		{0.16, 0.50, 0.84, 0.50}, // G meio
+	}
+	for i, bits := range digits {
+		dx := x0 + float64(i)*(boxW+gap)
+		for b := 0; b < 7; b++ {
+			if bits&(1<<uint(b)) == 0 {
+				continue
+			}
+			s := segs[b]
+			pts := []winui.PointF{
+				{X: float32(dx + s.x1*boxW), Y: float32(y0 + s.y1*boxH)},
+				{X: float32(dx + s.x2*boxW), Y: float32(y0 + s.y2*boxH)},
+			}
+			canvas.FillPolygons(buildPolylinePolygons(pts, thick), argb, true)
+		}
 	}
 }
 
