@@ -24,10 +24,10 @@ func TestOpenH264_LiveEncodeIfCached(t *testing.T) {
 	}
 	enc, err := NewEncoder(Config{
 		Codec:       CodecH264,
-		Width:       640,
-		Height:      360,
+		Width:       1400,
+		Height:      1050,
 		FPS:         30,
-		BitrateKbps: 1500,
+		BitrateKbps: 8000,
 		LowLatency:  true,
 	}, SelectOptions{
 		Mode:                    "h264",
@@ -39,22 +39,31 @@ func TestOpenH264_LiveEncodeIfCached(t *testing.T) {
 	}
 	defer enc.Close()
 
-	bgra := make([]byte, 640*360*4)
-	for i := 0; i < len(bgra); i += 4 {
-		bgra[i] = 40
-		bgra[i+1] = 120
-		bgra[i+2] = 200
-		bgra[i+3] = 255
-	}
+	bgra := make([]byte, 1400*1050*4)
 	enc.ForceKeyframe()
-	sample, err := enc.EncodeBGRA(bgra, 640*4, 0)
-	if err != nil {
-		t.Fatalf("EncodeBGRA failed: %v", err)
+	nonEmpty := 0
+	for f := 0; f < 10; f++ {
+		for i := 0; i < len(bgra); i += 4 {
+			bgra[i] = byte((40 + f*17) & 0xff)
+			bgra[i+1] = byte((120 + f*9) & 0xff)
+			bgra[i+2] = byte((200 + f*5) & 0xff)
+			bgra[i+3] = 255
+		}
+		sample, err := enc.EncodeBGRA(bgra, 1400*4, time.Duration(f)*33*time.Millisecond)
+		if err != nil {
+			t.Fatalf("EncodeBGRA frame %d failed: %v", f, err)
+		}
+		if f == 0 && (sample == nil || len(sample.Data) == 0 || !sample.IsKeyframe) {
+			t.Fatalf("expected non-empty keyframe at frame 0, got sample=%v", sample)
+		}
+		if sample != nil && len(sample.Data) > 0 {
+			nonEmpty++
+		}
 	}
-	if sample == nil || len(sample.Data) == 0 || !sample.IsKeyframe {
-		t.Fatalf("expected non-empty keyframe, got sample=%v", sample)
+	if nonEmpty < 8 {
+		t.Fatalf("expected at least 8/10 encoded frames from OpenH264, got %d/10", nonEmpty)
 	}
-	t.Logf("OpenH264 (%s) encoded %d bytes (keyframe=%v)", enc.Name(), len(sample.Data), sample.IsKeyframe)
+	t.Logf("OpenH264 (%s) encoded %d/10 frames at 1400x1050", enc.Name(), nonEmpty)
 }
 
 func TestProbeCapabilities_AndLiveHWEncodeIfAvailable(t *testing.T) {

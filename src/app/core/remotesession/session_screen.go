@@ -122,6 +122,7 @@ type SessionScreen struct {
 	videoEnc             videoenc.VideoEncoder
 	videoEncW, videoEncH int
 	videoEncCodec        videoenc.Codec
+	videoEncStart        time.Time
 	videoEncFailed       bool
 	gpuZeroCopyDisabled  atomic.Bool
 	lastVideoBitrateKbps atomic.Int64
@@ -473,7 +474,9 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		originX, originY int
 		// inTiles: este frame foi enviado como DELTA (tiles) e não como imagem
 		// completa. Alimenta a telemetria de tiles= no log (Fase 6).
-		inTiles bool
+		inTiles  bool
+		rtpSent  bool
+		encBytes int
 	}
 
 	encodeChan := make(chan encodeJob, 1) // buffer=1: captura nunca bloqueia se encoder ocupado
@@ -528,10 +531,33 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				hvidPayload, sentViaRTP, ok := s.tryEncodeVideoFrame(job.frame, job.width, job.height, job.pooled, rtpMime)
 				if ok {
 					if sentViaRTP {
-						// RTP já enviou diretamente pelo track Pion; atualiza apenas métricas básicas.
+						encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
+						s.lastSentSeq.Store(uint32(job.seq))
+						s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
 						s.quality.RecordFrame(len(hvidPayload), time.Now())
 						s.inputCtrl.UpdateFrameMetrics(job.width, job.height, job.capW, job.capH)
 						s.inputCtrl.UpdateFrameOrigin(job.originX, job.originY)
+						if len(hvidPayload) > 0 {
+							select {
+							case resultChan <- frameResult{
+								seq:      job.seq,
+								width:    job.width,
+								height:   job.height,
+								rawBytes: rawLen,
+								encodeMs: encMs,
+								capW:     job.capW,
+								capH:     job.capH,
+								originX:  job.originX,
+								originY:  job.originY,
+								rtpSent:  true,
+								encBytes: len(hvidPayload),
+							}:
+							case <-ctx.Done():
+								return
+							case <-s.stopCh:
+								return
+							}
+						}
 						continue
 					}
 					encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
@@ -742,31 +768,43 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 
 		// Resultado do encode worker — publica e atualiza metricas
 		case result := <-resultChan:
-			select {
-			case frameChan <- frameJob{data: result.data, seq: result.seq}:
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-s.stopCh:
-				return nil
-			}
+			if result.rtpSent {
+				webrtcFrames.Add(1)
+				if webrtcFirstFrame.CompareAndSwap(false, true) {
+					log.Printf("[remote-session-screen] primeiro frame de vídeo enviado por WebRTC RTP (bytes=%d) session=%s\n", result.encBytes, s.sessionID)
+				}
+				rawBytes += result.rawBytes
+				encBytes += int64(result.encBytes)
+				encodeTimeTotal += time.Duration(result.encodeMs * float64(time.Millisecond))
+				sent++
+				totalSent++
+			} else {
+				select {
+				case frameChan <- frameJob{data: result.data, seq: result.seq}:
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-s.stopCh:
+					return nil
+				}
 
-			// Métricas do mapeamento do mouse: frame codificado (width/height),
-			// cobertura real da captura (capW/capH, difere com escala) e a
-			// origem da captura no desktop virtual físico (troca GDI→DXGI muda
-			// origem/dimensão — atualiza a cada frame).
-			s.inputCtrl.UpdateFrameMetrics(result.width, result.height, result.capW, result.capH)
-			s.inputCtrl.UpdateFrameOrigin(result.originX, result.originY)
-			s.recording.CaptureFrame(result.data)
-			if result.inTiles {
-				sentInTiles++
-			}
-			s.quality.RecordFrame(len(result.data), time.Now())
+				// Métricas do mapeamento do mouse: frame codificado (width/height),
+				// cobertura real da captura (capW/capH, difere com escala) e a
+				// origem da captura no desktop virtual físico (troca GDI→DXGI muda
+				// origem/dimensão — atualiza a cada frame).
+				s.inputCtrl.UpdateFrameMetrics(result.width, result.height, result.capW, result.capH)
+				s.inputCtrl.UpdateFrameOrigin(result.originX, result.originY)
+				s.recording.CaptureFrame(result.data)
+				if result.inTiles {
+					sentInTiles++
+				}
+				s.quality.RecordFrame(len(result.data), time.Now())
 
-			rawBytes += result.rawBytes
-			encBytes += int64(len(result.data) - frameHeaderLen)
-			encodeTimeTotal += time.Duration(result.encodeMs * float64(time.Millisecond))
-			sent++
-			totalSent++
+				rawBytes += result.rawBytes
+				encBytes += int64(len(result.data) - frameHeaderLen)
+				encodeTimeTotal += time.Duration(result.encodeMs * float64(time.Millisecond))
+				sent++
+				totalSent++
+			}
 
 			// Metricas a cada 5s
 			if time.Since(s.lastMetricsTime) >= 5*time.Second {
@@ -1200,6 +1238,13 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		// Decide se o frame vai COMPLETO ou em TILES ANTES de copiar do capturer:
 		// em tile-mode copiamos apenas os dirty rects (~KB em vez de ~20 MB).
 		fullFrame, jobRects := s.decideFrameKind(frame, rects)
+		videoStreamActive := !s.videoEncFailed && s.videoPolicy.VideoCodecMode != "tiles" &&
+			((s.webrtcVideoCodecFn != nil && s.webrtcVideoCodecFn() != "") ||
+				(s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()))
+		if videoStreamActive {
+			fullFrame = true
+			jobRects = nil
+		}
 
 		// ── Copia frame do GPU (timing) ──
 		// NOTA: go-d3d/dxgi reutilizam o buffer interno entre chamadas.
@@ -2049,6 +2094,7 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 	ew, eh := videoenc.AlignEvenDimensions(width, height)
 	s.videoEncMu.Lock()
 	enc := s.videoEnc
+	ptsStart := s.videoEncStart
 	s.videoEncMu.Unlock()
 	if enc == nil || !enc.IsHardware() || s.videoEncW != ew || s.videoEncH != eh || s.videoEncCodec != targetCodec {
 		return nil, false, false
@@ -2058,7 +2104,7 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 		enc.ForceKeyframe()
 	}
 
-	pts := time.Duration(time.Now().UnixNano())
+	pts := time.Since(ptsStart)
 	sample, err := enc.EncodeD3D11Texture(texPtr, pts)
 	if err != nil {
 		log.Printf("[remote-session-screen] EncodeD3D11Texture (%s) falhou, voltando para EncodeBGRA: %v\n", enc.Name(), err)
@@ -2151,6 +2197,7 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 		s.videoEncW = ew
 		s.videoEncH = eh
 		s.videoEncCodec = targetCodec
+		s.videoEncStart = time.Now()
 		enc.ForceKeyframe()
 
 		s.activeVideoCodec.Store(string(enc.Codec()))
@@ -2164,13 +2211,14 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 		log.Printf("[remote-session-screen] videoenc ativo: codec=%s backend=%s hw=%v %dx%d bitrate=%dkbps\n",
 			enc.Codec(), enc.Name(), enc.IsHardware(), ew, eh, bitrateKbps)
 	}
+	ptsStart := s.videoEncStart
 	s.videoEncMu.Unlock()
 
 	if s.forceKeyFrame.Swap(false) {
 		enc.ForceKeyframe()
 	}
 
-	pts := time.Duration(time.Now().UnixNano())
+	pts := time.Since(ptsStart)
 	sample, err := enc.EncodeBGRA(frame.Data, frame.Stride, pts)
 	if err != nil {
 		log.Printf("[remote-session-screen] erro EncodeBGRA (%s), fallback para tiles: %v\n", enc.Name(), err)
