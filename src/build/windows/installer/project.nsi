@@ -938,6 +938,19 @@ Section "uninstall"
       ${EndIf}
    ${EndIf}
 
+   # Limpar o registro de recuperacao no TPM antes de remover binarios/dados.
+   # O servico ja foi parado acima; discovery-service.exe --tpm-vault-clear usa
+   # a identidade EK/SMBIOS e exige elevacao. Cobre desinstalacao manual e
+   # tambem serve de retry quando o pedido remoto nao conseguiu apagar antes.
+   IfFileExists "$INSTDIR\${SERVICE_EXECUTABLE}" 0 tpm_vault_clear_done
+      DetailPrint "Apagando registro de recuperacao do TPM..."
+      nsExec::ExecToLog '"$INSTDIR\${SERVICE_EXECUTABLE}" --tpm-vault-clear'
+      Pop $R3
+      ${If} $R3 != 0
+         DetailPrint "Aviso: falha ao apagar registro de recuperacao do TPM (codigo $R3)."
+      ${EndIf}
+   tpm_vault_clear_done:
+
    # Executar decommission (DELETE remoto + limpeza local) antes de remover os binarios.
    IfFileExists "$INSTDIR\${PRODUCT_EXECUTABLE}" 0 decommission_done
       DetailPrint "Executando decommission do agente..."
