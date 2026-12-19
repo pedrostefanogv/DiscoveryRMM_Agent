@@ -49,6 +49,13 @@ func main() {
 		os.Exit(runRDPTunnelCLI(os.Args[1:]))
 	}
 
+	// ── Auxiliar de convite de enrollment (/ENROLL=, --enroll-file, deep link) ──
+	// Processa o convite ANTES da UI/Wails: não elevado relança via UAC; o
+	// elevado grava o convite pendente e reinicia o serviço, que faz o registro.
+	if handled, code := appkg.HandleEnrollmentActivation(os.Args[1:]); handled {
+		os.Exit(code)
+	}
+
 	// Help/version: exibe e sai sem iniciar a GUI.
 	// showCLIHelp respeita a regra de nao misturar prefixos (-- vs / vs -).
 	if showCLIHelp() {

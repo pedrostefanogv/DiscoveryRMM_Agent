@@ -368,7 +368,7 @@ func parseInstallerServerURL(raw string) (string, string, error) {
 	return scheme, host, nil
 }
 
-func (s *Service) registerAgentFromDeployToken(ctx context.Context, scheme, server, deployToken string) (token, agentID, clientID, siteID, resolvedScheme string, err error) {
+func (s *Service) registerAgentFromDeployToken(ctx context.Context, scheme, server, deployToken string, strictScheme bool) (token, agentID, clientID, siteID, resolvedScheme string, err error) {
 	hostname, _ := os.Hostname()
 	macAddress := firstUsableMACAddress()
 
@@ -402,14 +402,19 @@ func (s *Service) registerAgentFromDeployToken(ctx context.Context, scheme, serv
 	}
 
 	schemes := []string{scheme}
-	if !strings.Contains(strings.TrimSpace(installerServerURLForLog(server, scheme)), "://") {
-		schemes = []string{scheme}
-	}
-	if scheme == "https" {
-		schemes = []string{"https", "http"}
-	}
-	if scheme == "http" {
-		schemes = []string{"http", "https"}
+	// Convites usam SOMENTE o esquema da origem anunciada (strictScheme=true):
+	// cair de https para http depois de uma falha enviaria o token em texto claro
+	// para outra origem. O bootstrap legado ainda pode tentar o esquema alternativo.
+	if !strictScheme {
+		if !strings.Contains(strings.TrimSpace(installerServerURLForLog(server, scheme)), "://") {
+			schemes = []string{scheme}
+		}
+		if scheme == "https" {
+			schemes = []string{"https", "http"}
+		}
+		if scheme == "http" {
+			schemes = []string{"http", "https"}
+		}
 	}
 
 	var errs []string

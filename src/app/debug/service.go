@@ -27,6 +27,7 @@ import (
 	"discovery/app/core/platform"
 	"discovery/app/core/tlsutil"
 	"discovery/app/core/tpmvault"
+	"discovery/app/enrollment"
 	"discovery/app/netutil"
 	"discovery/app/p2pmeta"
 	"discovery/app/services/hardwareid"
@@ -106,6 +107,9 @@ type Options struct {
 	// ValidateLoadFileACL valida dono e segurança do diretório pai ao carregar
 	// debug_config.json no boot. Nil usa platform.VerifyTrustedSecretFileWritableSafety.
 	ValidateLoadFileACL func(string) error
+	// EnrollmentDir permite injetar o diretório do lock/convite pendente de
+	// enrollment (testes). Nil/"" usa platform.DataDir().
+	EnrollmentDir string
 }
 
 // Service owns runtime debug configuration and related workflows.
@@ -125,6 +129,7 @@ type Service struct {
 	onConfigChanged    func(Config)
 	tpmVault           tpmvault.Vault
 	tpmVaultWritable   bool
+	enrollmentDir      string
 
 	// persistMu serializa as gravações do arquivo de config: o serviço é o
 	// dono único e duas gravações concorrentes não podem intercalar temp/rename.
@@ -186,6 +191,7 @@ func NewService(opts Options) *Service {
 		onConfigChanged:    opts.OnConfigChanged,
 		tpmVault:           opts.TPMVault,
 		tpmVaultWritable:   opts.TPMVaultWritable,
+		enrollmentDir:      strings.TrimSpace(opts.EnrollmentDir),
 		configPathsFn:      opts.ConfigPaths,
 		watchInterval:      opts.WatcherInterval,
 		hardenACL:          hardenACL,
@@ -1221,6 +1227,15 @@ func (s *Service) tryBootstrapFromTPMVault(ctx context.Context, inst InstallerCo
 		s.logf("[tpm-vault] falha ao persistir credenciais recuperadas: " + persistErr.Error())
 		return false
 	}
+	// Credenciais recuperadas do TPM constituem vínculo: grava o lock
+	// persistente (se ainda não existir) para bloquear novos registros.
+	if err := s.writeEnrollmentLock(enrollment.LockRecord{
+		AgentID:   agentID,
+		ServerURL: scheme + "://" + host,
+		Source:    "tpm-vault",
+	}); err != nil {
+		s.logf("[tpm-vault] aviso: falha ao gravar lock persistente: " + err.Error())
+	}
 	s.ApplyRuntimeConnectionConfig(scheme, host, token, agentID, inst.NatsServer, inst.NatsWsServer)
 	s.logf(fmt.Sprintf("[tpm-vault] credenciais recuperadas do TPM (host=%s, agentId=%s)", host, agentID))
 	if s.agentConn != nil {
@@ -1283,6 +1298,19 @@ func (s *Service) syncVaultAfterBootstrap() {
 
 // BootstrapAgentCredentialsFromInstallerConfig registers the agent when needed and persists token+agentId.
 func (s *Service) BootstrapAgentCredentialsFromInstallerConfig(ctx context.Context) {
+	// Serializa convite, bootstrap legado e zero-touch no mesmo processo. Sem
+	// isso, o loop zero-touch poderia comecar durante o POST do convite e criar
+	// outro agente antes de o lock persistente existir.
+	releaseRegistrationGate := enrollment.AcquireRegistrationGate()
+	defer releaseRegistrationGate()
+
+	// Convite pendente (instalador /ENROLL=, arquivo .dagent ou deep link):
+	// tem prioridade sobre o bootstrap legado; se existir, o fluxo de deploy
+	// token não roda nesta inicialização.
+	if s.tryPendingEnrollmentInvite(ctx) {
+		return
+	}
+
 	inst, path, err := s.loadInstallerConfig()
 	if err != nil {
 		s.logf("[installer-bootstrap] sem bootstrap de instalador: " + err.Error())
@@ -1312,7 +1340,29 @@ func (s *Service) BootstrapAgentCredentialsFromInstallerConfig(ctx context.Conte
 		}
 	}
 
+	// Vínculo persistente: checado ANTES de qualquer rede. Erro de leitura é
+	// fail-closed (trata como vinculado).
+	locked, lockErr := s.enrollmentLocked()
+	if lockErr != nil {
+		s.logf("[installer-bootstrap] falha ao verificar vinculo persistente (registro bloqueado): " + lockErr.Error())
+		locked = true
+	}
+
 	if strings.TrimSpace(inst.AuthToken) != "" && strings.TrimSpace(inst.AgentID) != "" {
+		// Instalação já vinculada (inclusive upgrade de versão anterior ao lock):
+		// grava o lock persistente para que novos registros fiquem bloqueados.
+		if !locked {
+			if err := s.writeEnrollmentLock(enrollment.LockRecord{
+				AgentID:   inst.AgentID,
+				ServerURL: scheme + "://" + server,
+				Source:    "legacy",
+			}); err != nil {
+				s.logf("[installer-bootstrap] aviso: falha ao gravar lock persistente: " + err.Error())
+			} else {
+				locked = true
+			}
+		}
+
 		s.ApplyRuntimeConnectionConfig(scheme, server, inst.AuthToken, inst.AgentID, inst.NatsServer, inst.NatsWsServer)
 		s.logf("[installer-bootstrap] credenciais presentes no config de producao (" + path + ")")
 		if s.agentConn != nil {
@@ -1347,13 +1397,27 @@ func (s *Service) BootstrapAgentCredentialsFromInstallerConfig(ctx context.Conte
 			s.syncVaultAfterBootstrap()
 			return
 		}
-		s.logf("[installer-bootstrap] credenciais invalidas, tentando re-registrar: " + err.Error())
+		// FALHA DE AUTH: o fallback automático de re-registro foi REMOVIDO.
+		// Credenciais inválidas NÃO podem virar um novo registro (evita duplicar
+		// agente e consumir deploy token).
+		s.logf("[installer-bootstrap] credenciais invalidas (re-registro automatico desativado): " + err.Error())
+		// Recuperação token-only do TPM não é um novo registro: pode renovar
+		// credenciais já vinculadas (rotação/format como antes).
+		if s.tryBootstrapFromTPMVault(ctx, inst, path) {
+			return
+		}
+		return
 	}
 
 	// Sem authToken+agentId utilizáveis no config: tenta o cofre TPM ANTES de
 	// desistir (recuperação token-only). Só quando o cofre devolve um registro
 	// válido confirmado pelo /me; falha não apaga nada e o fluxo atual segue.
 	if s.tryBootstrapFromTPMVault(ctx, inst, path) {
+		return
+	}
+
+	if locked {
+		s.logf("[installer-bootstrap] vinculo persistente presente; novo registro bloqueado")
 		return
 	}
 
@@ -1370,7 +1434,7 @@ func (s *Service) BootstrapAgentCredentialsFromInstallerConfig(ctx context.Conte
 		registerErr                                      error
 	)
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		token, agentID, clientID, siteID, resolvedScheme, registerErr = s.registerAgentFromDeployToken(ctx, scheme, server, inst.APIKey)
+		token, agentID, clientID, siteID, resolvedScheme, registerErr = s.registerAgentFromDeployToken(ctx, scheme, server, inst.APIKey, false)
 		if registerErr == nil {
 			break
 		}
@@ -1419,6 +1483,16 @@ func (s *Service) BootstrapAgentCredentialsFromInstallerConfig(ctx context.Conte
 		if err := scrubInstallerConfigSource(overridePath, inst); err != nil {
 			s.logf("[installer-bootstrap] aviso: falha ao limpar deploy token no override: " + err.Error())
 		}
+	}
+
+	// Lock persistente DEPOIS do config durável (o fallback de re-registro em
+	// falha de auth não existe mais; o lock fecha a porta para novos registros).
+	if err := s.writeEnrollmentLock(enrollment.LockRecord{
+		AgentID:   agentID,
+		ServerURL: resolvedScheme + "://" + server,
+		Source:    "installer",
+	}); err != nil {
+		s.logf("[installer-bootstrap] falha ao gravar lock persistente: " + err.Error())
 	}
 
 	s.ApplyRuntimeConnectionConfig(inst.APIScheme(), inst.ApiServer, inst.AuthToken, inst.AgentID, inst.NatsServer, inst.NatsWsServer)

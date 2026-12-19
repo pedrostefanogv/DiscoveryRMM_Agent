@@ -56,6 +56,12 @@ func hasStartupArg(arg string) bool {
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 
+	// Auxiliar de convite de enrollment (.dagent / deep link / --enroll=...):
+	// grava o convite pendente e reinicia o serviço; não roda o core.
+	if handled, exitCode := appkg.HandleEnrollmentActivation(os.Args[1:]); handled {
+		os.Exit(exitCode)
+	}
+
 	// ── Modo worker de remote session (PLANO_AGENT_SERVICE_SYSTEM.md §7.2) ──
 	// O serviço spawna ESTE executável com --remote-session-worker na sessão
 	// interativa (CreateProcessAsUser com lpDesktop winsta0\winlogon quando

@@ -18,6 +18,7 @@ import (
 
 	"discovery/app/core/tlsutil"
 	"discovery/app/debug"
+	"discovery/app/enrollment"
 	"discovery/app/p2p"
 )
 
@@ -97,6 +98,15 @@ func isAgentConfigured() bool {
 func (a *App) zeroTouchConfigRegistrationAllowed() bool {
 	if a == nil {
 		return true
+	}
+
+	// Vínculo persistente: depois de vinculado, nenhum registro zero-touch.
+	if locked, err := enrollment.LockExists(); err != nil {
+		a.Logs.Append("[zero-touch] falha ao verificar vinculo persistente: " + err.Error())
+		return false
+	} else if locked {
+		a.Logs.Append("[zero-touch] vinculo persistente presente: registro zero-touch bloqueado")
+		return false
 	}
 
 	agentCfg := a.GetAgentConfiguration()
@@ -585,6 +595,16 @@ func validateServerURL(rawURL string) error {
 // registerWithDeployKey calls the server registration endpoint with the deploy key
 // and persists the returned credentials.
 func (a *App) registerWithDeployKey(serverURL, deployKey string) (P2POnboardingResult, error) {
+	// A mesma secao critica do bootstrap: revalida o lock depois de obter o gate.
+	releaseRegistrationGate := enrollment.AcquireRegistrationGate()
+	defer releaseRegistrationGate()
+
+	// Lock ANTES da rede: um agente já vinculado nunca registra de novo.
+	if locked, err := enrollment.LockExists(); err != nil {
+		return P2POnboardingResult{}, fmt.Errorf("verificar vinculo persistente: %w", err)
+	} else if locked {
+		return P2POnboardingResult{}, fmt.Errorf("vinculo persistente presente: registro zero-touch bloqueado")
+	}
 	serverURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	if err := validateServerURL(serverURL); err != nil {
 		return P2POnboardingResult{}, err
@@ -709,6 +729,16 @@ func (a *App) persistZeroTouchCredentials(credentials zeroTouchRegisterCredentia
 		if err := debug.ScrubInstallerConfigSource(overridePath, inst); err != nil {
 			log.Printf("[zero-touch] aviso: falha ao limpar deploy token no override: %v", err)
 		}
+	}
+
+	// Vínculo persistente: depois das credenciais duráveis, grava o lock.
+	lockStore := enrollment.NewLockStore(enrollment.DefaultLockPath())
+	if lockErr := lockStore.Write(enrollment.LockRecord{
+		AgentID:   strings.TrimSpace(inst.AgentID),
+		ServerURL: strings.TrimSpace(strings.TrimRight(inst.APIScheme()+"://"+inst.ApiServer, "/")),
+		Source:    "zero-touch",
+	}); lockErr != nil {
+		a.Logs.Append("[zero-touch] falha ao gravar lock persistente: " + lockErr.Error())
 	}
 
 	a.applyZeroTouchRuntimeConnection(inst)

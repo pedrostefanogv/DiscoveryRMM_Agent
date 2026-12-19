@@ -318,6 +318,8 @@ Var UpdateMode
 Var PayloadUrl
 Var PayloadSha256
 Var PayloadFileName
+# Convite de enrollment: <token>@<origem> (parser unico no agente Go).
+Var EnrollCode
 
 ; Campos canonicos do agent (derivados de ServerUrl)
 Var ApiServer
@@ -401,6 +403,7 @@ Function .onInit
    StrCpy $PayloadUrl "${BUILD_PAYLOAD_URL}"
    StrCpy $PayloadSha256 "${BUILD_PAYLOAD_SHA256}"
    StrCpy $PayloadFileName "${BUILD_PAYLOAD_FILENAME}"
+   StrCpy $EnrollCode ""
 
    # Build de update: modo silencioso por padrão e sem wizard.
    ${If} "${BUILD_UPDATE_INSTALL}" == "1"
@@ -467,6 +470,14 @@ Function .onInit
    ${GetOptions} $R0 "/K=" $R1
    ${If} $R1 != ""
       StrCpy $ServerKey $R1
+   ${EndIf}
+
+   # Parse ENROLL: convite token@url (ou URI discovery-agent://...). O valor e
+   # apenas transportado; validacao/normalizacao ficam no parser unico do
+   # agente (app/enrollment.ParseInvite) e o registro no servico.
+   ${GetOptions} $R0 "/ENROLL=" $R1
+   ${If} $R1 != ""
+      StrCpy $EnrollCode $R1
    ${EndIf}
 
    # Parse PAYLOAD_URL (override de build para bootstrap)
@@ -672,6 +683,7 @@ Section
          Call EnsureSharedDataDir
          Call DeriveApiFields
          Call SaveAgentConfig
+         Call WriteEnrollmentPending
          Call DownloadAndRunStage2
       !else
          ${InstallerLog} "Modo install/update detectado (updateMode=$UpdateMode minimal=$MinimalMode)"
@@ -788,6 +800,10 @@ Section
          # Salvar configurações do agente
          Call SaveAgentConfig
 
+         # Convite /ENROLL=<code>: grava enrollment.pending para o servico
+         # consumir no bootstrap (o parser unico fica no Go).
+         Call WriteEnrollmentPending
+
          # Registrar regra de firewall para runtime local/P2P.
          Call RegisterWindowsFirewallRule
 
@@ -807,6 +823,20 @@ Section
 
          !insertmacro wails.associateFiles
          !insertmacro wails.associateCustomProtocols
+
+         # ── Associacoes do convite: arquivo .dagent e URI discovery-agent:// ──
+         # O handler e o discovery-agent.exe (auxiliar que se auto-eleva via
+         # UAC), nunca o arquivo em si: o conteudo e apenas texto do convite.
+         WriteRegStr HKLM "Software\Classes\.dagent" "" "DiscoveryAgent.Enroll"
+         WriteRegStr HKLM "Software\Classes\.dagent" "Content Type" "text/plain"
+         WriteRegStr HKLM "Software\Classes\.dagent" "PerceivedType" "text"
+         WriteRegStr HKLM "Software\Classes\DiscoveryAgent.Enroll" "" "Discovery Agent Enrollment"
+         WriteRegStr HKLM "Software\Classes\DiscoveryAgent.Enroll\DefaultIcon" "" "$INSTDIR\${PRODUCT_EXECUTABLE},0"
+         WriteRegStr HKLM "Software\Classes\DiscoveryAgent.Enroll\shell\open\command" "" '"$INSTDIR\${PRODUCT_EXECUTABLE}" --enroll-file "%1"'
+         WriteRegStr HKLM "Software\Classes\discovery-agent" "" "Discovery Agent Enrollment"
+         WriteRegStr HKLM "Software\Classes\discovery-agent" "URL Protocol" ""
+         WriteRegStr HKLM "Software\Classes\discovery-agent\DefaultIcon" "" "$INSTDIR\${PRODUCT_EXECUTABLE},0"
+         WriteRegStr HKLM "Software\Classes\discovery-agent\shell\open\command" "" '"$INSTDIR\${PRODUCT_EXECUTABLE}" --enroll-uri "%1"'
 
          !insertmacro wails.writeUninstaller
          WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINST_KEY_NAME}" "InstallLocation" "$INSTDIR"
@@ -947,6 +977,21 @@ decommission_done:
     !insertmacro wails.unassociateFiles
     !insertmacro wails.unassociateCustomProtocols
 
+    # Remove apenas as associacoes que ainda pertencem ao Discovery. Se outro
+    # produto assumiu .dagent depois da instalacao, preserva a escolha atual.
+    ReadRegStr $0 HKLM "Software\Classes\.dagent" ""
+    ${If} $0 == "DiscoveryAgent.Enroll"
+       DeleteRegKey HKLM "Software\Classes\.dagent"
+    ${EndIf}
+    ReadRegStr $0 HKLM "Software\Classes\DiscoveryAgent.Enroll\shell\open\command" ""
+    ${If} $0 != ""
+       DeleteRegKey HKLM "Software\Classes\DiscoveryAgent.Enroll"
+    ${EndIf}
+    ReadRegStr $0 HKLM "Software\Classes\discovery-agent\shell\open\command" ""
+    ${If} $0 != ""
+       DeleteRegKey HKLM "Software\Classes\discovery-agent"
+    ${EndIf}
+
    DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINST_KEY_NAME}"
 
     !insertmacro wails.deleteUninstaller
@@ -984,6 +1029,31 @@ Function DeriveApiFields
    ${EndIf}
 FunctionEnd
 
+Function WriteEnrollmentPending
+   ${If} $EnrollCode == ""
+      Return
+   ${EndIf}
+   ReadEnvStr $R0 "ProgramData"
+   ${If} $R0 == ""
+      Return
+   ${EndIf}
+   CreateDirectory "$R0\Discovery"
+   ClearErrors
+   FileOpen $0 "$R0\Discovery\enrollment.pending" w
+   ${If} ${Errors}
+      DetailPrint "Aviso: nao foi possivel gravar o convite pendente de enrollment"
+      Return
+   ${EndIf}
+   FileWrite $0 "$EnrollCode"
+   FileClose $0
+   nsExec::ExecToLog /OEM '"$SYSDIR\icacls.exe" "$R0\Discovery\enrollment.pending" /inheritance:r /grant "*S-1-5-18:F" "*S-1-5-32-544:F" /Q'
+   Pop $R9
+   ${If} $R9 != 0
+      Delete "$R0\Discovery\enrollment.pending"
+      DetailPrint "ERRO: nao foi possivel restringir a ACL do convite pendente; arquivo removido"
+   ${EndIf}
+FunctionEnd
+
 Function SaveAgentConfig
    # Build de update não altera configuração local existente.
    ${If} "${BUILD_UPDATE_INSTALL}" == "1"
@@ -1002,6 +1072,14 @@ Function SaveAgentConfig
    ${If} $R0 == ""
       MessageBox MB_ICONSTOP "Pasta ProgramData nao encontrada. Nao foi possivel gravar a configuracao do agente."
       Abort
+   ${EndIf}
+
+   ; Vinculo persistente (enrollment.lock.json): reparo/reinstalacao NAO pode
+   ; sobrescrever o config de um agente ja vinculado. O lock fica separado do
+   ; config (sobrevive a update/reparo); so o desinstalador limpa ProgramData.
+   ${If} ${FileExists} "$R0\Discovery\enrollment.lock.json"
+      DetailPrint "Enrollment lock presente: preservando configuracao existente"
+      Return
    ${EndIf}
 
    DetailPrint "Salvando config em $R0\Discovery\config.json"
@@ -1282,21 +1360,28 @@ Function DownloadAndRunStage2
       ${EndIf}
    ${EndIf}
 
+   # Encaminha o convite /ENROLL= ao instalador de segunda etapa (o parser e o
+   # fluxo de registro rodam no agente, nao no bootstrap).
+   StrCpy $R9 ""
+   ${If} $EnrollCode != ""
+      StrCpy $R9 ' /ENROLL="$EnrollCode"'
+   ${EndIf}
+
    DetailPrint "Executando instalador completo de segunda etapa..."
    ${If} $GenericMode == "1"
       ${If} $UpdateMode == "1"
-         nsExec::ExecToLog '"$R7" /S /UPDATE /GENERIC /BOOTSTRAP_STAGE2 /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls'
+         nsExec::ExecToLog '"$R7" /S /UPDATE /GENERIC /BOOTSTRAP_STAGE2 /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls$R9'
          Pop $R0
       ${Else}
-         nsExec::ExecToLog '"$R7" /S /GENERIC /BOOTSTRAP_STAGE2 /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls'
+         nsExec::ExecToLog '"$R7" /S /GENERIC /BOOTSTRAP_STAGE2 /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls$R9'
          Pop $R0
       ${EndIf}
    ${Else}
       ${If} $UpdateMode == "1"
-         nsExec::ExecToLog '"$R7" /S /UPDATE /BOOTSTRAP_STAGE2 /URL="$ServerUrl" /KEY="$ServerKey" /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls'
+         nsExec::ExecToLog '"$R7" /S /UPDATE /BOOTSTRAP_STAGE2 /URL="$ServerUrl" /KEY="$ServerKey" /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls$R9'
          Pop $R0
       ${Else}
-         nsExec::ExecToLog '"$R7" /S /BOOTSTRAP_STAGE2 /URL="$ServerUrl" /KEY="$ServerKey" /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls'
+         nsExec::ExecToLog '"$R7" /S /BOOTSTRAP_STAGE2 /URL="$ServerUrl" /KEY="$ServerKey" /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls$R9'
          Pop $R0
       ${EndIf}
    ${EndIf}
@@ -2077,5 +2162,3 @@ $\r$\n\
 Documentacao: https://docs.discovery.rmm$\r$\n\
 Para ajuda do agente: discovery-agent.exe --help (ou /?)"
 FunctionEnd
-
-
