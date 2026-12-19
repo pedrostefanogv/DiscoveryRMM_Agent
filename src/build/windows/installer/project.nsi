@@ -950,8 +950,12 @@ Section "uninstall"
          nsExec::ExecToLog '"$INSTDIR\${SERVICE_EXECUTABLE}" --tpm-vault-clear'
          Pop $R3
          ${If} $R3 != 0
-            DetailPrint "Aviso: falha ao apagar registro de recuperacao do TPM (codigo $R3)."
+            DetailPrint "ERRO: falha ao apagar registro de recuperacao do TPM (codigo $R3)."
+            SetErrorLevel 2
          ${EndIf}
+      ${Else}
+         DetailPrint "ERRO: /CLEARTPM solicitado, mas discovery-service.exe nao foi encontrado."
+         SetErrorLevel 2
       ${EndIf}
    ${EndIf}
 
@@ -1171,7 +1175,11 @@ Function SaveAgentConfig
    ${EndIf}
 
    FileWrite $0 "{$\r$\n"
+   ; Generico sem /URL continua sem servidor embutido (zero-touch por P2P).
+   ; Generico COM /URL precisa gravar a origem para o bootstrap saber onde
+   ; se registrar; antes o GenericMode descartava o /URL silenciosamente.
    ${If} $GenericMode != "1"
+   ${OrIf} $ServerUrl != ""
       ${If} $ApiServer != ""
          FileWrite $0 '  "serverapi": "$ApiServer",$\r$\n'
       ${EndIf}
@@ -1217,6 +1225,7 @@ config_fallback:
 
    FileWrite $0 "{$\r$\n"
    ${If} $GenericMode != "1"
+   ${OrIf} $ServerUrl != ""
       ${If} $ApiServer != ""
          FileWrite $0 '  "serverapi": "$ApiServer",$\r$\n'
       ${EndIf}
