@@ -15,7 +15,7 @@ func TestParseInviteCodeBasic(t *testing.T) {
 	if inv.Token != "tok_abc-123" || inv.ServerURL != "https://api.example.com" || inv.Host != "api.example.com" || inv.Scheme != "https" {
 		t.Fatalf("invite inesperado: %+v", inv)
 	}
-	if inv.Code() != "tok_abc-123@https://api.example.com" {
+	if inv.Code() != "tok_abc-123@api.example.com" {
 		t.Fatalf("Code() = %q", inv.Code())
 	}
 }
@@ -47,6 +47,16 @@ func TestParseInviteCodeSplitsAtFirstAt(t *testing.T) {
 	}
 	if inv.Token != "token" || inv.ServerURL != "https://api.example.com" {
 		t.Fatalf("split incorreto: %+v", inv)
+	}
+}
+
+func TestInviteCodeKeepsExplicitHttpScheme(t *testing.T) {
+	inv, err := ParseInviteCode("tok@http://10.0.0.5:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.Code() != "tok@http://10.0.0.5:8080" {
+		t.Fatalf("Code() = %q", inv.Code())
 	}
 }
 
@@ -119,7 +129,7 @@ func TestParseInviteURIRejectsInvalid(t *testing.T) {
 }
 
 func TestParseInviteSurfaceForms(t *testing.T) {
-	want := "tok@https://api.example.com"
+	want := "tok@api.example.com"
 	forms := []string{
 		"tok@https://api.example.com",
 		" /ENROLL=tok@https://api.example.com ",
@@ -150,7 +160,7 @@ func TestParseInviteFileAllowsBOMAndNewline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseInviteFile: %v", err)
 	}
-	if inv.Code() != "tok@https://api.example.com" {
+	if inv.Code() != "tok@api.example.com" {
 		t.Fatalf("code = %q", inv.Code())
 	}
 }

@@ -38,8 +38,15 @@ type Invite struct {
 	Host      string // host[:porta] (sem scheme/caminho)
 }
 
-// Code devolve o enrollmentCode canônico (<token>@<origem>).
-func (i Invite) Code() string { return i.Token + "@" + i.ServerURL }
+// Code devolve o enrollmentCode canônico. HTTPS é o transporte padrão e seu
+// esquema é omitido (<token>@host[:porta]); HTTP continua explícito para não
+// trocar silenciosamente o transporte de instalações em rede local.
+func (i Invite) Code() string {
+	if strings.EqualFold(i.Scheme, "https") && strings.TrimSpace(i.Host) != "" {
+		return i.Token + "@" + i.Host
+	}
+	return i.Token + "@" + i.ServerURL
+}
 
 // DeepLink devolve a URI canônica discovery-agent://enroll?v=1&code=<code>.
 func (i Invite) DeepLink() string {
