@@ -938,18 +938,22 @@ Section "uninstall"
       ${EndIf}
    ${EndIf}
 
-   # Limpar o registro de recuperacao no TPM antes de remover binarios/dados.
-   # O servico ja foi parado acima; discovery-service.exe --tpm-vault-clear usa
-   # a identidade EK/SMBIOS e exige elevacao. Cobre desinstalacao manual e
-   # tambem serve de retry quando o pedido remoto nao conseguiu apagar antes.
-   IfFileExists "$INSTDIR\${SERVICE_EXECUTABLE}" 0 tpm_vault_clear_done
-      DetailPrint "Apagando registro de recuperacao do TPM..."
-      nsExec::ExecToLog '"$INSTDIR\${SERVICE_EXECUTABLE}" --tpm-vault-clear'
-      Pop $R3
-      ${If} $R3 != 0
-         DetailPrint "Aviso: falha ao apagar registro de recuperacao do TPM (codigo $R3)."
+   # A desinstalacao manual PRESERVA o cofre TPM por padrao (recuperacao apos
+   # reinstalacao). O comando remoto de descomissionamento passa /CLEARTPM
+   # explicitamente. A flag tambem permite limpeza manual deliberada:
+   #   uninstall.exe /S /CLEARTPM
+   ${GetParameters} $R0
+   ${GetOptions} $R0 "/CLEARTPM" $R1
+   ${IfNot} ${Errors}
+      ${If} ${FileExists} "$INSTDIR\${SERVICE_EXECUTABLE}"
+         DetailPrint "Apagando registro de recuperacao do TPM (solicitado por /CLEARTPM)..."
+         nsExec::ExecToLog '"$INSTDIR\${SERVICE_EXECUTABLE}" --tpm-vault-clear'
+         Pop $R3
+         ${If} $R3 != 0
+            DetailPrint "Aviso: falha ao apagar registro de recuperacao do TPM (codigo $R3)."
+         ${EndIf}
       ${EndIf}
-   tpm_vault_clear_done:
+   ${EndIf}
 
    # Executar decommission (DELETE remoto + limpeza local) antes de remover os binarios.
    IfFileExists "$INSTDIR\${PRODUCT_EXECUTABLE}" 0 decommission_done

@@ -46,9 +46,11 @@ func readUninstallerFromRegistry() string {
 //
 // O uninstaller executa "sc stop DiscoveryAgent" e só depois os taskkills;
 // como o serviço (nosso processo) já encerrou nesse ponto, o /T do NSIS não
-// alcança o próprio uninstaller.
+// alcança o próprio uninstaller. /CLEARTPM é explícito no comando remoto de
+// descomissionamento; a desinstalação manual não recebe essa flag e preserva
+// o cofre para recuperação.
 func launchAgentUninstallerDetached(uninstallerPath string) (uint32, error) {
-	pi, err := selfupdate.LaunchDetachedCreateProcess(uninstallerPath, "/S")
+	pi, err := selfupdate.LaunchDetachedCreateProcess(uninstallerPath, "/S /CLEARTPM")
 	if err != nil {
 		return 0, fmt.Errorf("falha ao lançar uninstaller %s: %w", uninstallerPath, err)
 	}
