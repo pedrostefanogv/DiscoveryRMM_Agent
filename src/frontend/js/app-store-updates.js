@@ -71,12 +71,33 @@ function onStoreCatalogUpdated(data) {
       // chega por este evento em vez da resposta do GetPendingUpdates.
       window.wails.on('updates:list', function (data) {
         try {
-          var items = (data && data.updates) || [];
-          if (!Array.isArray(items) || !items.length) return;
+          // A marca é o INÍCIO do scan no serviço, não a chegada do evento.
+          // Assim a entrega tardia de um scan que estourou o timeout continua
+          // válida, mas um scan iniciado antes da última atualização/verificação
+          // não sobrescreve a lista nem ressuscita pacote já concluído.
+          if (isUpdateRunActive()) return;
+          var scanStartedAt = Number(data && data.scanStartedAt);
+          var hasScanStart = Number.isFinite(scanStartedAt) && scanStartedAt > 0;
+          if (hasScanStart) {
+            if (scanStartedAt < updatesListNotBefore) return;
+          } else if (ignoreUpdateListEventsUntilManualCheck) {
+            return;
+          }
+          if (!data || !Array.isArray(data.updates)) return;
+          var items = data.updates;
+          if (hasScanStart) {
+            updatesListNotBefore = Math.max(updatesListNotBefore, scanStartedAt + 1);
+          }
+          if (isCheckingPendingUpdates) currentCheckAcceptedViaEvent = true;
           pendingUpdates = items;
-          updatesInfoEl.textContent = translate('updates.availableCount', { count: pendingUpdates.length });
+          pruneUpdateSelection();
+          pruneUpdateFailures();
           renderUpdatesTable();
-          showToast(translate('updates.foundCount', { count: pendingUpdates.length }), 'success');
+          if (items.length > 0) {
+            showToast(translate('updates.foundCount', { count: items.length }), 'success');
+          } else {
+            showToast(translate('updates.nonePending'), 'info');
+          }
         } catch (e) { /* best-effort: entrega tardia não deve quebrar a página */ }
       });
     }
@@ -783,25 +804,121 @@ async function listInstalled() {
 // Updates tab
 // ---------------------------------------------------------------------------
 
+var selectedUpdateKeys = Object.create(null);
+var updateFailures = Object.create(null);
+var activeUpdateRun = null;
+var lastUpdateSummary = null;
+var isCheckingPendingUpdates = false;
+var ignoreUpdateListEventsUntilManualCheck = false; // compatibilidade com evento sem scanStartedAt
+var updatesListNotBefore = 0;
+var currentCheckAcceptedViaEvent = false;
+var pendingUpdateFocusKey = null;
+
+function updatesListNowMs() {
+  return Date.now();
+}
+
+function rememberUpdateFocusBeforeRender() {
+  var active = document.activeElement;
+  if (!active || !updatesTableBodyEl.contains || !updatesTableBodyEl.contains(active)) return;
+  var row = active.closest ? active.closest('tr[data-update-key]') : null;
+  if (row && row.dataset && row.dataset.updateKey) pendingUpdateFocusKey = row.dataset.updateKey;
+}
+
+function restoreUpdateFocusAfterRender() {
+  if (!pendingUpdateFocusKey || updatesBusy()) return;
+  var key = pendingUpdateFocusKey;
+  pendingUpdateFocusKey = null;
+  var buttons = Array.prototype.slice.call(document.querySelectorAll('.update-action-btn'));
+  var target = buttons.filter(function (button) {
+    return !button.disabled && button.dataset.id === key;
+  })[0];
+  if (!target) target = buttons.filter(function (button) { return !button.disabled; })[0];
+  if (!target) target = checkUpdatesBtn;
+  if (target && !target.disabled && typeof target.focus === 'function') {
+    try { target.focus(); } catch (_) { /* foco é best-effort */ }
+  }
+}
+
+function getUpdateDisplayName(item) {
+  return String((item && (item.name || item.id)) || '').trim() || translate('common.unknown');
+}
+
+function getSelectedPendingUpdates() {
+  return (Array.isArray(pendingUpdates) ? pendingUpdates : []).filter(function (item) {
+    return !!selectedUpdateKeys[buildUpdateUpgradeTarget(item)];
+  });
+}
+
+function pruneUpdateSelection() {
+  var present = Object.create(null);
+  (Array.isArray(pendingUpdates) ? pendingUpdates : []).forEach(function (item) {
+    present[buildUpdateUpgradeTarget(item)] = true;
+  });
+  Object.keys(selectedUpdateKeys).forEach(function (key) {
+    if (!present[key]) delete selectedUpdateKeys[key];
+  });
+}
+
+function pruneUpdateFailures() {
+  var present = Object.create(null);
+  (Array.isArray(pendingUpdates) ? pendingUpdates : []).forEach(function (item) {
+    present[buildUpdateUpgradeTarget(item)] = true;
+  });
+  Object.keys(updateFailures).forEach(function (key) {
+    if (!present[key]) delete updateFailures[key];
+  });
+}
+
+function isUpdateRunActive() {
+  return !!activeUpdateRun;
+}
+
+function updatesBusy() {
+  return isUpdateRunActive() || isCheckingPendingUpdates;
+}
+
 async function checkPendingUpdates() {
+  if (updatesBusy()) return;
+  isCheckingPendingUpdates = true;
+  currentCheckAcceptedViaEvent = false;
+  ignoreUpdateListEventsUntilManualCheck = false;
+  // Um scan iniciado antes desta verificação é fotografia antiga. Se o RPC
+  // expirar, o evento deste scan (iniciado depois) ainda será aceito.
+  updatesListNotBefore = Math.max(updatesListNotBefore, updatesListNowMs());
+  lastUpdateSummary = null;
+  updatesProgressEl.classList.remove('hidden');
+  updatesInfoEl.textContent = translate('common.loading');
+  renderUpdateRunStatus();
+  updateUpdateControls();
   try {
-    updatesProgressEl.classList.remove('hidden');
-    updatesInfoEl.textContent = translate('common.loading');
-    checkUpdatesBtn.disabled = true;
-    pendingUpdates = (await appApi().GetPendingUpdates()) || [];
-    updatesInfoEl.textContent = translate('updates.availableCount', { count: pendingUpdates.length });
-    renderUpdatesTable();
-    if (pendingUpdates.length > 0) {
-      showToast(translate('updates.foundCount', { count: pendingUpdates.length }), 'success');
-    } else {
-      showToast(translate('updates.nonePending'), 'info');
+    var items = (await appApi().GetPendingUpdates()) || [];
+    var responseReceivedAt = updatesListNowMs();
+    // A partir daqui o evento do próprio scan (que começou antes da resposta)
+    // é duplicado; uma verificação futura terá início maior que este corte.
+    updatesListNotBefore = Math.max(updatesListNotBefore, responseReceivedAt + 1);
+    if (!currentCheckAcceptedViaEvent) {
+      pendingUpdates = Array.isArray(items) ? items : [];
+      updateFailures = Object.create(null);
+      pruneUpdateSelection();
+      renderUpdatesTable();
+      if (pendingUpdates.length > 0) {
+        showToast(translate('updates.foundCount', { count: pendingUpdates.length }), 'success');
+      } else {
+        showToast(translate('updates.nonePending'), 'info');
+      }
     }
   } catch (error) {
-    showFeedback(String(error), true);
-    updatesInfoEl.textContent = translate('updates.checkError');
+    // Se o evento válido deste scan já chegou antes de o RPC expirar, ele é
+    // a entrega bem-sucedida: não transformar a tela em erro.
+    if (!currentCheckAcceptedViaEvent) {
+      showFeedback(String(error), true);
+      updatesInfoEl.textContent = translate('updates.checkError');
+    }
   } finally {
+    isCheckingPendingUpdates = false;
     updatesProgressEl.classList.add('hidden');
-    checkUpdatesBtn.disabled = false;
+    updateUpdateControls();
   }
 }
 
@@ -818,65 +935,221 @@ function buildUpdateUpgradeTarget(item) {
   return normalizeUpdateSource(item && item.source) + '::' + id;
 }
 
-function renderUpdatesTable() {
-  if (!pendingUpdates.length) {
-    updatesTableBodyEl.innerHTML = '<tr><td colspan="6" class="meta">' + escapeHtml(translate('updates.nonePending')) + '</td></tr>';
-    upgradeSelectedBtn.disabled = true;
-    if (updateSelectAllEl) updateSelectAllEl.checked = false;
-    return;
+function removePendingUpdateByKey(key) {
+  for (var i = 0; i < pendingUpdates.length; i++) {
+    if (buildUpdateUpgradeTarget(pendingUpdates[i]) === key) {
+      pendingUpdates.splice(i, 1);
+      return true;
+    }
   }
-  updatesTableBodyEl.innerHTML = pendingUpdates.map(function (u, i) {
-    var target = buildUpdateUpgradeTarget(u);
-    var packageLabel = String(u.id || '').trim();
-    var source = normalizeUpdateSource(u.source);
-    return '<tr>' +
-      '<td class="update-check-col"><input type="checkbox" class="update-check" data-idx="' + i + '" data-id="' + escapeHtmlAttr(target) + '" data-package-label="' + escapeHtmlAttr(packageLabel) + '" /></td>' +
-      '<td>' + escapeHtml(u.name || '-') + '</td>' +
-      '<td>' + escapeHtml(u.currentVersion || '-') + '</td>' +
-      '<td>' + escapeHtml(u.availableVersion || '-') + '</td>' +
-      '<td>' + escapeHtml(source) + '</td>' +
-      '<td><button class="btn primary" data-action="upgrade" data-id="' + escapeHtmlAttr(target) + '" data-package-label="' + escapeHtmlAttr(packageLabel) + '">' + escapeHtml(translate('updates.upgrade')) + '</button></td>' +
-    '</tr>';
-  }).join('');
-  updateUpgradeSelectedState();
+  return false;
+}
+
+function formatUpdateError(error) {
+  var message = error && error.message ? error.message : error;
+  return String(message == null ? '' : message).trim() || translate('common.unknown');
+}
+
+function getUpdateRunSummaryText(summary) {
+  if (!summary) return '';
+  var replacements = {
+    succeeded: summary.succeeded,
+    failed: summary.failed,
+    total: summary.total
+  };
+  return translate(summary.failed > 0 ? 'updates.runPartialSummary' : 'updates.runSuccessSummary', replacements);
+}
+
+function renderUpdateRunStatus() {
+  if (!updatesUpgradeStatusEl) return;
+  var text = '';
+  var isWarning = false;
+  var isRunning = false;
+  if (activeUpdateRun && activeUpdateRun.queue[activeUpdateRun.index]) {
+    isRunning = true;
+    var current = activeUpdateRun.queue[activeUpdateRun.index];
+    if (activeUpdateRun.mode === 'batch') {
+      text = translate('updates.upgradingBatch', {
+        current: activeUpdateRun.index + 1,
+        total: activeUpdateRun.total,
+        name: current.name
+      });
+    } else {
+      text = translate('updates.upgradingSingle', { name: current.name });
+    }
+  } else if (lastUpdateSummary) {
+    text = getUpdateRunSummaryText(lastUpdateSummary);
+    isWarning = lastUpdateSummary.failed > 0;
+  }
+  updatesUpgradeStatusEl.textContent = text;
+  updatesUpgradeStatusEl.classList.toggle('hidden', !text);
+  updatesUpgradeStatusEl.classList.toggle('is-running', isRunning);
+  updatesUpgradeStatusEl.classList.toggle('is-warning', isWarning);
+}
+
+function updateUpdateControls() {
+  var busy = updatesBusy();
+  var checkboxes = Array.prototype.slice.call(document.querySelectorAll('.update-check'));
+  var selectedCount = 0;
+  checkboxes.forEach(function (cb) {
+    cb.disabled = busy;
+    cb.checked = !!selectedUpdateKeys[cb.dataset.id];
+    if (cb.checked) selectedCount++;
+  });
+  var actionButtons = document.querySelectorAll('.update-action-btn');
+  Array.prototype.forEach.call(actionButtons, function (button) {
+    button.disabled = busy;
+  });
+  if (updateSelectAllEl) {
+    updateSelectAllEl.disabled = busy || checkboxes.length === 0;
+    updateSelectAllEl.checked = checkboxes.length > 0 && selectedCount === checkboxes.length;
+    updateSelectAllEl.indeterminate = selectedCount > 0 && selectedCount < checkboxes.length;
+  }
+  if (checkUpdatesBtn) checkUpdatesBtn.disabled = busy;
+  if (upgradeSelectedBtn) upgradeSelectedBtn.disabled = busy || selectedCount === 0;
 }
 
 function updateUpgradeSelectedState() {
-  var checked = document.querySelectorAll('.update-check:checked');
-  upgradeSelectedBtn.disabled = checked.length === 0;
+  updateUpdateControls();
 }
 
-async function upgradeSelected() {
-  var checked = document.querySelectorAll('.update-check:checked');
-  if (!checked.length) return;
-  var items = Array.from(checked).map(function (cb) {
-    return {
-      target: cb.dataset.id,
-      label: cb.dataset.packageLabel || cb.dataset.id,
-    };
+function setUpdatesSelection(key, selected) {
+  if (!key) return;
+  if (!updatesBusy()) {
+    if (selected) selectedUpdateKeys[key] = true;
+    else delete selectedUpdateKeys[key];
+  }
+  updateUpdateControls();
+}
+
+function setAllUpdatesSelected(selected) {
+  if (updatesBusy()) return;
+  (Array.isArray(pendingUpdates) ? pendingUpdates : []).forEach(function (item) {
+    var key = buildUpdateUpgradeTarget(item);
+    if (!key) return;
+    if (selected) selectedUpdateKeys[key] = true;
+    else delete selectedUpdateKeys[key];
   });
-  upgradeSelectedBtn.disabled = true;
-  var succeeded = 0;
-  var failed = 0;
-  for (var i = 0; i < items.length; i++) {
-    try {
-      showToast(translate('updates.upgradingItem', { id: items[i].label }), 'info');
-      await appApi().Upgrade(items[i].target);
-      showToast(translate('updates.upgradeSuccess', { id: items[i].label }), 'success');
-      succeeded++;
-    } catch (error) {
-      showToast(translate('updates.upgradeError', { id: items[i].label, error: String(error) }), 'error');
-      failed++;
+  updateUpdateControls();
+}
+
+function renderUpdatesTable() {
+  var busy = updatesBusy();
+  rememberUpdateFocusBeforeRender();
+  updatesTableBodyEl.setAttribute('aria-busy', busy ? 'true' : 'false');
+  if (updatesInfoEl) {
+    updatesInfoEl.textContent = translate('updates.availableCount', { count: pendingUpdates.length });
+  }
+  if (!pendingUpdates.length) {
+    updatesTableBodyEl.innerHTML = '<tr><td colspan="6" class="meta">' + escapeHtml(translate('updates.nonePending')) + '</td></tr>';
+    updateUpdateControls();
+    renderUpdateRunStatus();
+    restoreUpdateFocusAfterRender();
+    return;
+  }
+  updatesTableBodyEl.innerHTML = pendingUpdates.map(function (u) {
+    var target = buildUpdateUpgradeTarget(u);
+    var source = normalizeUpdateSource(u.source);
+    var rowState = '';
+    if (activeUpdateRun && activeUpdateRun.queue[activeUpdateRun.index] &&
+        activeUpdateRun.queue[activeUpdateRun.index].key === target) {
+      rowState = 'is-updating';
+    } else if (activeUpdateRun && activeUpdateRun.queue.slice(activeUpdateRun.index + 1).some(function (entry) {
+      return entry.key === target;
+    })) {
+      rowState = 'is-queued';
     }
+    var failure = updateFailures[target];
+    var showFailure = !!failure && !rowState;
+    var rowClass = 'update-row' + (rowState ? ' ' + rowState : '') + (showFailure ? ' is-failed' : '');
+    var actionLabel = translate('updates.upgrade');
+    if (rowState === 'is-updating') actionLabel = translate('updates.upgradingAction');
+    else if (rowState === 'is-queued') actionLabel = translate('updates.queuedAction');
+    else if (failure) actionLabel = translate('updates.retry');
+    var actionIcon = rowState === 'is-updating' ? '<span class="update-row-spinner" aria-hidden="true"></span>' : '';
+    var errorHtml = showFailure
+      ? '<div class="update-row-error" role="alert">' + escapeHtml(translate('updates.rowFailed', { error: failure })) + '</div>'
+      : '';
+    return '<tr class="' + rowClass + '" data-update-key="' + escapeHtmlAttr(target) + '">' +
+      '<td class="update-check-col"><input type="checkbox" class="update-check" data-id="' + escapeHtmlAttr(target) + '"' + (selectedUpdateKeys[target] ? ' checked' : '') + (busy ? ' disabled' : '') + ' /></td>' +
+      '<td class="update-name-cell"><div class="update-name">' + escapeHtml(u.name || '-') + '</div>' + errorHtml + '</td>' +
+      '<td>' + escapeHtml(u.currentVersion || '-') + '</td>' +
+      '<td>' + escapeHtml(u.availableVersion || '-') + '</td>' +
+      '<td>' + escapeHtml(source) + '</td>' +
+      '<td><button class="btn primary update-action-btn" data-action="upgrade" data-id="' + escapeHtmlAttr(target) + '"' + (busy ? ' disabled' : '') + '>' + actionIcon + '<span>' + escapeHtml(actionLabel) + '</span></button></td>' +
+    '</tr>';
+  }).join('');
+  updateUpdateControls();
+  renderUpdateRunStatus();
+  restoreUpdateFocusAfterRender();
+}
+
+async function executeUpdateRun(items, mode) {
+  if (updatesBusy()) return null;
+  var queue = (items || []).map(function (item) {
+    return {
+      key: buildUpdateUpgradeTarget(item),
+      target: buildUpdateUpgradeTarget(item),
+      name: getUpdateDisplayName(item)
+    };
+  }).filter(function (entry) { return !!entry.key; });
+  if (!queue.length) return null;
+
+  // Fotografias de scans iniciados antes ou durante o lote não podem
+  // devolver à tabela um pacote que este lote acabou de concluir.
+  ignoreUpdateListEventsUntilManualCheck = true;
+  updatesListNotBefore = Math.max(updatesListNotBefore, updatesListNowMs() + 1);
+  lastUpdateSummary = null;
+  var run = { mode: mode || 'batch', queue: queue, index: 0, total: queue.length, succeeded: 0, failed: 0 };
+  activeUpdateRun = run;
+  renderUpdatesTable();
+  try {
+    for (run.index = 0; run.index < run.queue.length; run.index++) {
+      var entry = run.queue[run.index];
+      delete updateFailures[entry.key];
+      renderUpdatesTable();
+      try {
+        await appApi().Upgrade(entry.target);
+        removePendingUpdateByKey(entry.key);
+        delete selectedUpdateKeys[entry.key];
+        delete updateFailures[entry.key];
+        run.succeeded++;
+      } catch (error) {
+        updateFailures[entry.key] = formatUpdateError(error);
+        run.failed++;
+      }
+      renderUpdatesTable();
+    }
+  } finally {
+    activeUpdateRun = null;
+    // Cobre também um scan iniciado por outra via enquanto este lote rodava.
+    updatesListNotBefore = Math.max(updatesListNotBefore, updatesListNowMs() + 1);
+    lastUpdateSummary = {
+      mode: run.mode,
+      total: run.total,
+      succeeded: run.succeeded,
+      failed: run.failed
+    };
+    renderUpdatesTable();
   }
-  if (failed === 0) {
-    showToast(translate('updates.batchComplete'), 'success');
-  } else if (succeeded === 0) {
-    showToast('Falha ao atualizar os pacotes selecionados (' + failed + ').', 'error');
-  } else {
-    showToast('Atualização concluída com avisos: ' + succeeded + ' sucesso(s), ' + failed + ' falha(s).', 'warning');
-  }
-  checkPendingUpdates();
+  var summary = lastUpdateSummary;
+  var summaryText = getUpdateRunSummaryText(summary);
+  var toastType = summary.failed === 0 ? 'success' : (summary.succeeded === 0 ? 'error' : 'warning');
+  showToast(summaryText, toastType);
+  return summary;
+}
+
+function upgradeSelected() {
+  return executeUpdateRun(getSelectedPendingUpdates(), 'batch');
+}
+
+function upgradeUpdateItem(target) {
+  if (updatesBusy()) return Promise.resolve(null);
+  var found = (Array.isArray(pendingUpdates) ? pendingUpdates : []).filter(function (item) {
+    return buildUpdateUpgradeTarget(item) === target;
+  });
+  if (!found.length) return Promise.resolve(null);
+  return executeUpdateRun([found[0]], 'single');
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"discovery/app/core/runtimediag"
 )
@@ -388,6 +389,11 @@ func (a *App) ipcRPCUpdatesScan() map[string]any {
 	if err := a.requireUpdatesSvc(); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
+	// Marca o INÍCIO do scan (não a entrega). A UI usa esta marca para
+	// descartar eventos de scans antigos que terminem depois de uma
+	// atualização ou de uma verificação mais nova, sem perder a entrega
+	// tardia quando o Request expira antes do scan acabar.
+	scanStartedAt := time.Now().UnixMilli()
 	items, err := a.GetPendingUpdates()
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
@@ -398,8 +404,14 @@ func (a *App) ipcRPCUpdatesScan() map[string]any {
 	}
 	// Entrega tardia (revisão 4 — bug B8): o evento cobre o caso do Request
 	// da UI ter expirado enquanto o scan continuava no serviço.
-	a.EmitEvent("updates:list", "updates", json.RawMessage(raw))
+	a.EmitEvent("updates:list", updatesListEventArgs(raw, scanStartedAt)...)
 	return map[string]any{"ok": true, "data": map[string]any{"updates": json.RawMessage(raw)}}
+}
+
+// updatesListEventArgs mantém o formato chave/valor consumido pelo frontend e
+// acrescenta o início do scan para ordenar entregas assíncronas.
+func updatesListEventArgs(raw []byte, scanStartedAt int64) []any {
+	return []any{"updates", json.RawMessage(raw), "scanStartedAt", scanStartedAt}
 }
 
 // ipcRPCStorePackageAction executa uma ação da loja NO SERVIÇO (lado SYSTEM).

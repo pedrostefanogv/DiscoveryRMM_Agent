@@ -429,39 +429,27 @@ function initAppBindings() {
 
   if (updateSelectAllEl) {
     updateSelectAllEl.addEventListener("change", function () {
-      var cbs = document.querySelectorAll(".update-check");
-      cbs.forEach(function (cb) {
-        cb.checked = updateSelectAllEl.checked;
-      });
-      updateUpgradeSelectedState();
+      setAllUpdatesSelected(updateSelectAllEl.checked);
     });
   }
 
   if (updatesTableBodyEl) {
     updatesTableBodyEl.addEventListener("change", function (e) {
       if (e.target.classList.contains("update-check")) {
-        updateUpgradeSelectedState();
-        var all = document.querySelectorAll(".update-check");
-        var checked = document.querySelectorAll(".update-check:checked");
-        if (updateSelectAllEl) {
-          updateSelectAllEl.checked =
-            all.length > 0 && all.length === checked.length;
-        }
+        setUpdatesSelection(e.target.dataset.id, e.target.checked);
       }
     });
 
     updatesTableBodyEl.addEventListener("click", function (e) {
-      var btn = e.target;
-      if (
-        btn instanceof HTMLButtonElement &&
-        btn.dataset.action === "upgrade" &&
-        btn.dataset.id
-      ) {
-        runAction(
-          "upgrade",
-          btn.dataset.id,
-          btn.dataset.packageLabel || btn.dataset.id,
-        );
+      // O botão tem ícone e rótulo em spans: o alvo do clique pode ser um
+      // filho, então é preciso subir até o botão em vez de comparar e.target.
+      var btn = e.target && typeof e.target.closest === "function"
+        ? e.target.closest('button.update-action-btn[data-action="upgrade"]')
+        : null;
+      if (btn && updatesTableBodyEl.contains(btn) && btn.dataset.id) {
+        // A tabela de Atualizações tem executor próprio: ele mostra o pacote
+        // atual e remove a linha assim que o RPC daquela atualização termina.
+        upgradeUpdateItem(btn.dataset.id);
       }
     });
   }

@@ -224,6 +224,7 @@ const upgradeSelectedBtn = document.getElementById('upgradeSelectedBtn');
 const updatesTableBodyEl = document.getElementById('updatesTableBody');
 const updatesInfoEl = document.getElementById('updatesInfo');
 const updatesProgressEl = document.getElementById('updatesProgress');
+const updatesUpgradeStatusEl = document.getElementById('updatesUpgradeStatus');
 const updateSelectAllEl = document.getElementById('updateSelectAll');
 const logsOutputEl = document.getElementById('logsOutput');
 const logsOriginFilterEl = document.getElementById('logsOriginFilter');
