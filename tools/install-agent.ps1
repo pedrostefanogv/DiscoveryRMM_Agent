@@ -206,7 +206,7 @@ try {
         $origin = $u.GetLeftPart([System.UriPartial]::Authority).TrimEnd('/')
         Write-InstallLog ('Baixando instalador zero-touch generico de ' + $origin)
         Invoke-DownloadWithRetry -Url ($origin + '/api/v1/download/agent/generic') -OutFile $tmpExe -Method 'Get'
-        $extra = '/AP=1'
+        $extra = '/AP=1 /URL="' + $origin + '"'
     }
 
     if (-not (Test-Path -LiteralPath $tmpExe)) { Stop-Install 1001 'Download nao gerou o instalador' }
