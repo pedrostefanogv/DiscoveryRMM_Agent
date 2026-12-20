@@ -208,7 +208,9 @@
       if (snapshot.joined && !joinedAt) joinedAt = Date.now();
       if (!snapshot.joined) joinedAt = 0;
       var err = snapshot.error;
-      if (err && err.message) showNotice(err.message); else if (!notice.hidden) hideNotice();
+      // O notice tem timer próprio; não o esconder a cada render (senão um erro
+      // manual do caminho de notificação sumiria no próximo tick de duração).
+      if (err && err.message) showNotice(err.message);
     }
 
     var controller = overrides.controller || agentFactory.create({
@@ -240,6 +242,7 @@
 
     var instance = {
       controller: controller, render: function () { renderState(controller.snapshot()); },
+      showError: function (message) { showNotice(String(message || "Falha na chamada de suporte.")); },
       dispose: function () {
         if (elapsedTimer) clearInterval(elapsedTimer); elapsedTimer = null;
         if (noticeTimer) clearTimeout(noticeTimer); noticeTimer = null;
@@ -251,25 +254,95 @@
       }
     };
     globalObject.__discoverySupportCallUi = instance;
-    try { Promise.resolve(controller.start()).catch(function () {}); } catch (_) {}
+    try { instance.ready = Promise.resolve(controller.start()).catch(function () {}); }
+    catch (_) { instance.ready = Promise.resolve(); }
     renderState(controller.snapshot());
     return instance;
   }
 
+  var wakePromise = null;
+
+  function autoDependenciesReady() {
+    if (typeof window === "undefined" || typeof document === "undefined") return false;
+    var bridge = window.go && window.go.app && window.go.app.App;
+    return !!(bridge && typeof bridge.SupportCallCurrent === "function" &&
+      window.DiscoverySupportCallAgent && window.DiscoverySupportCallMedia &&
+      window.wails && typeof window.wails.on === "function");
+  }
+
+  // O bootstrap carrega dezenas de scripts em sequência. Se as bindings/dependências
+  // demorarem mais de 3 s, NÃO desistir para sempre: continuar tentando em ritmo
+  // baixo. O toque também chama waitForSupportCallUi(), que inicializa na hora.
   function autoInit(attempt) {
     attempt = attempt || 0;
     if (typeof window === "undefined" || typeof document === "undefined") return;
     if (globalObject.__discoverySupportCallUi) return;
-    var ready = window.go && window.go.app && window.go.app.App && window.DiscoverySupportCallAgent && window.DiscoverySupportCallMedia && window.wails && typeof window.wails.on === "function";
-    if (!ready) {
-      if (attempt < 30) setTimeout(function () { autoInit(attempt + 1); }, 100);
-      return;
+    if (autoDependenciesReady()) {
+      try {
+        if (initSupportCallUi({ bridge: window.go.app.App, eventSource: window.wails })) return;
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[support-call] autoInit falhou; tentando de novo:", err);
+      }
     }
-    var bridge = window.go.app.App;
-    initSupportCallUi({ bridge: bridge, eventSource: window.wails });
+    var delay = attempt < 30 ? 100 : 1000;
+    setTimeout(function () { autoInit(Math.min(attempt + 1, 31)); }, delay);
   }
 
-  var api = { init: initSupportCallUi, formatElapsed: formatElapsed, supportName: supportName, connectionLabel: connectionLabel };
+  function waitForSupportCallUi() {
+    if (globalObject.__discoverySupportCallUi) return Promise.resolve(globalObject.__discoverySupportCallUi);
+    if (typeof window === "undefined" || typeof document === "undefined") return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var attempts = 0;
+      function tryInit() {
+        if (globalObject.__discoverySupportCallUi) { resolve(globalObject.__discoverySupportCallUi); return; }
+        if (autoDependenciesReady()) {
+          try {
+            var created = initSupportCallUi({ bridge: window.go.app.App, eventSource: window.wails });
+            if (created) { resolve(created); return; }
+          } catch (err) {
+            if (typeof console !== "undefined" && console.warn) console.warn("[support-call] falha ao inicializar a UI pelo toque:", err);
+          }
+        }
+        attempts += 1;
+        if (attempts >= 50) { resolve(null); return; }
+        setTimeout(tryInit, 100);
+      }
+      tryInit();
+    });
+  }
+
+  // Chamado pelo handler real de notification:new (app-core-globals.js) ao
+  // receber support_call_ringing. Desperta a UI mesmo se o autoInit tiver
+  // expirado e força um SupportCallCurrent imediato (o poll comum pode estar
+  // suspenso com a janela no tray). Promise coalescida evita duplicar prompts.
+  function wakeForIncomingCall(notification) {
+    if (wakePromise) return wakePromise;
+    var pending = waitForSupportCallUi().then(function (instance) {
+      if (!instance) return false;
+      return Promise.resolve(instance.ready).then(function () {
+        // O erro deste refresh é mostrado por showError abaixo; não o deixar
+        // preso em snapshot.error (o poll seguinte poderia mantê-lo na tela).
+        return instance.controller.refreshCurrent(true, true);
+      }).then(function () {
+        instance.render();
+        return true;
+      }, function (err) {
+        var message = err && err.message ? err.message : String(err || "Falha ao consultar a chamada.");
+        instance.showError("Não foi possível abrir a chamada: " + message);
+        return false;
+      });
+    }).catch(function (err) {
+      var existing = globalObject.__discoverySupportCallUi;
+      if (existing && typeof existing.showError === "function") {
+        existing.showError("Não foi possível abrir a chamada: " + (err && err.message ? err.message : String(err)));
+      }
+      return false;
+    });
+    wakePromise = pending.then(function (result) { wakePromise = null; return result; }, function (err) { wakePromise = null; throw err; });
+    return wakePromise;
+  }
+
+  var api = { init: initSupportCallUi, wakeForIncomingCall: wakeForIncomingCall, formatElapsed: formatElapsed, supportName: supportName, connectionLabel: connectionLabel };
   if (typeof module === "object" && module.exports) module.exports = api;
   if (typeof window !== "undefined" && typeof document !== "undefined") {
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { setTimeout(function () { autoInit(0); }, 0); }, { once: true });

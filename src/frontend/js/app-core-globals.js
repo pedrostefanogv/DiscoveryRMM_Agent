@@ -1324,6 +1324,28 @@ function handleNotificationEvent(payload) {
     return;
   }
 
+  // Toque de chamada de suporte: NÃO é um toast informativo sem ação. A UI de
+  // chamada (support-call-ui.js) mantém o banner .dcall-ring com Aceitar/
+  // Recusar e o controller (acceptCall/declineCall) já entrega o gesto ao
+  // getUserMedia. Acordamos essa UI e forçamos SupportCallCurrent AGORA: o
+  // poll periódico pode estar parado com a janela minimizada no tray.
+  // Tratado antes do toast para suprimir o aviso genérico sem ações.
+  if (eventType === 'support_call_ringing') {
+    var supportCallUi = window.DiscoverySupportCallUi;
+    if (supportCallUi && typeof supportCallUi.wakeForIncomingCall === 'function') {
+      try {
+        Promise.resolve(supportCallUi.wakeForIncomingCall(notification)).catch(function (error) {
+          console.error('[support-call] falha ao abrir o toque acionavel:', error);
+        });
+      } catch (error) {
+        console.error('[support-call] falha ao abrir o toque acionavel:', error);
+      }
+    } else {
+      console.warn('[support-call] UI de chamada indisponivel para abrir o toque acionavel.');
+    }
+    return;
+  }
+
   applyProgressFromNotification(notification);
 
   var toastType = severity === 'high' || severity === 'critical' ? 'error' : (severity === 'medium' ? 'warning' : 'info');

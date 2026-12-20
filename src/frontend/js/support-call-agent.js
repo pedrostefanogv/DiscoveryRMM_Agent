@@ -278,11 +278,24 @@
     this._pollInFlight = this.refreshCurrent(true).catch(function () {}).finally(function () { self._pollInFlight = null; });
   };
 
-  SupportCallAgent.prototype.refreshCurrent = async function (suppressErrors) {
+  // suppressErrors=true é para o boot/poll silencioso. force=true é para o toque:
+  // espera um poll já em voo terminar e faz OUTRO Current, para não devolver um
+  // snapshot antigo (sem chamada) que tinha começado antes do toque chegar.
+  SupportCallAgent.prototype.refreshCurrent = async function (suppressErrors, force) {
     if (this._disposed) return this.snapshot();
     if (this._operation) return this.snapshot();
-    if (this._pollInFlight && !this._inExplicitRefresh) return this._pollInFlight.then(this.snapshot.bind(this), this.snapshot.bind(this));
-    var st = await this._bridge("SupportCallCurrent", []);
+    if (this._pollInFlight) {
+      if (!force) return this._pollInFlight.then(this.snapshot.bind(this), this.snapshot.bind(this));
+      try { await this._pollInFlight; } catch (_) {}
+      if (this._disposed || this._operation) return this.snapshot();
+    }
+    var st;
+    try {
+      st = await this._bridge("SupportCallCurrent", []);
+    } catch (err) {
+      if (!suppressErrors) { this._error = normalizeError(err); this._emit(); }
+      throw err;
+    }
     if (this._disposed || this._operation) return this.snapshot();
     await this._applyBridgeState(st, true);
     return this.snapshot();
@@ -307,6 +320,8 @@
         this._emit();
       } else if (this._phase === "ringing" || this._phase === "available") {
         this._phase = "idle"; this._call = null; this._emit();
+      } else if (this._error) {
+        this._error = null; this._emit();
       }
       return;
     }

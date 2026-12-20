@@ -377,6 +377,29 @@ test("Current atualiza toque e Recusar chama Decline sem pedir microfone", async
   assert.equal(h.controller.snapshot().call, null);
 });
 
+test("refresh forçado do toque espera o poll em voo e busca Current de novo (não devolve snapshot antigo)", async () => {
+  const h = makeHarness();
+  h.bridge.current = stateFixture({ call: null, callVersion: 0 });
+  await h.controller.start();
+  h.bridge.current = stateFixture(); // toque passou a existir no servidor
+  let releaseSlow = null, slowCalls = 0;
+  const originalCurrent = h.bridge.SupportCallCurrent.bind(h.bridge);
+  h.bridge.SupportCallCurrent = function () {
+    slowCalls += 1;
+    if (slowCalls === 1) return new Promise((resolve) => { releaseSlow = () => resolve(stateFixture({ call: null, callVersion: 0 })); });
+    return originalCurrent();
+  };
+  h.controller._pollOnce(); // poll antigo começa e fica pendente com "sem chamada"
+  assert.equal(typeof releaseSlow, "function");
+  const wake = h.controller.refreshCurrent(false, true);
+  await flush();
+  assert.equal(slowCalls, 1, "refresh forçado espera o poll em voo antes de consultar de novo");
+  releaseSlow();
+  await wake;
+  assert.equal(slowCalls, 2, "depois do poll antigo deve fazer um Current novo");
+  assert.equal(h.controller.snapshot().phase, "ringing", "o snapshot antigo não pode esconder o toque");
+});
+
 test("parser do envelope replica o console: ready, signal tipado, remetente pelo subject", () => {
   assert.deepEqual(agentApi.parseWire({ v: 1, type: "ready", to: "*" }), { v: 1, type: "ready", to: "*" });
   assert.equal(agentApi.parseWire({ v: 1, type: "signal", to: "*", signal: { kind: "offer", generation: 1, sdp: "x" } }), null);
