@@ -21,6 +21,7 @@ import (
 	"discovery/app/services/chat"
 	"discovery/app/services/psadt"
 	"discovery/app/support"
+	"discovery/app/supportcall"
 	"discovery/app/supportchat"
 )
 
@@ -118,6 +119,12 @@ type App struct {
 	supportChatSvc *supportchat.Service
 	supportChatMu  sync.Mutex
 	supportChatWin uiWindow
+
+	// ── Chamada de voz/vídeo do suporte (ponte nativa) ─────────────────────
+	// O serviço mantém em memória a chamada atual e a conexão NATS core
+	// efêmera do join. JWT/NKey seed nunca são persistidos nem logados.
+	supportCallSvc *supportcall.Service
+	supportCallMu  sync.Mutex
 	// supportChatAllowClose libera o fechamento programático da janela depois
 	// da confirmação do usuário (o hook de WindowClosing cancela o resto).
 	//

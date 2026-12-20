@@ -31,10 +31,20 @@ func (a *App) getDebugConfigInternal() DebugConfig {
 	return cfg
 }
 
-func (a *App) SetDebugConfig(cfg DebugConfig) error {
+func (a *App) SetDebugConfig(cfg DebugConfig) (retErr error) {
 	if err := a.requireDebugSvc(); err != nil {
 		return err
 	}
+	before := a.getDebugConfigInternal()
+	// Trocar token/agent/endpoint invalida a sinalização NATS e o lease da
+	// chamada em andamento. Só fecha se a configuração que importa mudou e a
+	// gravação foi bem-sucedida; uma próxima operação cria a ponte com o novo
+	// contexto. (Não existe no agent um "logout" separado deste fluxo.)
+	defer func() {
+		if retErr == nil && supportCallConnectionChanged(before, a.getDebugConfigInternal()) {
+			a.resetSupportCallBridge()
+		}
+	}()
 	// Companion mode: o core roda NO SERVIÇO — que é o dono único da config
 	// persistida. A UI envia o patch via RPC; o serviço valida, grava de forma
 	// atômica e recarrega o agentConn. NÃO existe fallback de escrita local:

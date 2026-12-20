@@ -61,6 +61,12 @@
     "js/app-chat.js",
     "js/app-support.js",
     "js/app-knowledge.js",
+    // Base de mídia das chamadas do suporte (getUserMedia/tracks, sem rede).
+    // Carrega antes do chat, que é quem monta os controles da chamada.
+    "js/support-call-media.js",
+    // Controlador + UI mínima da chamada de suporte (toque/aceite/malha/barra).
+    "js/support-call-agent.js",
+    "js/support-call-ui.js",
     // Chat de suporte embutido (aba da janela principal — sem segunda janela
     // WebView2; ver support_chat_window.go / REVISAO_CHAT_SUPORTE_AGENT.md).
     "js/app-support-chat.js",

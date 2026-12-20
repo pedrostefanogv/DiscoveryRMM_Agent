@@ -82,6 +82,26 @@ const (
 	uiWindowXY       uiWindowStartPosition = 1
 )
 
+// uiPermissionType espelha application.PermissionType (valores idênticos).
+// O pacote app não pode importar o Wails nos builds sem a tag "wailsui" (F14).
+type uiPermissionType uint8
+
+const (
+	uiPermissionMicrophone uiPermissionType = iota
+	uiPermissionCamera
+)
+
+// uiPermission espelha application.Permission (Default=0, Allow=1, Deny=2).
+// uiPermissionDefault deixa a decisão para o WebView2 (que apresenta o pedido
+// nativo); não é "permitir sem perguntar".
+type uiPermission uint8
+
+const (
+	uiPermissionDefault uiPermission = iota
+	uiPermissionAllow
+	uiPermissionDeny
+)
+
 // uiWebviewWindowOptions espelha application.WebviewWindowOptions (somente os
 // campos usados pelo pacote). O adapter converte para o struct do Wails.
 type uiWebviewWindowOptions struct {
@@ -106,6 +126,10 @@ type uiWebviewWindowOptions struct {
 	MaximiseButtonState   uiButtonState
 	CloseButtonState      uiButtonState
 	FullscreenButtonState uiButtonState
+	// Permissions define a política de câmera/microfone da janela. nil é
+	// convertido pelo adapter em negação explícita (fail-closed); a janela que
+	// hospeda o chat de suporte recebe supportCallMediaChatPermissions().
+	Permissions map[uiPermissionType]uiPermission
 }
 
 // ── Janela ──────────────────────────────────────────────────────────────────

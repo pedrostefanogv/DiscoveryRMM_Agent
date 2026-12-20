@@ -394,8 +394,45 @@ func screensToUI(screens []*application.Screen) []*uiScreen {
 	return out
 }
 
+// wailsPermissionsFromUI traduz a política local para os tipos do Wails. Um
+// permissionType desconhecido é ignorado (o default do Wails fica valendo);
+// por isso as listas de policy só usam câmera e microfone, explicitamente.
+func wailsPermissionsFromUI(policy map[uiPermissionType]uiPermission) map[application.PermissionType]application.Permission {
+	if len(policy) == 0 {
+		return nil
+	}
+	out := make(map[application.PermissionType]application.Permission, len(policy))
+	for kind, state := range policy {
+		switch kind {
+		case uiPermissionMicrophone:
+			out[application.PermissionMicrophone] = application.Permission(state)
+		case uiPermissionCamera:
+			out[application.PermissionCamera] = application.Permission(state)
+		}
+	}
+	return out
+}
+
+// SupportCallMediaHostPermissions é a política da janela principal, que
+// hospeda o chat de suporte embutido (EMBEDDED_IN_MAIN_WINDOW). Existe porque
+// main.go cria essa janela diretamente com application.WebviewWindowOptions,
+// fora do adapter uiWebviewWindowOptions. Câmera/microfone ficam em Default:
+// o WebView2 pergunta ao usuário; não há concessão silenciosa. As demais
+// janelas criadas pelo pacote app usam negação explícita (fail-closed).
+func SupportCallMediaHostPermissions() map[application.PermissionType]application.Permission {
+	return wailsPermissionsFromUI(supportCallMediaChatPermissions())
+}
+
 func webviewWindowOptionsFromUI(o uiWebviewWindowOptions) application.WebviewWindowOptions {
+	// Sem política declarada, a janela não pode capturar mídia. Isso é
+	// deliberadamente fail-closed: no Wails v3.1, um mapa vazio faz o WebView2
+	// receber SetGlobalPermission(Allow) e liberar câmera/microfone sem prompt.
+	permissions := o.Permissions
+	if permissions == nil {
+		permissions = supportCallMediaRestrictedPermissions()
+	}
 	return application.WebviewWindowOptions{
+		Permissions:           wailsPermissionsFromUI(permissions),
 		Name:                  o.Name,
 		Title:                 o.Title,
 		Width:                 o.Width,

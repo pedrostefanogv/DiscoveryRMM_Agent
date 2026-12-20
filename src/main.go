@@ -302,12 +302,17 @@ func main() {
 	// instância) ou imediatamente quando a abertura é manual/por toast.
 	wireWailsWindowFactory(app, func() application.Window {
 		window := appInstance.Window.NewWithOptions(application.WebviewWindowOptions{
-			Title:     "Discovery",
-			Width:     appkg.WindowWidth,
-			Height:    appkg.WindowHeight,
-			MinWidth:  appkg.WindowMinWidth,
-			MinHeight: appkg.WindowMinHeight,
-			Frameless: startupFrameless,
+			Title: "Discovery",
+			// O chat de suporte vive na aba da janela principal (o chat-window
+			// dedicado está desligado). Sem esta política o WebView2 aplicaria o
+			// default permissivo do Wails para qualquer conteúdo desta janela.
+			// Default = prompt nativo; a chamada só pede captura após gesto na UI.
+			Permissions: appkg.SupportCallMediaHostPermissions(),
+			Width:       appkg.WindowWidth,
+			Height:      appkg.WindowHeight,
+			MinWidth:    appkg.WindowMinWidth,
+			MinHeight:   appkg.WindowMinHeight,
+			Frameless:   startupFrameless,
 			// Visível por padrão: a fábrica só roda quando a janela é realmente
 			// necessária (clique no tray/toast/segunda instância) ou em abertura
 			// manual. No autostart no tray ela nem é chamada. A exceção é o

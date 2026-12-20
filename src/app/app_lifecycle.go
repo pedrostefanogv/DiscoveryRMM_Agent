@@ -659,6 +659,11 @@ func serviceAgentConnDelay() time.Duration {
 }
 
 func (a *App) shutdown() {
+	// A chamada de suporte tem uma conexão NATS e um lease próprios. Fecha a
+	// sinalização e tenta deixar a chamada ANTES de cancelar o contexto (assim
+	// o leave tem chance de chegar ao servidor); o serviço é idempotente.
+	a.shutdownSupportCallBridge()
+
 	// Cancela o contexto de ciclo de vida PRIMEIRO: os loops de longa duração
 	// (agentconn/NATS, sync, P2P, automation) começam a desmontar em paralelo
 	// com o cleanup abaixo. Sem isso, quando o agente está online o shutdown

@@ -101,6 +101,9 @@ func supportChatWindowOptions(width, height int) uiWebviewWindowOptions {
 		FullscreenButtonState: uiButtonDisabled,
 
 		URL: "/chat-window.html",
+		// A janela dedicada é uma das duas superfícies possíveis do chat; a
+		// principal (chat embutido) recebe a mesma política em main.go.
+		Permissions: supportCallMediaChatPermissions(),
 	}
 }
 

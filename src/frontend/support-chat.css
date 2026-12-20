@@ -699,6 +699,134 @@
   box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.2) !important;
 }
 
+/* ── Chamada de voz/vídeo do suporte (Agent) ────────────────────────────────
+   UI mínima: banner de toque e barra flutuante. O HUD arrastável da tela
+   remota vive no console, não aqui. */
+.dcall-layer {
+  position: fixed;
+  inset: 0;
+  /* Abaixo dos overlays de screenshot/HUD (>= 9000); a barra da chamada não
+     deve cobrir a seleção de tela remota do suporte. */
+  z-index: 8950;
+  pointer-events: none;
+  color: var(--text);
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+.dcall-layer [hidden] { display: none !important; }
+.dcall-layer > * { pointer-events: auto; }
+.dcall-ring {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(590px, calc(100vw - 24px));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 14px 42px rgba(0, 0, 0, .38);
+}
+.dcall-ring-copy { display: flex; flex-direction: column; gap: 3px; min-width: 210px; flex: 1; }
+.dcall-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--accent); }
+.dcall-ring-copy strong { font-size: 15px; }
+.dcall-ring-copy p { margin: 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.dcall-ring-actions, .dcall-bar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.dcall-bar {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  max-width: min(720px, calc(100vw - 24px));
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 14px 42px rgba(0, 0, 0, .38);
+}
+.dcall-bar-info { display: flex; align-items: center; gap: 9px; min-width: 190px; flex: 1; }
+.dcall-bar-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dcall-bar-copy strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 270px; }
+.dcall-status { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dcall-dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; background: var(--muted); }
+.dcall-dot--on { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 24%, transparent); }
+.dcall-btn {
+  min-height: 38px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dcall-btn:hover:not(:disabled) { background: var(--surface-hover, color-mix(in srgb, var(--surface-2) 75%, var(--text) 25%)); }
+.dcall-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.dcall-btn:disabled { opacity: .5; cursor: not-allowed; }
+.dcall-btn[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, var(--surface-2)); }
+.dcall-btn--primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent, #fff); }
+.dcall-btn--primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+.dcall-btn--danger { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); background: color-mix(in srgb, var(--danger) 16%, var(--surface-2)); color: var(--danger); }
+.dcall-videos {
+  position: fixed;
+  right: 16px;
+  bottom: 86px;
+  display: flex;
+  gap: 8px;
+  max-width: calc(100vw - 24px);
+  pointer-events: none;
+}
+.dcall-video {
+  display: block;
+  width: 148px;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #000;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .4);
+}
+.dcall-notice {
+  position: fixed;
+  left: 50%;
+  bottom: 92px;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(560px, calc(100vw - 24px));
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--danger);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, .38);
+}
+.dcall-audio { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+@media (max-width: 680px) {
+  .dcall-ring { top: 8px; align-items: stretch; }
+  .dcall-bar { left: 8px; right: 8px; bottom: 8px; max-width: none; gap: 8px; }
+  .dcall-bar-info { min-width: 120px; flex-basis: 100%; }
+  .dcall-bar-actions { flex: 1; }
+  .dcall-btn { min-height: 42px; flex: 1; }
+  .dcall-videos { right: 8px; bottom: 130px; }
+  .dcall-video { width: 108px; }
+  .dcall-notice { bottom: 130px; }
+}
+@media (prefers-reduced-motion: reduce) { .dcall-layer * { transition: none !important; animation: none !important; } }
+
 .is-dragover {
   outline: 2px dashed var(--accent, #3b82f6);
   outline-offset: -4px;

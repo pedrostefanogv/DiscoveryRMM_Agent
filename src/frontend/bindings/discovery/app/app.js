@@ -74,6 +74,9 @@ import * as status$0 from "./status/models.js";
 import * as support$0 from "./support/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as supportcall$0 from "./supportcall/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as supportchat$0 from "./supportchat/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -3081,6 +3084,112 @@ export function StopScreenRecording() {
 }
 
 /**
+ * SupportCallAccept aceita o toque. O retorno ainda NÃO tem credenciais NATS:
+ * o controlador deve chamar SupportCallJoin em seguida.
+ * @param {string} callID
+ * @returns {$CancellablePromise<supportcall$0.Call>}
+ */
+export function SupportCallAccept(callID) {
+    return $Call.ByID(2013574113, callID).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType96($result);
+    }));
+}
+
+/**
+ * SupportCallCurrent consulta a chamada atual do agent (inclui o estado local
+ * de join/sinalização). É a leitura que a UI deve usar ao abrir a superfície
+ * de chamada ou após uma notificação.
+ * @returns {$CancellablePromise<supportcall$0.State>}
+ */
+export function SupportCallCurrent() {
+    return $Call.ByID(2929282930).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType97($result);
+    }));
+}
+
+/**
+ * @param {string} callID
+ * @returns {$CancellablePromise<supportcall$0.Call>}
+ */
+export function SupportCallDecline(callID) {
+    return $Call.ByID(2664923697, callID).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType96($result);
+    }));
+}
+
+/**
+ * @param {string} callID
+ * @returns {$CancellablePromise<supportcall$0.Call>}
+ */
+export function SupportCallEnd(callID) {
+    return $Call.ByID(1226605698, callID).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType96($result);
+    }));
+}
+
+/**
+ * @param {string} callID
+ * @param {number} generation
+ * @returns {$CancellablePromise<supportcall$0.Lease>}
+ */
+export function SupportCallHeartbeat(callID, generation) {
+    return $Call.ByID(279731791, callID, generation).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType98($result);
+    }));
+}
+
+/**
+ * SupportCallJoin faz o join REST, abre a conexão NATS core autenticando com
+ * o JWT escopado como auth_token (o nkeySeed continua no DTO, mas não é
+ * usado) e só retorna depois de assinar o subject inbound. O retorno inclui
+ * os segredos de sinalização para o controller JS; NÃO os logue. Gerações
+ * antigas têm a conexão fechada antes da nova.
+ * @param {string} callID
+ * @returns {$CancellablePromise<supportcall$0.Join>}
+ */
+export function SupportCallJoin(callID) {
+    return $Call.ByID(2151105073, callID).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType99($result);
+    }));
+}
+
+/**
+ * SupportCallLeave sai como convidado/end-user. Encerrar o chat ou a chamada
+ * para todos usa SupportCallEnd.
+ * @param {string} callID
+ * @returns {$CancellablePromise<supportcall$0.Call>}
+ */
+export function SupportCallLeave(callID) {
+    return $Call.ByID(1834605272, callID).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType96($result);
+    }));
+}
+
+/**
+ * SupportCallPublishSignal publica o JSON no subject outbound da credencial
+ * atual. A geração é conferida localmente (um controller antigo não publica
+ * na conexão da geração nova). O envelope/wire é opaco para a ponte: combine
+ * com o controlador do console (sugestão em supportcall.SignalEnvelope).
+ * @param {string} callID
+ * @param {number} generation
+ * @param {string} payloadJSON
+ * @returns {$CancellablePromise<void>}
+ */
+export function SupportCallPublishSignal(callID, generation, payloadJSON) {
+    return $Call.ByID(1641047124, callID, generation, payloadJSON);
+}
+
+/**
+ * SupportCallState devolve apenas o último snapshot local, sem HTTP.
+ * @returns {$CancellablePromise<supportcall$0.State>}
+ */
+export function SupportCallState() {
+    return $Call.ByID(1976603102).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType97($result);
+    }));
+}
+
+/**
  * SupportChatAttachmentPolicyJSON devolve accept/tamanho para o seletor de arquivos.
  * @returns {$CancellablePromise<{ [_ in string]?: any }>}
  */
@@ -3170,7 +3279,7 @@ export function SupportChatOpenInviteWindow(sessionID, ticketID, ticketTitle, su
  */
 export function SupportChatRefresh() {
     return $Call.ByID(277848266).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType96($result);
+        return $$createType100($result);
     }));
 }
 
@@ -3551,4 +3660,8 @@ const $$createType92 = models$0.StartupItem.createFrom;
 const $$createType93 = $Create.Array($$createType92);
 const $$createType94 = $models.NativePreflightResult.createFrom;
 const $$createType95 = automation$1.SensorDebugSnapshot.createFrom;
-const $$createType96 = supportchat$0.State.createFrom;
+const $$createType96 = supportcall$0.Call.createFrom;
+const $$createType97 = supportcall$0.State.createFrom;
+const $$createType98 = supportcall$0.Lease.createFrom;
+const $$createType99 = supportcall$0.Join.createFrom;
+const $$createType100 = supportchat$0.State.createFrom;
