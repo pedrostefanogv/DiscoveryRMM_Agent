@@ -20,9 +20,19 @@ import (
 )
 
 const (
-	apiPrefix                 = "/api/v1/agent-auth/me/support-chat/calls"
+	// APIPrefix é o prefixo REST das chamadas de suporte no backend. O proxy
+	// IPC do companion valida caminhos relativos a este contrato.
+	APIPrefix = "/api/v1/agent-auth/me/support-chat/calls"
+	// DefaultHTTPTimeout é o timeout das requisições HTTP das chamadas. O
+	// mesmo valor vale para o cliente direto e para o serviço do proxy IPC.
+	DefaultHTTPTimeout = 20 * time.Second
+	// MaxResponseBytes limita a leitura da resposta HTTP (2 MiB), tanto no
+	// cliente direto quanto no proxy IPC.
+	MaxResponseBytes = 2 << 20
+
+	apiPrefix                 = APIPrefix
 	defaultHeartbeatEvery     = 30 * time.Second
-	defaultHTTPTimeout        = 20 * time.Second
+	defaultHTTPTimeout        = DefaultHTTPTimeout
 	defaultShutdownLeave      = 2 * time.Second
 	defaultCredentialMargin   = 2 * time.Minute
 	defaultCredentialRetry    = 30 * time.Second
@@ -32,6 +42,13 @@ const (
 	maxCredentialWindow = 10 * time.Minute
 )
 
+// HTTPTransport é o transporte HTTP alternativo usado pelo companion: recebe
+// o método e o caminho RELATIVO ao contrato (ex.: GET "/current" ou POST
+// "/<callId>/heartbeat"), o corpo JSON já codificado (nil/[]byte vazio quando
+// não há body) e devolve status HTTP + corpo JSON cru. O proxy IPC do App usa
+// esta função para executar no SERVIÇO, com o token que só ele tem.
+type HTTPTransport func(ctx context.Context, method, path string, body []byte) (status int, responseBody []byte, err error)
+
 // Deps são as dependências injetadas pelo App e pelos testes.
 type Deps struct {
 	Config func() Config
@@ -39,6 +56,9 @@ type Deps struct {
 	Logf   func(line string)
 
 	HTTPClient *http.Client
+	// HTTPTransport, quando não nil, substitui o HTTPClient: o doJSON não
+	// resolve baseURL nem usa o AuthToken da UI — delega ao proxy do companheiro.
+	HTTPTransport HTTPTransport
 	// ConnectNATS é injetável; nil usa nats.Connect. Recebe as opções já
 	// montadas com o JWT escopado como auth_token (como o console) — os testes
 	// podem substituir apenas o dial.
@@ -64,6 +84,7 @@ type Deps struct {
 type Service struct {
 	deps            Deps
 	httpClient      *http.Client
+	httpTransport   HTTPTransport
 	connectNATS     func(url string, opts ...nats.Option) (*nats.Conn, error)
 	now             func() time.Time
 	heartbeatEvery  time.Duration
@@ -123,7 +144,7 @@ func New(deps Deps) *Service {
 		minDelay = defaultCredentialMinDelay
 	}
 	return &Service{
-		deps: deps, httpClient: client, connectNATS: connect, now: now, heartbeatEvery: hb,
+		deps: deps, httpClient: client, httpTransport: deps.HTTPTransport, connectNATS: connect, now: now, heartbeatEvery: hb,
 		refreshMargin: margin, refreshRetry: retry, refreshMinDelay: minDelay,
 		signalState: SignalDisconnected,
 	}
@@ -230,8 +251,9 @@ func (s *Service) recordErrorLocked(err error) {
 	s.lastErr = &CodedError{Code: code, Message: msg}
 }
 
-func (s *Service) baseURL() (string, error) {
-	cfg := s.config()
+// APIBaseURL valida a configuração mínima e resolve a base HTTP da API. É a
+// MESMA regra usada pelo doJSON direto (standalone) e pelo proxy IPC no serviço.
+func APIBaseURL(cfg Config) (string, error) {
 	if strings.TrimSpace(cfg.APIServer) == "" || strings.TrimSpace(cfg.AuthToken) == "" || strings.TrimSpace(cfg.AgentID) == "" {
 		return "", coded("config_unavailable", "A configuração da API do agent está indisponível.")
 	}
@@ -246,13 +268,39 @@ func (s *Service) baseURL() (string, error) {
 	return scheme + "://" + server, nil
 }
 
+func (s *Service) baseURL() (string, error) {
+	return APIBaseURL(s.config())
+}
+
 func (s *Service) doJSON(ctx context.Context, method, path string, body any, out any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.httpTransport != nil {
+		// Companion: a UI tem a config REDIGIDA (sem token). O transporte IPC
+		// executa a mesma requisição no SERVIÇO, que tem o token. Nada de
+		// baseURL/auth aqui — e o proxy só aceita method/path do contrato.
+		var payload []byte
+		if body != nil {
+			var err error
+			payload, err = json.Marshal(body)
+			if err != nil {
+				return err
+			}
+		}
+		status, raw, err := s.httpTransport(ctx, method, path, payload)
+		if err != nil {
+			var codedErr *CodedError
+			if errors.As(err, &codedErr) && codedErr != nil {
+				return codedErr
+			}
+			return coded("network_error", "Não foi possível falar com o servidor da chamada.")
+		}
+		return decodeSupportCallHTTPResponse(status, raw, out)
+	}
 	base, err := s.baseURL()
 	if err != nil {
 		return err
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	var reader io.Reader
 	if body != nil {
@@ -285,8 +333,27 @@ func (s *Service) doJSON(ctx context.Context, method, path string, body any, out
 	if out == nil {
 		return nil
 	}
-	limited := io.LimitReader(resp.Body, 2<<20)
+	limited := io.LimitReader(resp.Body, MaxResponseBytes)
 	if err := json.NewDecoder(limited).Decode(out); err != nil {
+		return coded("invalid_response", "O servidor devolveu uma resposta inválida para a chamada.")
+	}
+	return nil
+}
+
+// decodeSupportCallHTTPResponse decodifica a resposta (status+corpo) devolvida
+// pelo proxy IPC exatamente como o cliente direto: erros HTTP 4xx/5xx passam
+// por apiError (preservam code/stale_generation) e sucesso 2xx decodifica JSON.
+func decodeSupportCallHTTPResponse(status int, raw []byte, out any) error {
+	if len(raw) > MaxResponseBytes {
+		raw = raw[:MaxResponseBytes]
+	}
+	if status < 200 || status >= 300 {
+		return apiError(status, raw)
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(out); err != nil {
 		return coded("invalid_response", "O servidor devolveu uma resposta inválida para a chamada.")
 	}
 	return nil

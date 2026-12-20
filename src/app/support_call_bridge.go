@@ -19,7 +19,7 @@ func (a *App) supportCallService() *supportcall.Service {
 	if a.supportCallSvc != nil {
 		return a.supportCallSvc
 	}
-	a.supportCallSvc = supportcall.New(supportcall.Deps{
+	deps := supportcall.Deps{
 		Config: func() supportcall.Config {
 			cfg := a.getDebugConfigInternal()
 			return supportcall.Config{
@@ -29,7 +29,14 @@ func (a *App) supportCallService() *supportcall.Service {
 		},
 		Emit: func(name string, data ...any) { a.EmitEvent(name, data...) },
 		Logf: func(line string) { a.Logs.Append(line) },
-	})
+	}
+	// Companion: a UI tem a config REDIGIDA (sem AuthToken). O HTTP da chamada
+	// vai pelo serviço via IPC (supportcall:request), que usa o token de lá.
+	// Standalone (sem ipcClient) continua com o HTTPClient direto do Service.
+	if a.ipcClient != nil {
+		deps.HTTPTransport = a.supportCallHTTPTransport
+	}
+	a.supportCallSvc = supportcall.New(deps)
 	return a.supportCallSvc
 }
 

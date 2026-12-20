@@ -110,6 +110,8 @@ func (a *App) handleIPCRequest(ctx context.Context, payload map[string]any) map[
 		return a.ipcRPCSupportChatActiveSession()
 	case "supportchat:policy":
 		return a.ipcRPCSupportChatPolicy()
+	case "supportcall:request":
+		return a.ipcRPCSupportCallRequest(ctx, payload)
 	case "store:catalog":
 		return a.ipcRPCStoreCatalog(payload)
 	case "inventory:snapshot":
