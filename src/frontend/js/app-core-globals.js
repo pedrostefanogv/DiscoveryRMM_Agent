@@ -1324,26 +1324,42 @@ function handleNotificationEvent(payload) {
     return;
   }
 
-  // Toque de chamada de suporte: NÃO é um toast informativo sem ação. A UI de
-  // chamada (support-call-ui.js) mantém o banner .dcall-ring com Aceitar/
-  // Recusar e o controller (acceptCall/declineCall) já entrega o gesto ao
-  // getUserMedia. Acordamos essa UI e forçamos SupportCallCurrent AGORA: o
-  // poll periódico pode estar parado com a janela minimizada no tray.
-  // Tratado antes do toast para suprimir o aviso genérico sem ações.
+  // Toque de chamada de suporte: a UI de chamada (support-call-ui.js) mantém o
+  // banner .dcall-ring com Aceitar/Recusar e o controller (acceptCall/
+  // declineCall) já entrega o gesto ao getUserMedia. Acordamos essa UI e
+  // forçamos SupportCallCurrent AGORA: o poll periódico pode estar parado com
+  // a janela minimizada no tray. Se a UI não estiver disponível (script antigo,
+  // binding ausente ou wake retornar false/rejeitar), NÃO descartar o aviso:
+  // cair no toast genérico antigo abaixo. Só suprimimos o toast quando o wake
+  // confirma que tratou o toque.
   if (eventType === 'support_call_ringing') {
+    var supportRingingToastShown = false;
+    var fallbackSupportRingingToast = function () {
+      if (supportRingingToastShown) return;
+      supportRingingToastShown = true;
+      var heading = String(notification.title || '').trim() || microcopy.eventLabel;
+      var kind = severity === 'high' || severity === 'critical' ? 'error' : (severity === 'medium' ? 'warning' : 'info');
+      showToast(heading + (message ? ': ' + message : ''), kind);
+    };
     var supportCallUi = window.DiscoverySupportCallUi;
     if (supportCallUi && typeof supportCallUi.wakeForIncomingCall === 'function') {
+      var supportCallWake;
       try {
-        Promise.resolve(supportCallUi.wakeForIncomingCall(notification)).catch(function (error) {
-          console.error('[support-call] falha ao abrir o toque acionavel:', error);
-        });
+        supportCallWake = supportCallUi.wakeForIncomingCall(notification);
       } catch (error) {
         console.error('[support-call] falha ao abrir o toque acionavel:', error);
+        fallbackSupportRingingToast();
+        return;
       }
-    } else {
-      console.warn('[support-call] UI de chamada indisponivel para abrir o toque acionavel.');
+      Promise.resolve(supportCallWake).then(function (handled) {
+        if (!handled) fallbackSupportRingingToast();
+      }, function (error) {
+        console.error('[support-call] falha ao abrir o toque acionavel:', error);
+        fallbackSupportRingingToast();
+      });
+      return;
     }
-    return;
+    console.warn('[support-call] UI de chamada indisponivel para abrir o toque acionavel; usando toast de fallback.');
   }
 
   applyProgressFromNotification(notification);

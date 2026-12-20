@@ -400,6 +400,27 @@ test("refresh forçado do toque espera o poll em voo e busca Current de novo (n�
   assert.equal(h.controller.snapshot().phase, "ringing", "o snapshot antigo não pode esconder o toque");
 });
 
+test("refresh forçado aguarda a operação em andamento e faz o Current depois que ela termina", async () => {
+  const h = makeHarness();
+  await h.controller.start();
+  let releaseDecline = null;
+  let currentCalls = 0;
+  const originalCurrent = h.bridge.SupportCallCurrent.bind(h.bridge);
+  h.bridge.SupportCallCurrent = function () { currentCalls += 1; return originalCurrent(); };
+  const originalDecline = h.bridge.SupportCallDecline.bind(h.bridge);
+  h.bridge.SupportCallDecline = function (id) { return new Promise((resolve) => { releaseDecline = () => resolve(originalDecline(id)); }); };
+  const decline = h.controller.declineCall();
+  const forced = h.controller.refreshCurrent(false, true);
+  await flush();
+  assert.equal(typeof releaseDecline, "function");
+  assert.equal(currentCalls, 0, "toque durante a operação não pode devolver snapshot velho nem consultar antes");
+  releaseDecline();
+  await decline;
+  await forced;
+  assert.equal(currentCalls, 1, "refresh forçado espera a operação e então consulta Current uma vez");
+  assert.equal(h.controller.snapshot().phase, "ringing", "o estado novo depois da operação é aplicado");
+});
+
 test("parser do envelope replica o console: ready, signal tipado, remetente pelo subject", () => {
   assert.deepEqual(agentApi.parseWire({ v: 1, type: "ready", to: "*" }), { v: 1, type: "ready", to: "*" });
   assert.equal(agentApi.parseWire({ v: 1, type: "signal", to: "*", signal: { kind: "offer", generation: 1, sdp: "x" } }), null);

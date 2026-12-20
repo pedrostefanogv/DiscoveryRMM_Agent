@@ -178,6 +178,7 @@
     this._session = null;
     this._error = null;
     this._operation = null;
+    this._operationWaiters = [];
     this._busy = false;
     this._incomingQueue = Promise.resolve();
     this._rosterQueue = Promise.resolve();
@@ -283,7 +284,15 @@
   // snapshot antigo (sem chamada) que tinha começado antes do toque chegar.
   SupportCallAgent.prototype.refreshCurrent = async function (suppressErrors, force) {
     if (this._disposed) return this.snapshot();
-    if (this._operation) return this.snapshot();
+    if (this._operation) {
+      if (!force) return this.snapshot();
+      // Toque recebido no meio de accept/join/decline/end: esperar a operação
+      // terminar e então fazer o Current pedido pelo toque (nunca devolver o
+      // snapshot velho como se fosse a leitura nova).
+      await this.whenIdle();
+      if (this._disposed) return this.snapshot();
+      return this.refreshCurrent(suppressErrors, true);
+    }
     if (this._pollInFlight) {
       if (!force) return this._pollInFlight.then(this.snapshot.bind(this), this.snapshot.bind(this));
       try { await this._pollInFlight; } catch (_) {}
@@ -307,6 +316,22 @@
   };
 
   SupportCallAgent.prototype._callStatus = function () { return this._call && this._call.status ? String(this._call.status) : ""; };
+
+  // Resolve after its operation ends; used by a forced refresh (toque). The
+  // operation promise can reject; this waiter only cares that it finished.
+  SupportCallAgent.prototype.whenIdle = function () {
+    if (!this._operation) return Promise.resolve();
+    var self = this;
+    return new Promise(function (resolve) { self._operationWaiters.push(resolve); });
+  };
+
+  SupportCallAgent.prototype._finishOperation = function () {
+    this._operation = null;
+    var waiters = this._operationWaiters.splice(0);
+    for (var i = 0; i < waiters.length; i++) {
+      try { waiters[i](); } catch (_) {}
+    }
+  };
 
   SupportCallAgent.prototype._applyBridgeState = async function (state, fromCurrent) {
     if (this._disposed || !state || typeof state !== "object") return;
@@ -391,7 +416,7 @@
       var join = await this._bridge("SupportCallJoin", [call.id]);
       await this._activateJoin(join);
       this._phase = "active"; this._error = null;
-      this._operation = null;
+      this._finishOperation();
       this._emit();
       return this.snapshot();
     } catch (err) {
@@ -402,7 +427,7 @@
       if (this._call && this._call.status === "Active") this._phase = "available";
       else if (this._call && this._call.status === "Ringing") this._phase = "ringing";
       else { this._phase = "idle"; this._call = null; }
-      this._operation = null;
+      this._finishOperation();
       this._emit();
       throw err;
     }
@@ -418,13 +443,13 @@
       await this.media.start({ audio: true });
       var join = await this._bridge("SupportCallJoin", [this._call.id]);
       await this._activateJoin(join);
-      this._phase = "active"; this._operation = null; this._emit(); return this.snapshot();
+      this._phase = "active"; this._finishOperation(); this._emit(); return this.snapshot();
     } catch (err) {
       this._error = normalizeError(err);
       this._pendingSignals = [];
       if (this._session) await this._teardownSession("join_failed", true);
       else { try { await this.media.stop(); } catch (_) {} }
-      this._phase = "available"; this._operation = null; this._emit(); throw err;
+      this._phase = "available"; this._finishOperation(); this._emit(); throw err;
     }
   };
 
@@ -437,10 +462,10 @@
     this._operation = "decline"; this._error = null; this._emit();
     try {
       await this._bridge("SupportCallDecline", [call.id]);
-      this._call = null; this._phase = "idle"; this._operation = null; this._emit();
+      this._call = null; this._phase = "idle"; this._finishOperation(); this._emit();
       return this.snapshot();
     } catch (err) {
-      this._error = normalizeError(err); this._operation = null; this._emit(); throw err;
+      this._error = normalizeError(err); this._finishOperation(); this._emit(); throw err;
     }
   };
 
@@ -455,7 +480,7 @@
     await this._teardownSession("user_finish", true);
     this._call = null; this._phase = "idle";
     if (failure) this._error = normalizeError(failure);
-    this._operation = null; this._emit();
+    this._finishOperation(); this._emit();
     if (failure) throw failure;
     return this.snapshot();
   };

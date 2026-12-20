@@ -73,24 +73,61 @@ test("handler real: support_call_ringing acorda a UI, não vira toast e notifica
   } finally { dom.window.close(); }
 });
 
-test("autoInit não desiste após 30 tentativas: continua reagendando até as dependências aparecerem", { skip }, () => {
+test("handler real: UI ausente ou wake indisponível cai no toast genérico antigo (não descarta o aviso)", { skip }, async () => {
+  const modes = [
+    { name: "UI ausente", install() {} },
+    { name: "wake lança", install(w) { w.DiscoverySupportCallUi = { wakeForIncomingCall() { throw new Error("wake boom"); } }; } },
+    { name: "wake retorna false", install(w) { w.DiscoverySupportCallUi = { wakeForIncomingCall() { return Promise.resolve(false); } }; } },
+    { name: "wake rejeita", install(w) { w.DiscoverySupportCallUi = { wakeForIncomingCall() { return Promise.reject(new Error("wake boom")); } }; } },
+  ];
+  for (const mode of modes) {
+    const dom = new JSDOM("<!doctype html><html><body><div id=\"toastContainer\"></div></body></html>", { runScripts: "outside-only", url: "http://localhost/" });
+    try {
+      const w = dom.window;
+      w.console.error = function () {}; w.console.warn = function () {};
+      mode.install(w);
+      exposeCore(w);
+      w.__testHandleNotificationEvent(ringingPayload());
+      await flush();
+      const toasts = w.document.querySelectorAll("#toastContainer .toast");
+      assert.equal(toasts.length, 1, mode.name + ": fallback deve mostrar o toast genérico");
+      assert.match(toasts[0].textContent, /Chamada de suporte recebida: O suporte quer iniciar uma chamada de voz/, mode.name);
+    } finally { dom.window.close(); }
+  }
+});
+
+test("autoInit preserva 100 ms iniciais, faz backoff até 5 s e limpa o timer no unload", { skip }, () => {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { runScripts: "outside-only", url: "http://localhost/" });
   try {
     const w = dom.window;
     const scheduled = [];
-    w.setTimeout = function (fn, delay) { scheduled.push({ fn, delay }); return scheduled.length; };
-    w.clearTimeout = function () {};
+    const cleared = [];
+    w.setTimeout = function (fn, delay) { scheduled.push({ fn, delay, id: scheduled.length + 1 }); return scheduled.length; };
+    w.clearTimeout = function (id) { cleared.push(id); };
     w.eval(UI_SOURCE);
     // JSDOM começa em readyState "loading": dispara o listener de boot do módulo.
     if (!scheduled.length) w.document.dispatchEvent(new w.Event("DOMContentLoaded"));
-    // Primeiro callback é o setTimeout(…, 0) do boot; depois cada autoInit recalendariza.
-    for (let i = 0; i < 32; i += 1) {
+    const boot = scheduled.shift();
+    assert.equal(boot.delay, 0, "boot agenda o primeiro autoInit no próximo tick");
+    boot.fn(); // autoInit(0)
+    for (let i = 0; i < 30; i += 1) {
       const task = scheduled.shift();
-      assert.ok(task, "autoInit não pode parar de reagendar após a tentativa " + i);
+      assert.ok(task, "retry inicial não pode parar na tentativa " + i);
+      assert.equal(task.delay, 100, "primeiras 30 tentativas continuam a 100 ms");
       task.fn();
     }
-    assert.ok(scheduled.length >= 1, "deve existir nova tentativa pendente depois de >30 tentativas");
-    assert.equal(scheduled[scheduled.length - 1].delay, 1000, "após 3 s entra em ritmo lento (1 s), sem desistir");
+    // Depois das 30 tentativas de 100 ms: 1 s, 2 s, 4 s e teto de 5 s.
+    for (const expectedDelay of [1000, 2000, 4000, 5000, 5000]) {
+      const task = scheduled.shift();
+      assert.ok(task, "deve continuar reagendando");
+      assert.equal(task.delay, expectedDelay, "backoff esperado após as tentativas iniciais");
+      task.fn();
+    }
+    assert.ok(scheduled.length >= 1, "deve existir uma nova tentativa pendente");
+    assert.equal(scheduled[scheduled.length - 1].delay, 5000, "continua desacelerado a 5 s, sem desistir");
+    const pendingId = scheduled[scheduled.length - 1].id;
+    w.dispatchEvent(new w.Event("pagehide"));
+    assert.ok(cleared.includes(pendingId), "pagehide limpa o timer pendente do autoInit");
   } finally { dom.window.close(); }
 });
 

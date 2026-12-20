@@ -66,3 +66,48 @@ test("UI DOM: banner de toque, aceite e barra ativa com mudo/câmera/encerrar", 
     globalThis.DiscoverySupportCallAgent = previous.agent; globalThis.DiscoverySupportCallMedia = previous.media;
   }
 });
+
+test("UI wake: toque durante wake em voo agenda um trailing refreshCurrent e compartilha a promise", { skip: JSDOM ? false : "jsdom não instalado no workspace" }, async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/" });
+  const previous = { window: globalThis.window, document: globalThis.document, agent: globalThis.DiscoverySupportCallAgent, media: globalThis.DiscoverySupportCallMedia };
+  globalThis.window = dom.window; globalThis.document = dom.window.document;
+  globalThis.DiscoverySupportCallAgent = { create() { throw new Error("não deveria criar controller com override"); } };
+  globalThis.DiscoverySupportCallMedia = { create() { throw new Error("não deveria criar mídia com override"); } };
+  let snapshot = { phase: "idle", call: null, joined: false, me: null, peers: [], microphoneMuted: false, cameraEnabled: false, error: null };
+  let refreshCalls = 0;
+  const pendingRefresh = [];
+  const controller = {
+    snapshot: () => snapshot,
+    subscribe() { return () => {}; },
+    async start() { return snapshot; },
+    refreshCurrent() {
+      refreshCalls += 1;
+      return new Promise((resolve) => pendingRefresh.push(() => { snapshot = { ...snapshot, phase: "ringing" }; resolve(snapshot); }));
+    },
+    async dispose() {},
+  };
+  let instance = null;
+  try {
+    instance = ui.init({ controller, bridge: { SupportCallCurrent() { return Promise.resolve(snapshot); } }, eventSource: { on() { return () => {}; } } });
+    await instance.ready;
+    const first = ui.wakeForIncomingCall({});
+    const duplicate = ui.wakeForIncomingCall({});
+    assert.equal(first, duplicate, "toques repetidos compartilham a mesma Promise");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(refreshCalls, 1);
+    const duringWake = ui.wakeForIncomingCall({});
+    assert.equal(duringWake, first, "toque durante o wake pendente usa a mesma Promise");
+    pendingRefresh.shift()();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(refreshCalls, 2, "toque durante wake em voo exige um refresh trailing");
+    pendingRefresh.shift()();
+    assert.equal(await first, true);
+    assert.equal(await duringWake, true);
+    assert.equal(refreshCalls, 2, "não pode entrar em loop de refresh sem novo toque");
+  } finally {
+    if (instance) await Promise.resolve(instance.dispose());
+    dom.window.close();
+    globalThis.window = previous.window; globalThis.document = previous.document;
+    globalThis.DiscoverySupportCallAgent = previous.agent; globalThis.DiscoverySupportCallMedia = previous.media;
+  }
+});

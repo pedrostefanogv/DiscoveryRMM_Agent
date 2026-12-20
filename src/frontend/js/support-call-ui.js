@@ -261,6 +261,8 @@
   }
 
   var wakePromise = null;
+  var wakePending = false;
+  var autoInitTimer = null;
 
   function autoDependenciesReady() {
     if (typeof window === "undefined" || typeof document === "undefined") return false;
@@ -271,10 +273,30 @@
   }
 
   // O bootstrap carrega dezenas de scripts em sequência. Se as bindings/dependências
-  // demorarem mais de 3 s, NÃO desistir para sempre: continuar tentando em ritmo
-  // baixo. O toque também chama waitForSupportCallUi(), que inicializa na hora.
+  // demorarem mais de 3 s, não desistir de imediato nem consultar a 10 Hz para
+  // sempre: 100 ms nas primeiras 30 tentativas e depois 1s → 2s → 4s → 5s (teto).
+  function autoInitDelay(attempt) {
+    if (attempt < 30) return 100;
+    if (attempt === 30) return 1000;
+    if (attempt === 31) return 2000;
+    if (attempt === 32) return 4000;
+    return 5000;
+  }
+
+  function scheduleAutoInit(attempt, delay) {
+    if (typeof window === "undefined") return;
+    autoInitTimer = setTimeout(function () { autoInitTimer = null; autoInit(attempt); }, delay);
+  }
+
+  function cancelAutoInit() {
+    if (autoInitTimer !== null) {
+      try { clearTimeout(autoInitTimer); } catch (_) {}
+      autoInitTimer = null;
+    }
+  }
+
   function autoInit(attempt) {
-    attempt = attempt || 0;
+    attempt = typeof attempt === "number" ? attempt : 0;
     if (typeof window === "undefined" || typeof document === "undefined") return;
     if (globalObject.__discoverySupportCallUi) return;
     if (autoDependenciesReady()) {
@@ -284,8 +306,8 @@
         if (typeof console !== "undefined" && console.warn) console.warn("[support-call] autoInit falhou; tentando de novo:", err);
       }
     }
-    var delay = attempt < 30 ? 100 : 1000;
-    setTimeout(function () { autoInit(Math.min(attempt + 1, 31)); }, delay);
+    // 33 é o teto da tentativa: a partir daí o timer continua a cada 5 s.
+    scheduleAutoInit(Math.min(attempt + 1, 33), autoInitDelay(attempt));
   }
 
   function waitForSupportCallUi() {
@@ -311,13 +333,13 @@
     });
   }
 
-  // Chamado pelo handler real de notification:new (app-core-globals.js) ao
-  // receber support_call_ringing. Desperta a UI mesmo se o autoInit tiver
-  // expirado e força um SupportCallCurrent imediato (o poll comum pode estar
-  // suspenso com a janela no tray). Promise coalescida evita duplicar prompts.
-  function wakeForIncomingCall(notification) {
-    if (wakePromise) return wakePromise;
-    var pending = waitForSupportCallUi().then(function (instance) {
+  // Um toque pode chegar durante accept/join/decline/end (operation) ou durante
+  // outro wake. refreshCurrent(true, true) agora espera a operation acabar; e
+  // wakePending garante que, se outro toque chegou nesse meio-tempo, um segundo
+  // Current é feito antes de a Promise comum resolver (sem snapshot velho).
+  function wakeOnce() {
+    wakePending = false;
+    return waitForSupportCallUi().then(function (instance) {
       if (!instance) return false;
       return Promise.resolve(instance.ready).then(function () {
         // O erro deste refresh é mostrado por showError abaixo; não o deixar
@@ -328,7 +350,7 @@
         return true;
       }, function (err) {
         var message = err && err.message ? err.message : String(err || "Falha ao consultar a chamada.");
-        instance.showError("Não foi possível abrir a chamada: " + message);
+        if (instance && typeof instance.showError === "function") instance.showError("Não foi possível abrir a chamada: " + message);
         return false;
       });
     }).catch(function (err) {
@@ -338,15 +360,41 @@
       }
       return false;
     });
-    wakePromise = pending.then(function (result) { wakePromise = null; return result; }, function (err) { wakePromise = null; throw err; });
-    return wakePromise;
+  }
+
+  function drainWake() {
+    return wakeOnce().then(function (result) {
+      if (wakePending) return drainWake();
+      return result;
+    });
+  }
+
+  // Chamado pelo handler real de notification:new (app-core-globals.js) ao
+  // receber support_call_ringing. Desperta a UI mesmo se o autoInit tiver
+  // expirado e força um SupportCallCurrent imediato (o poll comum pode estar
+  // suspenso com a janela no tray). Promise coalescida evita duplicar prompts.
+  function wakeForIncomingCall(notification) {
+    wakePending = true;
+    if (wakePromise) return wakePromise;
+    var pending = drainWake();
+    var tracked = pending.then(function (result) {
+      if (wakePromise === tracked) wakePromise = null;
+      return result;
+    }, function (err) {
+      if (wakePromise === tracked) wakePromise = null;
+      throw err;
+    });
+    wakePromise = tracked;
+    return tracked;
   }
 
   var api = { init: initSupportCallUi, wakeForIncomingCall: wakeForIncomingCall, formatElapsed: formatElapsed, supportName: supportName, connectionLabel: connectionLabel };
   if (typeof module === "object" && module.exports) module.exports = api;
   if (typeof window !== "undefined" && typeof document !== "undefined") {
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { setTimeout(function () { autoInit(0); }, 0); }, { once: true });
-    else setTimeout(function () { autoInit(0); }, 0);
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { scheduleAutoInit(0, 0); }, { once: true });
+    else scheduleAutoInit(0, 0);
+    window.addEventListener("pagehide", cancelAutoInit);
+    window.addEventListener("beforeunload", cancelAutoInit);
   }
   return api;
 });
