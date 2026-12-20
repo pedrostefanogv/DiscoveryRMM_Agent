@@ -618,6 +618,9 @@ func (a *App) startIPCClient() {
 				// (o frontend nao repete o toast quando a superficie e nativa).
 				if name == "notification:new" {
 					a.maybeSendCompanionNativeToast(eventData)
+					// Toque de chamada: tira a janela do tray (sem roubar foco se já
+					// visível) e acorda o banner acionável se o conteúdo já carregou.
+					a.handleSupportCallRingingNotification(msg.Payload)
 				}
 				// Guarda o snapshot de conectividade para o tray/status Go-side
 				// (GetAgentStatus) refletirem o core que roda no serviço.

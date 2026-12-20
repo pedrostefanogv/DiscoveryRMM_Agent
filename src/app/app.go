@@ -125,6 +125,9 @@ type App struct {
 	// efêmera do join. JWT/NKey seed nunca são persistidos nem logados.
 	supportCallSvc *supportcall.Service
 	supportCallMu  sync.Mutex
+	// supportCallRingSurfacing evita tratamentos concorrentes da mesma rajada
+	// de notificações de toque (somente um ShowMainWindow/ExecJS por vez).
+	supportCallRingSurfacing atomic.Bool
 	// supportChatAllowClose libera o fechamento programático da janela depois
 	// da confirmação do usuário (o hook de WindowClosing cancela o resto).
 	//
