@@ -3128,6 +3128,23 @@ export function SupportCallEnd(callID) {
 }
 
 /**
+ * SupportCallEnterMiniHUD transforma a janela principal em um Mini-HUD sempre
+ * no topo próximo ao relógio, preservando o WebView2 (zero queda de mídia).
+ * @returns {$CancellablePromise<boolean>}
+ */
+export function SupportCallEnterMiniHUD() {
+    return $Call.ByID(3358158663);
+}
+
+/**
+ * SupportCallExitMiniHUD restaura a janela principal a partir do Mini-HUD.
+ * @returns {$CancellablePromise<boolean>}
+ */
+export function SupportCallExitMiniHUD() {
+    return $Call.ByID(133917599);
+}
+
+/**
  * @param {string} callID
  * @param {number} generation
  * @returns {$CancellablePromise<supportcall$0.Lease>}
@@ -3177,6 +3194,17 @@ export function SupportCallLeave(callID) {
  */
 export function SupportCallPublishSignal(callID, generation, payloadJSON) {
     return $Call.ByID(1641047124, callID, generation, payloadJSON);
+}
+
+/**
+ * SupportCallSetActive é chamado pelo frontend da chamada (support-call-ui.js)
+ * sempre que o estado joined ou a visibilidade de vídeo muda.
+ * @param {boolean} active
+ * @param {boolean} hasVideo
+ * @returns {$CancellablePromise<void>}
+ */
+export function SupportCallSetActive(active, hasVideo) {
+    return $Call.ByID(2931382085, active, hasVideo);
 }
 
 /**

@@ -131,6 +131,13 @@ type App struct {
 	// supportCallRingSurfacing evita tratamentos concorrentes da mesma rajada
 	// de notificações de toque (somente um ShowMainWindow/ExecJS por vez).
 	supportCallRingSurfacing atomic.Bool
+	// ── Mini-HUD flutuante da chamada (quando o Agent vai para o tray) ──────
+	supportCallActive        atomic.Bool
+	supportCallHasVideo      atomic.Bool
+	supportCallMiniHUDActive atomic.Bool
+	supportCallHUDMu         sync.Mutex
+	supportCallHUDSaved      *supportCallHUDWindowState
+	supportCallHUDCustomPos  *uiPoint
 	// supportChatAllowClose libera o fechamento programático da janela depois
 	// da confirmação do usuário (o hook de WindowClosing cancela o resto).
 	//

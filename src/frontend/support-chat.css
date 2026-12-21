@@ -709,7 +709,14 @@
   --shadow-elevated: 0 14px 42px rgba(0, 0, 0, .48);
 }
 
-/* Reserva espaço inferior quando a barra da chamada está visível para não cobrir o composer. */
+/* Dock de chamada acoplado abaixo do cabeçalho de "Atendimento ao vivo" (zero sobreposição com o composer). */
+.dcall-chat-dock {
+  flex: 0 0 auto;
+  padding: 0 12px 8px;
+}
+.dcall-chat-dock[hidden] { display: none !important; }
+
+/* Reserva espaço inferior apenas quando a barra da chamada está flutuando fora da aba do chat. */
 .support-chat-body.dcall-active .support-chat-shell {
   padding-bottom: 78px;
   box-sizing: border-box;
@@ -731,6 +738,46 @@ body.dcall-active #supportChatView .chat-panel.support-chat-panel {
 }
 .dcall-layer [hidden] { display: none !important; }
 .dcall-layer > * { pointer-events: auto; }
+.dcall-surface { display: flex; flex-direction: column; gap: 8px; }
+.dcall-surface[hidden] { display: none !important; }
+.dcall-surface--docked {
+  position: static;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--text) 6%, transparent);
+  box-sizing: border-box;
+}
+.dcall-surface--docked .dcall-bar {
+  position: static;
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.dcall-surface--docked .dcall-videos {
+  position: static;
+  max-width: none;
+  width: 100%;
+  pointer-events: auto;
+  justify-content: center;
+}
+.dcall-surface--docked .dcall-videos:not(.dcall-videos--pip) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+.dcall-surface--docked .dcall-videos:not(.dcall-videos--pip) .dcall-video-tile {
+  max-height: 220px;
+}
+.dcall-surface--docked .dcall-video {
+  width: 100%;
+  max-height: 220px;
+}
 .dcall-ring {
   position: fixed;
   top: 16px;
@@ -753,33 +800,33 @@ body.dcall-active #supportChatView .chat-panel.support-chat-panel {
 .dcall-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--accent); }
 .dcall-ring-copy strong { font-size: 15px; }
 .dcall-ring-copy p { margin: 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
-.dcall-ring-actions, .dcall-bar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.dcall-ring-actions, .dcall-bar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .dcall-bar {
   position: fixed;
   right: 16px;
   bottom: 16px;
-  max-width: min(720px, calc(100vw - 24px));
+  max-width: min(760px, calc(100vw - 24px));
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 10px;
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--surface);
   box-shadow: var(--shadow-elevated);
 }
-.dcall-bar-info { display: flex; align-items: center; gap: 9px; min-width: 190px; flex: 1; }
+.dcall-bar-info { display: flex; align-items: center; gap: 9px; min-width: 170px; flex: 1; }
 .dcall-bar-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.dcall-bar-copy strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 270px; }
+.dcall-bar-copy strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
 .dcall-status-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .dcall-status, .dcall-elapsed { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dcall-elapsed { flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .dcall-dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; background: var(--muted); }
 .dcall-dot--on { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 24%, transparent); }
 .dcall-btn {
-  min-height: 38px;
-  padding: 8px 12px;
+  min-height: 34px;
+  padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: 9px;
   background: var(--surface-2);
@@ -800,25 +847,216 @@ body.dcall-active #supportChatView .chat-panel.support-chat-panel {
 .dcall-videos {
   position: fixed;
   right: 16px;
-  bottom: 88px;
+  bottom: 84px;
   display: flex;
   gap: 8px;
   max-width: calc(100vw - 24px);
   pointer-events: none;
 }
-.dcall-video {
-  display: block;
-  width: 148px;
-  aspect-ratio: 16 / 9;
-  object-fit: cover;
+.dcall-videos[hidden] { display: none !important; }
+.dcall-video-tile {
+  position: relative;
+  margin: 0;
+  overflow: hidden;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: #000;
   box-shadow: var(--shadow-elevated);
 }
+.dcall-video-tile[hidden] { display: none !important; }
+.dcall-video {
+  display: block;
+  width: 148px;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  background: #000;
+}
 .dcall-video--self {
   transform: scaleX(-1);
 }
+.dcall-video-label {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  max-width: calc(100% - 12px);
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.68);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.dcall-videos--grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+/* Layout PiP inteligente: 1 câmera remota principal + autoimagem "Você" no canto inferior direito. */
+.dcall-videos--pip {
+  position: relative;
+  display: block;
+  width: min(360px, 100%);
+  margin: 0 auto;
+}
+.dcall-videos--pip .dcall-video-tile:not(.dcall-video-tile--self) {
+  width: 100%;
+}
+.dcall-videos--pip .dcall-video-tile:not(.dcall-video-tile--self) .dcall-video {
+  width: 100%;
+  max-height: 220px;
+}
+.dcall-videos--pip .dcall-video-tile--self {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  width: 88px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  z-index: 2;
+}
+.dcall-videos--pip .dcall-video-tile--self .dcall-video {
+  width: 100%;
+  max-height: 64px;
+}
+.dcall-videos--pip .dcall-video-tile--self .dcall-video-label {
+  display: none;
+}
+
+/* ── Modo Mini-HUD flutuante próximo ao relógio (quando o Agent vai para o tray) ── */
+body.dcall-mini-hud {
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  background: var(--surface) !important;
+}
+body.dcall-mini-hud > *:not(#dcallLayer) {
+  display: none !important;
+}
+body.dcall-mini-hud .dcall-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+}
+.dcall-surface--mini-hud {
+  width: 100vw;
+  height: 100vh;
+  gap: 0;
+  padding: 8px;
+  box-sizing: border-box;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  justify-content: space-between;
+}
+.dcall-surface--mini-hud .dcall-videos {
+  position: relative;
+  right: auto;
+  bottom: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  margin: 0 0 6px;
+  pointer-events: auto;
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+.dcall-surface--mini-hud .dcall-videos--grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: minmax(0, 1fr);
+  gap: 4px;
+}
+.dcall-surface--mini-hud .dcall-videos--pip {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.dcall-surface--mini-hud .dcall-videos--pip .dcall-video-tile:not(.dcall-video-tile--self),
+.dcall-surface--mini-hud .dcall-videos:not(.dcall-videos--pip) .dcall-video-tile {
+  flex: 1 1 0;
+  width: 100%;
+  height: 100%;
+  box-shadow: none;
+}
+.dcall-surface--mini-hud .dcall-videos .dcall-video {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  aspect-ratio: auto;
+}
+.dcall-surface--mini-hud .dcall-videos--pip .dcall-video-tile--self {
+  width: 72px;
+  height: auto;
+  right: 6px;
+  bottom: 6px;
+}
+.dcall-surface--mini-hud .dcall-videos--pip .dcall-video-tile--self .dcall-video {
+  aspect-ratio: 16 / 9;
+  height: auto;
+}
+.dcall-surface--mini-hud .dcall-bar {
+  position: static;
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  gap: 6px;
+  flex-direction: column;
+  align-items: stretch;
+}
+.dcall-surface--mini-hud .dcall-bar-info {
+  min-width: 0;
+  cursor: grab;
+  --wails-draggable: drag;
+  user-select: none;
+}
+.dcall-surface--mini-hud .dcall-bar-copy strong {
+  max-width: 230px;
+  font-size: 12px;
+}
+.dcall-surface--mini-hud .dcall-status,
+.dcall-surface--mini-hud .dcall-elapsed {
+  font-size: 11px;
+}
+.dcall-surface--mini-hud .dcall-bar-actions {
+  --wails-draggable: no-drag;
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+.dcall-surface--mini-hud .dcall-btn {
+  flex: 1 1 0;
+  min-height: 28px;
+  padding: 4px 6px;
+  font-size: 11px;
+  border-radius: 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.dcall-mini-hud .dcall-notice {
+  bottom: 10px;
+  max-width: calc(100vw - 16px);
+  padding: 6px 8px;
+  font-size: 11px;
+}
+
 .dcall-notice {
   position: fixed;
   left: 50%;
@@ -861,7 +1099,7 @@ body.dcall-active #supportChatView .chat-panel.support-chat-panel {
   .dcall-bar { left: 8px; right: 8px; bottom: 8px; max-width: none; gap: 8px; }
   .dcall-bar-info { min-width: 120px; flex-basis: 100%; }
   .dcall-bar-actions { flex: 1; }
-  .dcall-btn { min-height: 42px; flex: 1; }
+  .dcall-btn { min-height: 38px; flex: 1; }
   .dcall-videos { right: 8px; bottom: 132px; }
   .dcall-video { width: 108px; }
   .dcall-notice { bottom: 204px; }

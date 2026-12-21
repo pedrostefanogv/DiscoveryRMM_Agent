@@ -133,11 +133,16 @@ func (a uiWindowWails) Position() (int, int)        { return a.w.Position() }
 func (a uiWindowWails) Reload()                     { a.w.Reload() }
 func (a uiWindowWails) SetAlwaysOnTop(b bool)       { a.w.SetAlwaysOnTop(b) }
 func (a uiWindowWails) SetFrameless(frameless bool) { a.w.SetFrameless(frameless) }
+func (a uiWindowWails) SetMinSize(w, h int)         { a.w.SetMinSize(w, h) }
 func (a uiWindowWails) SetPosition(x, y int)        { a.w.SetPosition(x, y) }
+func (a uiWindowWails) SetResizable(b bool)         { a.w.SetResizable(b) }
 func (a uiWindowWails) SetSize(width, height int)   { a.w.SetSize(width, height) }
 func (a uiWindowWails) SetURL(s string)             { a.w.SetURL(s) }
 func (a uiWindowWails) Show()                       { a.w.Show() }
 func (a uiWindowWails) Size() (int, int)            { return a.w.Size() }
+func (a uiWindowWails) IsMaximised() bool           { return a.w.IsMaximised() }
+func (a uiWindowWails) Maximise()                   { a.w.Maximise() }
+func (a uiWindowWails) UnMaximise()                 { a.w.UnMaximise() }
 func (a uiWindowWails) UnMinimise()                 { a.w.UnMinimise() }
 
 func (a uiWindowWails) GetScreen() (*uiScreen, error) {

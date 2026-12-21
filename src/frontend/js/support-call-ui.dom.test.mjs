@@ -247,3 +247,93 @@ test("UI lease: janela secundária não instancia segundo SupportCallAgent enqua
     globalThis.DiscoverySupportCallAgent = previous.agent; globalThis.DiscoverySupportCallMedia = previous.media;
   }
 });
+
+test("UI dock PiP e Mini-HUD: acopla no chat sem cobrir composer, ativa PiP e alterna Mini-HUD sem disparo duplo", { skip: JSDOM ? false : "jsdom não instalado no workspace" }, async () => {
+  const dom = new JSDOM('<!doctype html><html><body><main id="supportChatView"><div id="scCallDock" hidden></div></main></body></html>', { url: "http://localhost/" });
+  const previous = { window: globalThis.window, document: globalThis.document, agent: globalThis.DiscoverySupportCallAgent, media: globalThis.DiscoverySupportCallMedia };
+  globalThis.window = dom.window; globalThis.document = dom.window.document;
+  globalThis.DiscoverySupportCallAgent = { create() { throw new Error("override"); } };
+  globalThis.DiscoverySupportCallMedia = { create() { throw new Error("override"); } };
+  const listeners = [];
+  const hudReports = [];
+  let hudEnterCalls = 0;
+  let hudExitCalls = 0;
+  let muteCalls = 0;
+  let hudEventCb = null;
+  const call = { status: "Active", participants: [{ id: "h", role: "Host", status: "Active", displayName: "Pedro Stéfano" }] };
+  let snapshot = { phase: "active", call, joined: true, me: { participantId: "e", generation: 1 }, peers: [{ connectionState: "connected" }], microphoneMuted: false, cameraEnabled: true, error: null };
+  const fakeLocalStream = { getVideoTracks: () => [{ kind: "video", readyState: "live" }] };
+  const fakeRemoteStream = { getVideoTracks: () => [{ kind: "video", readyState: "live", muted: false, onmute: null, onunmute: null, onended: null }] };
+  const controller = {
+    media: { getLocalStream: () => fakeLocalStream },
+    snapshot: () => snapshot,
+    subscribe(fn) { listeners.push(fn); return () => {}; },
+    async start() { return snapshot; },
+    toggleMicrophoneMute() { muteCalls += 1; snapshot = { ...snapshot, microphoneMuted: !snapshot.microphoneMuted }; listeners.forEach((fn) => fn(snapshot)); return snapshot; },
+    async dispose() {},
+  };
+  const bridge = {
+    SupportCallCurrent: async () => snapshot,
+    SupportCallSetActive: async (active, hasVideo) => { hudReports.push({ active, hasVideo }); },
+    SupportCallEnterMiniHUD: async () => { hudEnterCalls += 1; return true; },
+    SupportCallExitMiniHUD: async () => { hudExitCalls += 1; return true; },
+  };
+  let instance = null;
+  try {
+    instance = ui.init({
+      controller,
+      bridge,
+      eventSource: {
+        on(name, cb) {
+          if (name === "supportcall:hud-mode") hudEventCb = cb;
+          return () => {};
+        },
+      },
+    });
+    const doc = dom.window.document;
+    const dock = doc.getElementById("scCallDock");
+    const surface = doc.getElementById("dcallSurface");
+    const videos = doc.getElementById("dcallVideos");
+
+    assert.equal(dock.hidden, false, "dock deve aparecer quando aba de chat está visível");
+    assert.equal(surface.parentNode, dock, "surface deve estar acoplada em #scCallDock");
+    assert.equal(doc.body.classList.contains("dcall-active"), false, "não deve reservar padding-bottom quando acoplada");
+
+    instance.handleRemoteStream("h", fakeRemoteStream);
+    assert.equal(videos.classList.contains("dcall-videos--pip"), true, "1 remoto + local deve ativar modo PiP");
+    assert.equal(hudReports.some((r) => r.active === true && r.hasVideo === true), true);
+
+    // Entrar no Mini-HUD move a surface de volta para #dcallLayer e ativa body.dcall-mini-hud
+    doc.querySelector('[data-dcall-action="mini-hud"]').click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(hudEnterCalls, 1);
+    assert.equal(doc.body.classList.contains("dcall-mini-hud"), true);
+    assert.equal(surface.parentNode, doc.getElementById("dcallLayer"));
+
+    // Clique em mute no Mini-HUD não pode disparar duas vezes por bubbling!
+    doc.querySelector('[data-dcall-action="mute"]').click();
+    assert.equal(muteCalls, 1, "mute deve disparar apenas 1 vez dentro do Mini-HUD");
+    assert.equal(snapshot.microphoneMuted, true);
+
+    // Recolher/restaurar volta para #scCallDock
+    doc.querySelector('[data-dcall-action="restore-window"]').click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(hudExitCalls, 1);
+    assert.equal(doc.body.classList.contains("dcall-mini-hud"), false);
+    assert.equal(surface.parentNode, dock);
+
+    // Evento externo supportcall:hud-mode também alterna o modo corretamente.
+    assert.equal(typeof hudEventCb, "function");
+    hudEventCb({ data: { active: true, hasVideo: true } });
+    assert.equal(doc.body.classList.contains("dcall-mini-hud"), true);
+
+    instance.dispose();
+    assert.equal(doc.getElementById("dcallSurface"), null, "dispose deve remover surface mesmo se movida");
+    assert.equal(doc.body.classList.contains("dcall-mini-hud"), false);
+  } finally {
+    if (instance) instance.dispose();
+    dom.window.close();
+    globalThis.window = previous.window; globalThis.document = previous.document;
+    globalThis.DiscoverySupportCallAgent = previous.agent; globalThis.DiscoverySupportCallMedia = previous.media;
+  }
+});

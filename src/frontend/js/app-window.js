@@ -53,6 +53,16 @@
   }
 
   function hideToTray() {
+    var appBridge = window.go && window.go.app && window.go.app.App;
+    if (appBridge && typeof appBridge.SupportCallEnterMiniHUD === 'function') {
+      Promise.resolve(appBridge.SupportCallEnterMiniHUD()).then(function (entered) {
+        if (entered) return;
+        callWindow(windowMethod('Hide', 'hideWindow'), 'hideWindow');
+      }, function () {
+        callWindow(windowMethod('Hide', 'hideWindow'), 'hideWindow');
+      });
+      return;
+    }
     var fn = windowMethod('Hide', 'hideWindow');
     callWindow(fn, 'hideWindow');
   }

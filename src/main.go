@@ -81,6 +81,7 @@ func main() {
 		strings.TrimSpace(parseArgValue("-startup-source")),
 	)
 	startupWindowFrame, startupFrameless := resolveStartupWindowFrame()
+	appkg.SetMainWindowFramelessDefault(startupFrameless)
 	cleanupDeleteOnExit := hasStartupArg("--agent-delete-cleanup") || hasStartupArg("/agent-delete-cleanup") || hasStartupArg("-agent-delete-cleanup")
 
 	if cleanupDeleteOnExit {
@@ -344,6 +345,12 @@ func main() {
 				// ficaria vivo sem tray, sem janela e sem forma de sair.
 				go app.QuitApp()
 				return
+			}
+			if app.IsSupportCallActive() {
+				if app.SupportCallEnterMiniHUD() {
+					event.Cancel()
+					return
+				}
 			}
 			app.ClearMemoryCaches()
 			window.Hide()

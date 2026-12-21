@@ -129,25 +129,30 @@
     '      <button type="button" class="dcall-btn" data-dcall-action="decline">Recusar</button>',
     '    </div>',
     '  </section>',
-    '  <section class="dcall-bar" id="dcallBar" role="region" aria-label="Chamada de suporte" hidden>',
-    '    <div class="dcall-bar-info">',
-    '      <span class="dcall-dot" id="dcallDot" aria-hidden="true"></span>',
-    '      <div class="dcall-bar-copy">',
-    '        <strong id="dcallBarTitle">Chamada de suporte</strong>',
-    '        <div class="dcall-status-row">',
-    '          <span class="dcall-status" id="dcallBarStatus" role="status">Conectando…</span>',
-    '          <span class="dcall-elapsed" id="dcallBarElapsed" aria-live="off" hidden></span>',
+    '  <div class="dcall-surface" id="dcallSurface" hidden>',
+    '    <div class="dcall-videos" id="dcallVideos" aria-label="Vídeo dos participantes" hidden></div>',
+    '    <section class="dcall-bar" id="dcallBar" role="region" aria-label="Chamada de suporte" hidden>',
+    '      <div class="dcall-bar-info" data-dcall-drag="true">',
+    '        <span class="dcall-dot" id="dcallDot" aria-hidden="true"></span>',
+    '        <div class="dcall-bar-copy">',
+    '          <strong id="dcallBarTitle">Chamada de suporte</strong>',
+    '          <div class="dcall-status-row">',
+    '            <span class="dcall-status" id="dcallBarStatus" role="status">Conectando…</span>',
+    '            <span class="dcall-elapsed" id="dcallBarElapsed" aria-live="off" hidden></span>',
+    '          </div>',
     '        </div>',
     '      </div>',
-    '    </div>',
-    '    <div class="dcall-bar-actions">',
-    '      <button type="button" class="dcall-btn dcall-btn--primary" data-dcall-action="join" hidden>Entrar na chamada</button>',
-    '      <button type="button" class="dcall-btn" data-dcall-action="mute" aria-pressed="false">Silenciar mic</button>',
-    '      <button type="button" class="dcall-btn" data-dcall-action="camera" aria-pressed="false">Câmera</button>',
-    '      <button type="button" class="dcall-btn dcall-btn--danger" data-dcall-action="end" hidden>Encerrar</button>',
-    '    </div>',
-    '  </section>',
-    '  <div class="dcall-videos" id="dcallVideos" aria-label="Vídeo dos participantes" hidden></div>',
+    '      <div class="dcall-bar-actions">',
+    '        <button type="button" class="dcall-btn dcall-btn--primary" data-dcall-action="join" hidden>Entrar na chamada</button>',
+    '        <button type="button" class="dcall-btn" data-dcall-action="toggle-video" aria-pressed="true" hidden>Recolher vídeo</button>',
+    '        <button type="button" class="dcall-btn" data-dcall-action="mute" aria-pressed="false">Silenciar mic</button>',
+    '        <button type="button" class="dcall-btn" data-dcall-action="camera" aria-pressed="false">Câmera</button>',
+    '        <button type="button" class="dcall-btn" data-dcall-action="mini-hud" title="Minimizar chamada para um HUD flutuante próximo ao relógio" aria-label="Minimizar para Mini-HUD" hidden>Mini-HUD</button>',
+    '        <button type="button" class="dcall-btn" data-dcall-action="restore-window" title="Voltar para a janela do chat" aria-label="Voltar ao chat" hidden>Voltar</button>',
+    '        <button type="button" class="dcall-btn dcall-btn--danger" data-dcall-action="end" hidden>Encerrar</button>',
+    '      </div>',
+    '    </section>',
+    '  </div>',
     '  <div class="dcall-notice" id="dcallNotice" role="alert" hidden>',
     '    <span class="dcall-notice-text" id="dcallNoticeText"></span>',
     '    <div class="dcall-notice-actions" id="dcallNoticeActions" hidden></div>',
@@ -190,6 +195,7 @@
       document.body.appendChild(host.firstElementChild);
     }
     var layer = document.getElementById("dcallLayer");
+    var surface = document.getElementById("dcallSurface");
     var ring = document.getElementById("dcallRing");
     var ringTitle = document.getElementById("dcallRingTitle");
     var ringText = document.getElementById("dcallRingText");
@@ -204,22 +210,119 @@
     var noticeActions = document.getElementById("dcallNoticeActions");
     var audioHost = document.getElementById("dcallAudio");
     var btnJoin = layer.querySelector('[data-dcall-action="join"]');
+    var btnToggleVideo = layer.querySelector('[data-dcall-action="toggle-video"]');
     var btnMute = layer.querySelector('[data-dcall-action="mute"]');
     var btnCamera = layer.querySelector('[data-dcall-action="camera"]');
+    var btnMiniHud = layer.querySelector('[data-dcall-action="mini-hud"]');
+    var btnRestoreWin = layer.querySelector('[data-dcall-action="restore-window"]');
     var btnEnd = layer.querySelector('[data-dcall-action="end"]');
     var acceptBtn = layer.querySelector('[data-dcall-action="accept"]');
     var declineBtn = layer.querySelector('[data-dcall-action="decline"]');
 
     var remoteAudio = new Map();
-    var remoteVideo = new Map();
+    var remoteVideo = new Map(); // peerId -> { tile, video, label }
+    var localTile = null;
     var localVideo = null;
     var lastSnapshot = null;
     var lastShownErrorKey = "";
+    var lastReportedHudKey = "";
     var wasRinging = false;
+    var miniHudMode = false;
+    var videoCollapsed = false;
     var busy = false;
     var joinedAt = 0;
     var noticeTimer = null;
     var elapsedTimer = null;
+    var viewObserver = null;
+    var unsubHudMode = null;
+
+    function resolveParticipantName(snapshot, peerId) {
+      var call = snapshot && snapshot.call;
+      var list = call && Array.isArray(call.participants) ? call.participants : [];
+      for (var i = 0; i < list.length; i++) {
+        var p = list[i];
+        if (p && String(p.id) === String(peerId) && p.displayName) {
+          return String(p.displayName);
+        }
+      }
+      return supportName(snapshot);
+    }
+
+    function isChatViewVisible() {
+      var view = document.getElementById("supportChatView");
+      var dock = document.getElementById("scCallDock");
+      if (!view || !dock) return false;
+      if (view.hidden || (view.classList && view.classList.contains("hidden"))) return false;
+      return true;
+    }
+
+    function resumeVisibleVideos() {
+      remoteVideo.forEach(function (entry) {
+        if (entry && entry.video && !entry.tile.hidden) {
+          try { var p = entry.video.play(); if (p && p.catch) p.catch(function () {}); } catch (_) {}
+        }
+      });
+      if (localVideo && localTile && !localTile.hidden) {
+        try { var lp = localVideo.play(); if (lp && lp.catch) lp.catch(function () {}); } catch (_) {}
+      }
+    }
+
+    function syncSurfacePlacement() {
+      if (!surface) return;
+      var dock = document.getElementById("scCallDock");
+      var surfaceVisible = !bar.hidden;
+      var shouldDock = !miniHudMode && surfaceVisible && isChatViewVisible();
+      var targetParent = shouldDock && dock ? dock : layer;
+
+      if (targetParent && surface.parentNode !== targetParent) {
+        if (targetParent === layer) {
+          layer.insertBefore(surface, notice);
+        } else {
+          targetParent.appendChild(surface);
+        }
+        resumeVisibleVideos();
+      }
+      surface.hidden = !surfaceVisible;
+      surface.classList.toggle("dcall-surface--docked", shouldDock);
+      surface.classList.toggle("dcall-surface--mini-hud", miniHudMode);
+      if (dock) dock.hidden = !shouldDock;
+      if (document.body && document.body.classList) {
+        document.body.classList.toggle("dcall-active", surfaceVisible && !shouldDock && !miniHudMode);
+        document.body.classList.toggle("dcall-mini-hud", miniHudMode && surfaceVisible);
+      }
+    }
+
+    function reportHudState(joined, hasVisibleVideo) {
+      var key = (joined ? "1" : "0") + ":" + (hasVisibleVideo ? "1" : "0");
+      if (key === lastReportedHudKey) return;
+      lastReportedHudKey = key;
+      if (bridge && typeof bridge.SupportCallSetActive === "function") {
+        try { Promise.resolve(bridge.SupportCallSetActive(!!joined, !!hasVisibleVideo)).catch(function () {}); } catch (_) {}
+      }
+    }
+
+    function createVideoTile(isSelf, peerId, labelText) {
+      var tile = document.createElement("figure");
+      tile.className = "dcall-video-tile" + (isSelf ? " dcall-video-tile--self" : "");
+      var video = document.createElement("video");
+      video.autoplay = true;
+      video.playsInline = true;
+      video.muted = true;
+      video.className = "dcall-video" + (isSelf ? " dcall-video--self" : "");
+      if (isSelf) {
+        video.setAttribute("data-dcall-self", "true");
+        video.setAttribute("aria-label", "Pré-visualização da sua câmera");
+      } else {
+        video.setAttribute("data-dcall-peer", peerId);
+        video.setAttribute("aria-label", "Vídeo de " + labelText);
+      }
+      var label = document.createElement("figcaption");
+      label.className = "dcall-video-label";
+      label.textContent = labelText;
+      tile.appendChild(video);
+      tile.appendChild(label);
+      return { tile: tile, video: video, label: label };
+    }
 
     function hideNotice() {
       notice.hidden = true;
@@ -254,15 +357,37 @@
     }
 
     function syncVideos() {
-      var anyVisible = false;
-      remoteVideo.forEach(function (video) {
+      var remoteVisibleCount = 0;
+      var hasLocalVisible = false;
+      remoteVideo.forEach(function (entry, peerId) {
+        var video = entry.video;
         var stream = video.srcObject; var hasVideo = false;
         try { hasVideo = !!(stream && stream.getVideoTracks && stream.getVideoTracks().some(function (t) { return t.readyState !== "ended" && !t.muted; })); } catch (_) {}
+        entry.tile.hidden = !hasVideo;
         video.hidden = !hasVideo;
-        if (hasVideo) anyVisible = true;
+        if (hasVideo) {
+          entry.label.textContent = resolveParticipantName(lastSnapshot, peerId);
+          remoteVisibleCount += 1;
+        }
       });
-      if (localVideo && !localVideo.hidden) anyVisible = true;
-      videos.hidden = !anyVisible;
+      if (localTile && localVideo && !localTile.hidden) {
+        hasLocalVisible = true;
+      }
+      var totalVisible = remoteVisibleCount + (hasLocalVisible ? 1 : 0);
+      var anyVisible = totalVisible > 0;
+      var showVideos = anyVisible && (miniHudMode || !videoCollapsed);
+      videos.hidden = !showVideos;
+      videos.classList.toggle("dcall-videos--pip", remoteVisibleCount === 1 && hasLocalVisible);
+      videos.classList.toggle("dcall-videos--grid", remoteVisibleCount >= 2);
+      if (btnToggleVideo) {
+        btnToggleVideo.hidden = !anyVisible || miniHudMode || !lastSnapshot || !lastSnapshot.joined;
+        btnToggleVideo.setAttribute("aria-pressed", videoCollapsed ? "false" : "true");
+        btnToggleVideo.textContent = videoCollapsed ? "Mostrar vídeo" : "Recolher vídeo";
+      }
+      if (lastSnapshot) {
+        reportHudState(!!lastSnapshot.joined, anyVisible);
+      }
+      return anyVisible;
     }
 
     function syncLocalVideo(snapshot) {
@@ -277,22 +402,20 @@
         } catch (_) { hasLiveVideo = false; }
       }
       if (hasLiveVideo && localStream) {
-        if (!localVideo) {
-          localVideo = document.createElement("video");
-          localVideo.autoplay = true;
-          localVideo.playsInline = true;
-          localVideo.muted = true;
-          localVideo.className = "dcall-video dcall-video--self";
-          localVideo.setAttribute("data-dcall-self", "true");
-          localVideo.setAttribute("aria-label", "Pré-visualização da sua câmera");
-          videos.appendChild(localVideo);
+        if (!localTile || !localVideo) {
+          var created = createVideoTile(true, "__local__", "Você");
+          localTile = created.tile;
+          localVideo = created.video;
+          videos.appendChild(localTile);
         }
         if (localVideo.srcObject !== localStream) localVideo.srcObject = localStream;
+        localTile.hidden = false;
         localVideo.hidden = false;
         try { var lplay = localVideo.play(); if (lplay && lplay.catch) lplay.catch(function () {}); } catch (_) {}
-      } else if (localVideo) {
+      } else if (localTile && localVideo) {
         try { localVideo.pause(); } catch (_) {}
         localVideo.srcObject = null;
+        localTile.hidden = true;
         localVideo.hidden = true;
       }
       syncVideos();
@@ -351,7 +474,14 @@
     function handleRemoteStream(peerId, stream) {
       if (!stream) {
         var audio = remoteAudio.get(peerId); if (audio) { try { audio.pause(); } catch (_) {} audio.srcObject = null; audio.remove(); remoteAudio.delete(peerId); }
-        var video = remoteVideo.get(peerId); if (video) { unbindRemoteVideoTrackEvents(video.srcObject); try { video.pause(); } catch (_) {} video.srcObject = null; video.remove(); remoteVideo.delete(peerId); }
+        var entry = remoteVideo.get(peerId);
+        if (entry) {
+          unbindRemoteVideoTrackEvents(entry.video.srcObject);
+          try { entry.video.pause(); } catch (_) {}
+          entry.video.srcObject = null;
+          entry.tile.remove();
+          remoteVideo.delete(peerId);
+        }
         syncVideos();
         return;
       }
@@ -359,16 +489,20 @@
       if (!audio) { audio = document.createElement("audio"); audio.autoplay = true; audio.playsInline = true; audioHost.appendChild(audio); remoteAudio.set(peerId, audio); }
       audio.srcObject = stream;
       try { var playing = audio.play(); if (playing && playing.catch) playing.catch(handleAudioPlayError); } catch (err) { handleAudioPlayError(err); }
-      var video = remoteVideo.get(peerId);
-      if (!video) {
-        video = document.createElement("video"); video.autoplay = true; video.playsInline = true; video.muted = true;
-        video.className = "dcall-video"; video.setAttribute("data-dcall-peer", peerId);
-        videos.appendChild(video); remoteVideo.set(peerId, video);
+      var entry = remoteVideo.get(peerId);
+      if (!entry) {
+        entry = createVideoTile(false, peerId, resolveParticipantName(lastSnapshot, peerId));
+        if (localTile && localTile.parentNode === videos) {
+          videos.insertBefore(entry.tile, localTile);
+        } else {
+          videos.appendChild(entry.tile);
+        }
+        remoteVideo.set(peerId, entry);
       }
-      if (video.srcObject && video.srcObject !== stream) unbindRemoteVideoTrackEvents(video.srcObject);
-      video.srcObject = stream;
+      if (entry.video.srcObject && entry.video.srcObject !== stream) unbindRemoteVideoTrackEvents(entry.video.srcObject);
+      entry.video.srcObject = stream;
       bindRemoteVideoTrackEvents(stream);
-      try { var vplay = video.play(); if (vplay && vplay.catch) vplay.catch(function () {}); } catch (_) {}
+      try { var vplay = entry.video.play(); if (vplay && vplay.catch) vplay.catch(function () {}); } catch (_) {}
       syncVideos();
     }
 
@@ -398,8 +532,8 @@
 
       ring.hidden = !ringing;
       bar.hidden = !(snapshot.joined || joining || activeCall);
-      if (document.body && document.body.classList) {
-        document.body.classList.toggle("dcall-active", !bar.hidden);
+      if (!snapshot.joined) {
+        videoCollapsed = false;
       }
       if (ringing) {
         var name = supportName(snapshot);
@@ -414,7 +548,7 @@
 
       if (!bar.hidden) {
         var nm = supportName(snapshot);
-        barTitle.textContent = snapshot.joined ? "Chamada com " + nm : (joining ? "Entrando na chamada…" : "Chamada ativa com " + nm);
+        barTitle.textContent = snapshot.joined ? (miniHudMode ? nm : "Chamada com " + nm) : (joining ? "Entrando na chamada…" : "Chamada ativa com " + nm);
         var nextStatus = connectionLabel(snapshot);
         if (barStatus.textContent !== nextStatus) barStatus.textContent = nextStatus;
         updateElapsedText();
@@ -423,15 +557,32 @@
         btnJoin.disabled = busy;
         btnMute.disabled = busy || !snapshot.joined;
         btnCamera.disabled = busy || !snapshot.joined;
+        if (btnMiniHud) {
+          btnMiniHud.hidden = miniHudMode || !snapshot.joined || !(bridge && typeof bridge.SupportCallEnterMiniHUD === "function");
+          btnMiniHud.disabled = busy || !snapshot.joined;
+        }
+        if (btnRestoreWin) {
+          btnRestoreWin.hidden = !miniHudMode;
+          btnRestoreWin.disabled = busy;
+        }
         btnEnd.hidden = !snapshot.joined;
         btnEnd.disabled = busy || !snapshot.joined;
         btnMute.setAttribute("aria-pressed", snapshot.microphoneMuted ? "true" : "false");
-        btnMute.textContent = snapshot.microphoneMuted ? "Reativar mic" : "Silenciar mic";
+        btnMute.textContent = miniHudMode
+          ? (snapshot.microphoneMuted ? "Ativar" : "Mic")
+          : (snapshot.microphoneMuted ? "Reativar mic" : "Silenciar mic");
+        btnMute.setAttribute("aria-label", snapshot.microphoneMuted ? "Reativar microfone" : "Silenciar microfone");
         btnCamera.setAttribute("aria-pressed", snapshot.cameraEnabled ? "true" : "false");
-        btnCamera.textContent = snapshot.cameraEnabled ? "Desligar câmera" : "Câmera";
+        btnCamera.textContent = miniHudMode
+          ? (snapshot.cameraEnabled ? "Câm. off" : "Câm.")
+          : (snapshot.cameraEnabled ? "Desligar câmera" : "Câmera");
+        btnCamera.setAttribute("aria-label", snapshot.cameraEnabled ? "Desligar câmera" : "Ligar câmera");
+        btnEnd.textContent = miniHudMode ? "Sair" : "Encerrar";
+        btnEnd.setAttribute("aria-label", "Encerrar chamada");
       } else {
         updateElapsedText();
       }
+      syncSurfacePlacement();
       syncLocalVideo(snapshot);
       var err = snapshot.error;
       if (err && err.message) {
@@ -453,13 +604,56 @@
       pollIntervalMs: overrides.pollIntervalMs
     });
 
+    function handleHudModeEvent(ev) {
+      var data = ev && ev.data ? ev.data : ev;
+      if (data && typeof data.active === "boolean") {
+        miniHudMode = data.active;
+        renderState(lastSnapshot);
+      }
+    }
+    var hudEvents = overrides.eventSource || globalObject.wails;
+    if (hudEvents && typeof hudEvents.on === "function") {
+      try { unsubHudMode = hudEvents.on("supportcall:hud-mode", handleHudModeEvent); } catch (_) { unsubHudMode = null; }
+    }
+    if (typeof globalObject.MutationObserver === "function") {
+      var chatViewEl = document.getElementById("supportChatView");
+      if (chatViewEl) {
+        try {
+          viewObserver = new globalObject.MutationObserver(function () {
+            if (lastSnapshot) syncSurfacePlacement();
+          });
+          viewObserver.observe(chatViewEl, { attributes: true, attributeFilter: ["class", "hidden"] });
+        } catch (_) { viewObserver = null; }
+      }
+    }
+
     controller.subscribe(renderState);
-    layer.addEventListener("click", function (event) {
+    var handleActionClick = function (event) {
       var target = event.target && event.target.closest ? event.target.closest("[data-dcall-action]") : null;
       if (!target || target.disabled) return;
+      // Quando #dcallSurface está dentro de #dcallLayer, evita disparo duplo no bubbling.
+      if (event.currentTarget === layer && surface && surface.contains(target)) return;
       var action = target.getAttribute("data-dcall-action");
       if (action === "dismiss-notice") { hideNotice(); return; }
       if (action === "unblock-audio") { retryRemoteAudioPlayback(); return; }
+      if (action === "toggle-video") { videoCollapsed = !videoCollapsed; syncVideos(); return; }
+      if (action === "mini-hud") {
+        if (bridge && typeof bridge.SupportCallEnterMiniHUD === "function") {
+          Promise.resolve(bridge.SupportCallEnterMiniHUD()).then(function (ok) {
+            if (ok) { miniHudMode = true; renderState(lastSnapshot); }
+          }).catch(function () {});
+        }
+        return;
+      }
+      if (action === "restore-window") {
+        if (bridge && typeof bridge.SupportCallExitMiniHUD === "function") {
+          Promise.resolve(bridge.SupportCallExitMiniHUD()).then(function () {
+            miniHudMode = false;
+            renderState(lastSnapshot);
+          }).catch(function () {});
+        }
+        return;
+      }
       if (busy) return;
       var promise = null;
       if (action === "accept") { hideNotice(); setBusy(true); promise = controller.acceptCall(); }
@@ -470,7 +664,9 @@
       else if (action === "end") { setBusy(true); promise = controller.endCall(); }
       if (!promise) return;
       Promise.resolve(promise).catch(function () {}).then(function () { setBusy(false); renderState(controller.snapshot()); });
-    });
+    };
+    layer.addEventListener("click", handleActionClick);
+    if (surface) surface.addEventListener("click", handleActionClick);
 
     elapsedTimer = setInterval(function () { if (lastSnapshot && lastSnapshot.joined) updateElapsedText(); }, 1000);
     if (elapsedTimer && elapsedTimer.unref) elapsedTimer.unref();
@@ -492,15 +688,26 @@
       dispose: function () {
         if (elapsedTimer) clearInterval(elapsedTimer); elapsedTimer = null;
         if (noticeTimer) clearTimeout(noticeTimer); noticeTimer = null;
+        if (viewObserver) { try { viewObserver.disconnect(); } catch (_) {} viewObserver = null; }
+        if (typeof unsubHudMode === "function") { try { unsubHudMode(); } catch (_) {} unsubHudMode = null; }
+        if (surface) surface.removeEventListener("click", handleActionClick);
+        layer.removeEventListener("click", handleActionClick);
         if (useLease && typeof globalObject.removeEventListener === "function") {
           globalObject.removeEventListener("pagehide", releaseLeaseOnUnload);
           globalObject.removeEventListener("beforeunload", releaseLeaseOnUnload);
         }
         releaseLeaseOnUnload();
         remoteAudio.forEach(function (audio) { try { audio.pause(); } catch (_) {} audio.srcObject = null; audio.remove(); }); remoteAudio.clear();
-        remoteVideo.forEach(function (video) { unbindRemoteVideoTrackEvents(video.srcObject); try { video.pause(); } catch (_) {} video.srcObject = null; video.remove(); }); remoteVideo.clear();
-        if (localVideo) { try { localVideo.pause(); } catch (_) {} localVideo.srcObject = null; localVideo.remove(); localVideo = null; }
-        if (document.body && document.body.classList) document.body.classList.remove("dcall-active");
+        remoteVideo.forEach(function (entry) { unbindRemoteVideoTrackEvents(entry.video.srcObject); try { entry.video.pause(); } catch (_) {} entry.video.srcObject = null; entry.tile.remove(); }); remoteVideo.clear();
+        if (localTile && localVideo) { try { localVideo.pause(); } catch (_) {} localVideo.srcObject = null; localTile.remove(); localTile = null; localVideo = null; }
+        var dock = document.getElementById("scCallDock");
+        if (dock) dock.hidden = true;
+        if (surface && surface.parentNode) surface.parentNode.removeChild(surface);
+        if (document.body && document.body.classList) {
+          document.body.classList.remove("dcall-active");
+          document.body.classList.remove("dcall-mini-hud");
+        }
+        reportHudState(false, false);
         controller.dispose();
         if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
         if (globalObject.__discoverySupportCallUi === instance) globalObject.__discoverySupportCallUi = null;

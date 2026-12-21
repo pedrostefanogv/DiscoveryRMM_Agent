@@ -43,6 +43,11 @@ func (a *App) ShowMainWindow() {
 	if win == nil {
 		return
 	}
+	// Se a janela estava em Mini-HUD flutuante durante uma chamada, sair do HUD
+	// devolve a geometria normal antes de trazer à frente.
+	if a.IsSupportCallMiniHUDActive() {
+		a.SupportCallExitMiniHUD()
+	}
 	// raiseWindowToFront faz o mesmo "truque" de topmost que existia aqui e
 	// acrescenta o que faltava: restauração explícita, força bruta de primeiro
 	// plano no Windows (foreground lock) e piscar da barra de tarefas quando o
@@ -120,6 +125,10 @@ func (a *App) HideMainWindow() {
 //wails:ignore
 func (a *App) MinimiseMainWindow() {
 	if a.mainWindow == nil {
+		return
+	}
+	if a.IsSupportCallActive() {
+		a.SupportCallEnterMiniHUD()
 		return
 	}
 	a.mainWindow.Minimise()

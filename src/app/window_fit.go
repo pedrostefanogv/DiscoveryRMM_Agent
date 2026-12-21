@@ -38,9 +38,9 @@ func (a *App) FitWindowToWorkArea() {
 	if a.mainWindow == nil {
 		return
 	}
-	// Durante o overlay de captura a janela cobre TODO o desktop virtual (além
-	// da WorkArea) de propósito: o clamp a reduziria e quebraria a seleção.
-	if a.screenshotOverlayActive.Load() {
+	// Durante o overlay de captura ou o Mini-HUD flutuante da chamada a janela
+	// usa bounds específicos: o clamp normal a redimensionaria de volta.
+	if a.screenshotOverlayActive.Load() || a.supportCallMiniHUDActive.Load() {
 		return
 	}
 	screen, err := a.mainWindow.GetScreen()
