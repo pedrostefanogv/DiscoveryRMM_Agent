@@ -197,7 +197,7 @@ func (a *App) showSupportChatInviteNotification(invite supportchat.Invite, inten
 		cancel()
 	}
 
-	resultCh, cancel, ok := startSupportChatInviteNotification(a.supportChatContext(), invite, a.reportSupportChatInviteDecision)
+	resultCh, cancel, ok := startSupportChatInviteNotification(a.supportChatBaseContext(), invite, a.reportSupportChatInviteDecision)
 	if !ok {
 		return false
 	}
@@ -375,7 +375,7 @@ func (a *App) runSupportChatInviteNotificationDecision(invite supportchat.Invite
 			select {
 			case <-guardDone:
 				return
-			case <-a.supportChatContext().Done():
+			case <-a.supportChatBaseContext().Done():
 				return
 			case <-ticker.C:
 			}
@@ -400,7 +400,7 @@ func (a *App) runSupportChatInviteNotificationDecision(invite supportchat.Invite
 	defer guardOnce.Do(func() { close(guardDone) })
 
 	select {
-	case <-a.supportChatContext().Done():
+	case <-a.supportChatBaseContext().Done():
 		a.forgetSupportChatInviteNotification(sessionID)
 		a.closeSupportChatInviteNotification(sessionID)
 		return
@@ -885,7 +885,7 @@ func (a *App) retrySupportChatInviteDenial(sessionID, reason string) error {
 			break
 		}
 		select {
-		case <-a.supportChatContext().Done():
+		case <-a.supportChatBaseContext().Done():
 			return lastErr
 		case <-time.After(supportChatInviteDenyBackoff(attempt - 1)):
 		}

@@ -30,6 +30,138 @@
        DEPOIS de styles.css de proposito: vence empates de especificidade
        com as parciais de responsivo (que trazem .debug-panel). -->
   <link rel="stylesheet" href="styles/debug-sensors.css" />
+  <style>
+    .portal-auth-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      margin-bottom: 10px;
+      border-radius: 12px;
+      border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+      background: var(--card-bg, rgba(15, 23, 42, 0.04));
+    }
+    .portal-auth-user {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1 1 220px;
+    }
+    .portal-auth-avatar {
+      width: 30px;
+      height: 30px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 700;
+      flex: 0 0 auto;
+      background: color-mix(in srgb, var(--accent, #2563eb) 16%, transparent);
+      color: var(--accent, #2563eb);
+    }
+    .portal-auth-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .portal-auth-name-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .portal-auth-name {
+      font-size: 13px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 240px;
+    }
+    .portal-auth-email {
+      font-size: 11px;
+      opacity: 0.78;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 300px;
+    }
+    .portal-auth-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+    .portal-auth-badge--sso {
+      background: color-mix(in srgb, #16a34a 16%, transparent);
+      color: #15803d;
+    }
+    .portal-auth-badge--ad {
+      background: color-mix(in srgb, #0284c7 16%, transparent);
+      color: #0369a1;
+    }
+    .portal-auth-badge--machine {
+      background: color-mix(in srgb, #64748b 16%, transparent);
+      color: var(--text-muted, #64748b);
+    }
+    .portal-auth-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .portal-auth-provider-select {
+      font-size: 12px;
+      padding: 5px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border, rgba(148, 163, 184, 0.35));
+      background: var(--surface, transparent);
+      color: inherit;
+    }
+    .portal-auth-gate {
+      padding: 20px 18px;
+      margin-bottom: 12px;
+      border-radius: 12px;
+      border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 35%, transparent);
+      background: color-mix(in srgb, var(--accent, #2563eb) 7%, transparent);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      align-items: flex-start;
+    }
+    .portal-auth-gate-title {
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .portal-auth-gate-desc {
+      font-size: 12px;
+      opacity: 0.86;
+    }
+    .ticket-origin-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+    }
+    .ticket-origin-badge--mine {
+      background: color-mix(in srgb, #2563eb 14%, transparent);
+      color: #2563eb;
+    }
+    .ticket-origin-badge--machine {
+      background: color-mix(in srgb, #64748b 14%, transparent);
+      color: var(--text-muted, #64748b);
+    }
+  </style>
 </head>
 
 <body>

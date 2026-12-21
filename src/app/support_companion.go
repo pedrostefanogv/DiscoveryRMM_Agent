@@ -68,7 +68,22 @@ func (a *App) supportCompanionCall(method string, payload map[string]any, timeou
 	ctx, cancel := context.WithTimeout(base, timeout)
 	defer cancel()
 
-	resp, err := a.ipcClient.Request(ctx, method, payload)
+	sentPayload := payload
+	if strings.HasPrefix(method, "support:") && a.PortalAuthSvc != nil {
+		if auth := a.supportCallAuth(); strings.TrimSpace(auth.ClientUserAccessToken) != "" {
+			cloned := make(map[string]any, len(payload)+2)
+			for k, v := range payload {
+				cloned[k] = v
+			}
+			cloned["clientUserAccessToken"] = auth.ClientUserAccessToken
+			if strings.TrimSpace(auth.ClientUserID) != "" {
+				cloned["clientUserId"] = auth.ClientUserID
+			}
+			sentPayload = cloned
+		}
+	}
+
+	resp, err := a.ipcClient.Request(ctx, method, sentPayload)
 	if err != nil {
 		// Serviço antigo (sem o RPC): usa o caminho local. Online ainda
 		// funciona via HTTP direto; evita quebrar na janela de update.

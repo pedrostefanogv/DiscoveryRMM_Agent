@@ -246,6 +246,7 @@ func main() {
 				"--js-flags=--max-old-space-size=256",
 				"--disable-background-networking",
 			},
+			EnabledFeatures:  []string{"msSingleSignOnOSForPrimaryAccountIsEnabled"},
 			DisabledFeatures: []string{"msEdgeSidebarV2", "msEdgeAutofill"},
 			// ── WebView2 User Data Folder fixo ──
 			// Sem isso, o Wails usa %APPDATA%\discovery-agent.exe\EBWebView.
@@ -404,6 +405,10 @@ func main() {
 	} else if err := app.EnsureMainWindow(); err != nil {
 		log.Fatalf("[startup] falha ao criar janela principal: %v", err)
 	}
+
+	portalCtx, portalCancel := context.WithCancel(context.Background())
+	defer portalCancel()
+	app.StartPortalAuthLifecycle(portalCtx)
 
 	if err := appInstance.Run(); err != nil {
 		log.Fatal(err)

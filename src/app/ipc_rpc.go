@@ -91,9 +91,9 @@ func (a *App) handleIPCRequest(ctx context.Context, payload map[string]any) map[
 	case "chat:answer_a2ui_action":
 		return a.ipcRPCChatAnswerA2uiAction(payload)
 	case "supportchat:refresh":
-		return a.ipcRPCSupportChatRefresh(false)
+		return a.ipcRPCSupportChatRefreshWithPayload(payload, false)
 	case "supportchat:refresh_keeping_invite":
-		return a.ipcRPCSupportChatRefresh(true)
+		return a.ipcRPCSupportChatRefreshWithPayload(payload, true)
 	case "supportchat:send":
 		return a.ipcRPCSupportChatSend(payload)
 	case "supportchat:typing":
@@ -106,10 +106,12 @@ func (a *App) handleIPCRequest(ctx context.Context, payload map[string]any) map[
 		return a.ipcRPCSupportChatEnd(payload)
 	case "supportchat:respond_invite":
 		return a.ipcRPCSupportChatRespondInvite(payload)
+	case "supportchat:reset":
+		return a.ipcRPCSupportChatReset()
 	case "supportchat:active_session":
-		return a.ipcRPCSupportChatActiveSession()
+		return a.ipcRPCSupportChatActiveSessionWithPayload(payload)
 	case "supportchat:policy":
-		return a.ipcRPCSupportChatPolicy()
+		return a.ipcRPCSupportChatPolicyWithPayload(payload)
 	case "supportcall:request":
 		return a.ipcRPCSupportCallRequest(ctx, payload)
 	case "store:catalog":
@@ -160,7 +162,7 @@ func (a *App) handleIPCRequest(ctx context.Context, payload map[string]any) map[
 	case "support:agent_info_json":
 		return a.ipcRPCSupportAgentInfoJSON()
 	case "support:tickets":
-		return a.ipcRPCSupportTicketList()
+		return a.ipcRPCSupportTicketListWithPayload(payload)
 	case "support:ticket":
 		return a.ipcRPCSupportTicket(payload)
 	case "support:ticket_fields":
@@ -170,13 +172,13 @@ func (a *App) handleIPCRequest(ctx context.Context, payload map[string]any) map[
 	case "support:comments":
 		return a.ipcRPCSupportComments(payload)
 	case "support:options":
-		return a.ipcRPCSupportOptions()
+		return a.ipcRPCSupportOptionsWithPayload(payload)
 	case "support:department_fields":
 		return a.ipcRPCSupportDepartmentFields(payload)
 	case "support:department_form_schema":
 		return a.ipcRPCSupportDepartmentFormSchema(payload)
 	case "support:workflow_states":
-		return a.ipcRPCSupportWorkflowStates()
+		return a.ipcRPCSupportWorkflowStatesWithPayload(payload)
 	case "support:templates":
 		return a.ipcRPCSupportTemplates()
 	case "support:create":
@@ -243,6 +245,18 @@ func (a *App) handleIPCRequest(ctx context.Context, payload map[string]any) map[
 		return a.ipcRPCFilesList(ctx)
 	case "files:download_url":
 		return a.ipcRPCFilesDownloadURL(ctx, payload)
+	case "portal:getPolicy":
+		return a.ipcRPCPortalGetPolicy(ctx)
+	case "portal:ssoStart":
+		return a.ipcRPCPortalSSOStart(payload)
+	case "portal:ssoExchange":
+		return a.ipcRPCPortalSSOExchange(payload)
+	case "portal:ssoRefresh":
+		return a.ipcRPCPortalSSORefresh(payload)
+	case "portal:ssoLogout":
+		return a.ipcRPCPortalSSOLogout(payload)
+	case "portal:adAssert":
+		return a.ipcRPCPortalADAssert(ctx, payload)
 	default:
 		return map[string]any{"ok": false, "error": "método desconhecido: " + method}
 	}

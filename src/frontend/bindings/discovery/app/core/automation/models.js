@@ -350,8 +350,8 @@ export class SensorEngineStatus {
         }
         if (!("inFlight" in $$source)) {
             /**
-             * InFlight é quantas coletas estão em voo; MaxConcurrency é o teto do
-             * semáforo (sensorMaxConcurrency).
+             * InFlight é quantas coletas estão em voo; MaxConcurrency é o teto somado
+             * dos semáforos (Fast + Slow).
              * @member
              * @type {number}
              */
@@ -370,6 +370,41 @@ export class SensorEngineStatus {
              * @type {number}
              */
             this["pendingSamples"] = 0;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | null | undefined}
+             */
+            this["oldestPendingAt"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | null | undefined}
+             */
+            this["lastFlushAt"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | null | undefined}
+             */
+            this["flushBackoffUntil"] = undefined;
+        }
+        if (!("flushBackoffActive" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["flushBackoffActive"] = false;
+        }
+        if (!("prunedSamplesTotal" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["prunedSamplesTotal"] = 0;
         }
         if (!("scheduleTickSeconds" in $$source)) {
             /**
@@ -850,6 +885,115 @@ export class SensorMeasure {
         }
         if (/** @type {any} */(false)) {
             /**
+             * HttpProbe: verificação opcional de conteúdo no corpo
+             * @member
+             * @type {boolean | null | undefined}
+             */
+            this["bodyMatched"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * WindowsUpdateStatus
+             * @member
+             * @type {number | null | undefined}
+             */
+            this["pendingUpdatesCount"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | null | undefined}
+             */
+            this["criticalUpdatesCount"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | null | undefined}
+             */
+            this["securityUpdatesCount"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {boolean | null | undefined}
+             */
+            this["rebootRequired"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * ScheduledTaskStatus
+             * @member
+             * @type {string | null | undefined}
+             */
+            this["scheduledTaskState"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | null | undefined}
+             */
+            this["scheduledTaskLastResult"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | null | undefined}
+             */
+            this["scheduledTaskLastRunAt"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | null | undefined}
+             */
+            this["scheduledTaskMissedRuns"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | null | undefined}
+             */
+            this["scheduledTaskAgeMinutes"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * FileAge / FolderSize
+             * @member
+             * @type {boolean | null | undefined}
+             */
+            this["fileExists"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | null | undefined}
+             */
+            this["fileAgeMinutes"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | null | undefined}
+             */
+            this["fileSizeBytes"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | null | undefined}
+             */
+            this["fileCount"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | null | undefined}
+             */
+            this["folderSizeBytes"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
              * Script
              * @member
              * @type {number | null | undefined}
@@ -1037,6 +1181,10 @@ export const SensorType = {
      * Só se aplica a controlador de domínio; fora dele a coleta volta vazia.
      */
     SensorTypeADConsistency: "ADConsistency",
+    SensorTypeWindowsUpdateStatus: "WindowsUpdateStatus",
+    SensorTypeScheduledTaskStatus: "ScheduledTaskStatus",
+    SensorTypeFileAge: "FileAge",
+    SensorTypeFolderSize: "FolderSize",
 };
 
 // Private type creation functions

@@ -377,7 +377,7 @@ func (a *App) waitSupportChatWindowPaints() bool {
 			return false
 		}
 		select {
-		case <-a.supportChatContext().Done():
+		case <-a.supportChatBaseContext().Done():
 			return false
 		case <-time.After(supportChatReusePoll):
 		}
@@ -1057,7 +1057,7 @@ func (a *App) scheduleSupportChatOpenAfterLazyLoad() {
 		deadline := time.Now().Add(supportChatLazyOpenWait)
 		for {
 			select {
-			case <-a.supportChatContext().Done():
+			case <-a.supportChatBaseContext().Done():
 				return
 			case <-time.After(supportChatLazyOpenPoll):
 			}
@@ -1106,7 +1106,7 @@ func (a *App) ensureSupportChatWindowContent(win uiWindow) {
 	deadline := time.Now().Add(supportChatContentDeadline)
 	for time.Now().Before(deadline) {
 		select {
-		case <-a.supportChatContext().Done():
+		case <-a.supportChatBaseContext().Done():
 			return
 		case <-time.After(400 * time.Millisecond):
 		}
@@ -1132,7 +1132,7 @@ func (a *App) ensureSupportChatWindowContent(win uiWindow) {
 	// Última tentativa: re-navega para a página do chat (relógio do Wails pode
 	// ter ficado com a URL anterior).
 	select {
-	case <-a.supportChatContext().Done():
+	case <-a.supportChatBaseContext().Done():
 		return
 	case <-time.After(4 * time.Second):
 	}
@@ -1234,11 +1234,24 @@ func (a *App) closeSupportChatWindow() {
 	a.Logs.Append("[supportchat] janela do chat fechada")
 }
 
-func (a *App) supportChatContext() context.Context {
-	if a.ctx != nil {
+func (a *App) supportChatBaseContext() context.Context {
+	if a != nil && a.ctx != nil {
 		return a.ctx
 	}
 	return context.Background()
+}
+
+func (a *App) supportChatContext() context.Context {
+	ctx := a.supportChatBaseContext()
+	if a != nil && a.ipcClient == nil && a.PortalAuthSvc != nil {
+		if auth := a.supportCallAuth(); strings.TrimSpace(auth.ClientUserAccessToken) != "" {
+			ctx = supportchat.WithClientUserToken(ctx, auth.ClientUserAccessToken)
+			if strings.TrimSpace(auth.ClientUserID) != "" {
+				ctx = supportchat.WithClientUserID(ctx, auth.ClientUserID)
+			}
+		}
+	}
+	return ctx
 }
 
 // ── Bindings expostos à janela do chat ──────────────────────────────────────
@@ -1268,7 +1281,7 @@ func (a *App) resumeSupportChatIfActive(delay time.Duration) {
 	if delay > 0 {
 		select {
 		case <-time.After(delay):
-		case <-a.supportChatContext().Done():
+		case <-a.supportChatBaseContext().Done():
 			return
 		}
 	}
@@ -1279,7 +1292,11 @@ func (a *App) resumeSupportChatIfActive(delay time.Duration) {
 	// aguardava um convite (waiting). Conversa ATIVA nunca é fechada por aqui.
 	previous := svc.State()
 
-	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)
+	baseCtx := a.supportChatContext()
+	if a.RuntimeFlags.ServiceMode {
+		baseCtx = supportchat.WithMachineBackground(baseCtx)
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, supportChatCallWait)
 	defer cancel()
 
 	// Convite "waiting" NUNCA usa Refresh destrutivo aqui: uma falha transitória
@@ -1289,7 +1306,16 @@ func (a *App) resumeSupportChatIfActive(delay time.Duration) {
 		if a.supportChatWindowOpen() {
 			return
 		}
-		activeID, hasSession, err := svc.ActiveSessionID(ctx)
+		var (
+			activeID   string
+			hasSession bool
+			err        error
+		)
+		if a.ipcClient != nil {
+			activeID, hasSession, err = a.supportChatActiveSessionViaIPC()
+		} else {
+			activeID, hasSession, err = svc.ActiveSessionID(ctx)
+		}
 		if err != nil {
 			a.Logs.Append("[supportchat] retomada de convite: servidor indisponível — " + err.Error())
 			return
@@ -1329,7 +1355,15 @@ func (a *App) resumeSupportChatIfActive(delay time.Duration) {
 		// traz a sessão atual e a janela abre para ela.
 	}
 
-	state, err := svc.Refresh(ctx)
+	var (
+		state supportchat.State
+		err   error
+	)
+	if a.ipcClient != nil {
+		state, err = a.supportChatRefreshViaIPC(false)
+	} else {
+		state, err = svc.Refresh(ctx)
+	}
 	if err != nil {
 		a.Logs.Append("[supportchat] retomada no startup: servidor indisponível — " + err.Error())
 		return
@@ -1418,7 +1452,7 @@ func (a *App) runSupportChatReconcileLoop() {
 
 	for {
 		select {
-		case <-a.supportChatContext().Done():
+		case <-a.supportChatBaseContext().Done():
 			return
 		case <-ticker.C:
 			a.reconcileSupportChat()
@@ -1927,7 +1961,7 @@ func (a *App) verifySupportChatInviteWindow(sessionID string) {
 			wait = remaining
 		}
 		select {
-		case <-a.supportChatContext().Done():
+		case <-a.supportChatBaseContext().Done():
 			return
 		case <-time.After(wait):
 		}
@@ -2024,6 +2058,22 @@ func (a *App) SupportChatRespondInvite(accepted bool, reason string) error {
 	// sessão como respondida para uma reentrega/evento atrasado NÃO reabrir o
 	// pedido de confirmação enquanto a resposta está em voo.
 	a.markSupportChatInviteNotificationAnswered(sessionID)
+
+	if a.ipcClient != nil {
+		if err := a.supportChatRespondInviteViaIPC(sessionID, accepted, reason); err != nil {
+			return err
+		}
+		a.applySupportChatWindowMode(supportchat.StatusNone)
+		if accepted {
+			svc.MarkActive(sessionID)
+			a.markSupportChatOpenStep(sessionID, "estado")
+			_, err := a.supportChatRefreshViaIPC(false)
+			return err
+		}
+		svc.ClearState()
+		a.closeSupportChatWindow()
+		return nil
+	}
 
 	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)
 	defer cancel()

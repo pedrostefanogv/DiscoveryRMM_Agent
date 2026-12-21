@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -183,7 +184,7 @@ func (a *App) GetTicketAttachments(ticketID string) ([]appsupport.TicketAttachme
 	}
 	return supportReadOrLocal(a, "support:ticket_attachments_all", map[string]any{"ticketId": ticketID},
 		func() ([]appsupport.TicketAttachment, error) {
-			return a.SupportSvc.GetTicketAttachments(ticketID)
+			return a.SupportSvc.GetTicketAttachmentsWithAuth(ticketID, a.supportCallAuth())
 		})
 }
 
@@ -256,7 +257,7 @@ func (a *App) SaveTicketAttachment(ticketID, attachmentID, fileName string) (str
 			if pathErr != nil {
 				return attachmentSaveResult{}, pathErr
 			}
-			if downloadErr := a.SupportSvc.DownloadTicketAttachmentToFile(ticketID, attachmentID, target); downloadErr != nil {
+			if downloadErr := a.SupportSvc.DownloadTicketAttachmentToFileWithAuth(ticketID, attachmentID, target, a.supportCallAuth()); downloadErr != nil {
 				return attachmentSaveResult{}, downloadErr
 			}
 			return attachmentSaveResult{Path: target}, nil
@@ -283,7 +284,7 @@ func (a *App) SaveTicketAttachmentAs(ticketID, attachmentID, fileName, destPath 
 			if pathErr != nil {
 				return attachmentSaveResult{}, pathErr
 			}
-			if downloadErr := a.SupportSvc.DownloadTicketAttachmentToFile(ticketID, attachmentID, target); downloadErr != nil {
+			if downloadErr := a.SupportSvc.DownloadTicketAttachmentToFileWithAuth(ticketID, attachmentID, target, a.supportCallAuth()); downloadErr != nil {
 				return attachmentSaveResult{}, downloadErr
 			}
 			return attachmentSaveResult{Path: target}, nil
@@ -311,7 +312,7 @@ func (a *App) SaveTicketCommentAttachment(ticketID, commentID, attachmentID, fil
 			if pathErr != nil {
 				return attachmentSaveResult{}, pathErr
 			}
-			if downloadErr := a.SupportSvc.DownloadTicketCommentAttachmentToFile(ticketID, commentID, attachmentID, target); downloadErr != nil {
+			if downloadErr := a.SupportSvc.DownloadTicketCommentAttachmentToFileWithAuth(ticketID, commentID, attachmentID, target, a.supportCallAuth()); downloadErr != nil {
 				return attachmentSaveResult{}, downloadErr
 			}
 			return attachmentSaveResult{Path: target}, nil
@@ -339,7 +340,7 @@ func (a *App) SaveTicketCommentAttachmentAs(ticketID, commentID, attachmentID, f
 			if pathErr != nil {
 				return attachmentSaveResult{}, pathErr
 			}
-			if downloadErr := a.SupportSvc.DownloadTicketCommentAttachmentToFile(ticketID, commentID, attachmentID, target); downloadErr != nil {
+			if downloadErr := a.SupportSvc.DownloadTicketCommentAttachmentToFileWithAuth(ticketID, commentID, attachmentID, target, a.supportCallAuth()); downloadErr != nil {
 				return attachmentSaveResult{}, downloadErr
 			}
 			return attachmentSaveResult{Path: target}, nil
@@ -369,6 +370,25 @@ func (a *App) supportChatAttachmentData(attachmentID string) ([]byte, error) {
 	attachmentID = strings.TrimSpace(attachmentID)
 	if attachmentID == "" {
 		return nil, errSupportChatInvalidAttachment
+	}
+
+	if a.ipcClient != nil {
+		resp, err := a.ipcCallError("supportchat:download", map[string]any{
+			"attachmentId": attachmentID,
+		}, supportChatCallWait)
+		if err != nil {
+			return nil, err
+		}
+		dataMap, _ := resp["data"].(map[string]any)
+		b64, _ := dataMap["base64"].(string)
+		data, decErr := base64.StdEncoding.DecodeString(b64)
+		if decErr != nil {
+			return nil, fmt.Errorf("resposta inválida do serviço ao baixar anexo: %w", decErr)
+		}
+		if len(data) == 0 {
+			return nil, fmt.Errorf("anexo vazio")
+		}
+		return data, nil
 	}
 
 	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)

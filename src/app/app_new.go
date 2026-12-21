@@ -82,6 +82,7 @@ func NewApp(opts AppStartupOptions) *App {
 	a.initInventoryWiring(wingetClient, chocolateyClient, inventoryProvider)
 	a.initSelfUpdater()
 	a.initSupportAndDebug(reg, opts)
+	a.initPortalAuth(opts)
 
 	return a
 }

@@ -3,7 +3,11 @@ package supportchat
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,10 +56,11 @@ type Deps struct {
 type Service struct {
 	deps Deps
 
-	mu            sync.Mutex
-	state         State
-	seenClientIDs map[string]time.Time
-	seenOrder     []string
+	mu              sync.Mutex
+	state           State
+	activeUserScope string
+	seenClientIDs   map[string]time.Time
+	seenOrder       []string
 
 	// waitingSince/activeSince alimentam o RESUMO de sessão no log (uma linha
 	// por sessão em vez de só as transições). waitingSince = quando o convite
@@ -471,10 +476,7 @@ func (s *Service) reconcilePendingMessages(sessionID string, afterSequence int64
 		return
 	}
 
-	base := ctxFn()
-	if base == nil {
-		base = context.Background()
-	}
+	base := WithMachineBackground(ctxFn())
 	ctx, cancel := context.WithTimeout(base, requestTimeout)
 	defer cancel()
 
@@ -505,10 +507,7 @@ func (s *Service) enrichAttachmentsFromREST(sessionID string) {
 		return
 	}
 
-	base := ctxFn()
-	if base == nil {
-		base = context.Background()
-	}
+	base := WithMachineBackground(ctxFn())
 	ctx, cancel := context.WithTimeout(base, requestTimeout)
 	defer cancel()
 
@@ -631,6 +630,126 @@ func (s *Service) currentConfig() DebugConfig {
 	return s.deps.GetDebugConfig()
 }
 
+type clientUserTokenContextKey struct{}
+type clientUserIDContextKey struct{}
+type machineBackgroundContextKey struct{}
+
+// WithClientUserToken anexa o accessToken do usuário final ao context apenas
+// em memória para a chamada corrente (nunca persistido no serviço).
+func WithClientUserToken(ctx context.Context, token string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, clientUserTokenContextKey{}, tok)
+}
+
+// ClientUserTokenFromContext extrai o token efêmero de usuário final do context.
+func ClientUserTokenFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	tok, _ := ctx.Value(clientUserTokenContextKey{}).(string)
+	return strings.TrimSpace(tok)
+}
+
+// WithClientUserID anexa o identificador do usuário final autenticado ao context.
+func WithClientUserID(ctx context.Context, clientUserID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	uid := strings.TrimSpace(clientUserID)
+	if uid == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, clientUserIDContextKey{}, uid)
+}
+
+// ClientUserIDFromContext extrai o clientUserId do context.
+func ClientUserIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	uid, _ := ctx.Value(clientUserIDContextKey{}).(string)
+	return strings.TrimSpace(uid)
+}
+
+// WithMachineBackground marca o context como reconciliação em segundo plano do
+// serviço SYSTEM (sem identidade de usuário final anexada), evitando que uma
+// reconexão NATS do serviço limpe a conversa do usuário ativo.
+func WithMachineBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, machineBackgroundContextKey{}, true)
+}
+
+func isMachineBackgroundContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(machineBackgroundContextKey{}).(bool)
+	return v
+}
+
+func extractJWTSubjectUnverified(tok string) string {
+	parts := strings.Split(strings.TrimSpace(tok), ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Sub string `json:"sub"`
+	}
+	if json.Unmarshal(raw, &claims) != nil {
+		return ""
+	}
+	return strings.TrimSpace(claims.Sub)
+}
+
+func resolveClientUserScope(ctx context.Context) string {
+	if uid := ClientUserIDFromContext(ctx); uid != "" {
+		return "u:" + strings.ToLower(uid)
+	}
+	if tok := ClientUserTokenFromContext(ctx); tok != "" {
+		if sub := extractJWTSubjectUnverified(tok); sub != "" {
+			return "u:" + strings.ToLower(sub)
+		}
+		sum := sha256.Sum256([]byte(tok))
+		return "tok:" + hex.EncodeToString(sum[:16])
+	}
+	return ""
+}
+
+type apiHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *apiHTTPError) Error() string {
+	return e.Message
+}
+
+func isAuthFailureError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *apiHTTPError
+	if errors.As(err, &httpErr) {
+		if httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "end_user_auth_required") || strings.Contains(msg, "cross_tenant_user_mismatch")
+}
+
 func (s *Service) doJSON(ctx context.Context, method, path string, body any, out any) error {
 	cfg := s.currentConfig()
 	if strings.TrimSpace(cfg.ApiServer) == "" || strings.TrimSpace(cfg.AuthToken) == "" {
@@ -656,6 +775,9 @@ func (s *Service) doJSON(ctx context.Context, method, path string, body any, out
 	if err := setAgentAuthHeaders(req, cfg); err != nil {
 		return err
 	}
+	if uTok := ClientUserTokenFromContext(ctx); uTok != "" {
+		req.Header.Set("X-Client-User-Token", "Bearer "+uTok)
+	}
 
 	client := tlsutil.NewHTTPClient(requestTimeout)
 	resp, err := client.Do(req)
@@ -666,7 +788,10 @@ func (s *Service) doJSON(ctx context.Context, method, path string, body any, out
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("%s", apiErrorMessage(resp.StatusCode, string(raw)))
+		return &apiHTTPError{
+			StatusCode: resp.StatusCode,
+			Message:    apiErrorMessage(resp.StatusCode, string(raw)),
+		}
 	}
 
 	if out == nil {
@@ -1044,7 +1169,49 @@ func (s *Service) RefreshKeepingInvite(ctx context.Context) (State, error) {
 	return s.refresh(ctx, true)
 }
 
+func (s *Service) syncUserScopeLocked(ctx context.Context) bool {
+	if isMachineBackgroundContext(ctx) {
+		return false
+	}
+	reqScope := resolveClientUserScope(ctx)
+	if s.activeUserScope != "" && reqScope != s.activeUserScope {
+		hadState := s.hasStoredConversationLocked()
+		s.resetStateLocked()
+		s.activeUserScope = reqScope
+		return hadState
+	}
+	if s.activeUserScope == "" && reqScope != "" {
+		hadEnded := s.state.Status == StatusEnded
+		if hadEnded {
+			s.resetStateLocked()
+		}
+		s.activeUserScope = reqScope
+		return hadEnded
+	}
+	return false
+}
+
+func (s *Service) hasStoredConversationLocked() bool {
+	return s.state.Status != StatusNone ||
+		s.state.HasSession ||
+		s.state.SessionID != "" ||
+		s.state.TicketID != "" ||
+		s.state.TicketTitle != "" ||
+		s.state.SupportName != "" ||
+		len(s.state.Messages) > 0
+}
+
+func (s *Service) syncUserScope(ctx context.Context) bool {
+	s.mu.Lock()
+	cleared := s.syncUserScopeLocked(ctx)
+	s.mu.Unlock()
+	return cleared
+}
+
 func (s *Service) refresh(ctx context.Context, preserveWaiting bool) (State, error) {
+	clearedOnEntry := s.syncUserScope(ctx)
+	isBackground := isMachineBackgroundContext(ctx)
+
 	var response struct {
 		HasSession bool `json:"hasSession"`
 		Session    *struct {
@@ -1057,6 +1224,21 @@ func (s *Service) refresh(ctx context.Context, preserveWaiting bool) (State, err
 	}
 
 	if err := s.doJSON(ctx, http.MethodGet, "/active", nil, &response); err != nil {
+		clearedOnAuthErr := false
+		if !isBackground && isAuthFailureError(err) {
+			s.mu.Lock()
+			if s.hasStoredConversationLocked() || s.activeUserScope != "" {
+				s.resetStateLocked()
+				if resolveClientUserScope(ctx) == "" {
+					s.activeUserScope = ""
+				}
+				clearedOnAuthErr = true
+			}
+			s.mu.Unlock()
+		}
+		if clearedOnEntry || clearedOnAuthErr {
+			s.emitState("auth-reset")
+		}
 		return s.State(), err
 	}
 
@@ -1140,6 +1322,9 @@ func (s *Service) refresh(ctx context.Context, preserveWaiting bool) (State, err
 // ListMessages busca o delta de mensagens por sequência (snapshot do histórico
 // da sessão ativa). Complementa o NATS; não substitui a entrega em tempo real.
 func (s *Service) ListMessages(ctx context.Context, afterSequence int64, limit int) ([]Message, error) {
+	if s.syncUserScope(ctx) {
+		s.emitState("auth-reset")
+	}
 	s.mu.Lock()
 	sessionID := s.state.SessionID
 	s.mu.Unlock()
@@ -1270,6 +1455,9 @@ func mergeAttachmentMetadata(message *Message, incoming []Attachment) {
 // SendMessage envia uma mensagem do usuário final pelo NATS (com PubAck) e cai
 // para o REST apenas se o canal estiver indisponível.
 func (s *Service) SendMessage(ctx context.Context, body string, attachmentIDs []string) error {
+	if s.syncUserScope(ctx) {
+		s.emitState("auth-reset")
+	}
 	body = strings.TrimSpace(body)
 
 	// BUG CORRIGIDO: enviar SÓ o anexo (print sem legenda) era recusado aqui e
@@ -1352,10 +1540,7 @@ func (s *Service) confirmOptimisticMessage(sessionID, clientMessageID string) {
 	if ctxFn == nil || sessionID == "" || clientMessageID == "" {
 		return
 	}
-	base := ctxFn()
-	if base == nil {
-		base = context.Background()
-	}
+	base := WithMachineBackground(ctxFn())
 
 	timer := time.NewTimer(350 * time.Millisecond)
 	defer timer.Stop()
@@ -1396,6 +1581,9 @@ func (s *Service) confirmOptimisticMessage(sessionID, clientMessageID string) {
 
 // SendTyping envia sinal efêmero de "digitando..." para o suporte via REST.
 func (s *Service) SendTyping(ctx context.Context, isTyping bool) error {
+	if s.syncUserScope(ctx) {
+		s.emitState("auth-reset")
+	}
 	s.mu.Lock()
 	sessionID := s.state.SessionID
 	status := s.state.Status
@@ -1419,6 +1607,9 @@ func (s *Service) SendTyping(ctx context.Context, isTyping bool) error {
 // usuário ficava sem conseguir enviar mensagens (o envio ia para a sessão
 // recusada).
 func (s *Service) RespondInviteForSession(ctx context.Context, sessionID string, accepted bool, reason string) error {
+	if s.syncUserScope(ctx) {
+		s.emitState("auth-reset")
+	}
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return fmt.Errorf("sessão de convite ausente")
@@ -1539,6 +1730,9 @@ const awaitSessionPoll = 100 * time.Millisecond
 // RespondInvite responde ao convite da sessão corrente (caminho do aceite, que
 // move o estado local para Active).
 func (s *Service) RespondInvite(ctx context.Context, accepted bool, reason string) error {
+	if s.syncUserScope(ctx) {
+		s.emitState("auth-reset")
+	}
 	s.mu.Lock()
 	sessionID := s.state.SessionID
 	s.mu.Unlock()
@@ -1633,16 +1827,38 @@ func (s *Service) End(ctx context.Context, reason string) error {
 	return lastErr
 }
 
-// ClearState descarta o estado local (chamado ao fechar a janela). Garante que
-// nada de conversa permaneça em memória após o encerramento.
-func (s *Service) ClearState() {
-	s.mu.Lock()
+func (s *Service) resetStateLocked() {
 	s.state = State{Status: StatusNone, Messages: []Message{}}
 	s.seenClientIDs = make(map[string]time.Time)
 	s.seenOrder = nil
 	s.waitingSince = time.Time{}
 	s.activeSince = time.Time{}
+}
+
+// ClearState descarta o estado local (chamado ao fechar a janela). Garante que
+// nada de conversa permaneça em memória após o encerramento.
+func (s *Service) ClearState() {
+	s.mu.Lock()
+	s.resetStateLocked()
+	s.activeUserScope = ""
 	s.mu.Unlock()
+}
+
+// ResetForAuthChange descarta o estado em memória (inclusive sessões encerradas,
+// mensagens e metadados de ticket/atendente) quando ocorre logout ou troca de
+// usuário em PC compartilhado, e emite o estado limpo para a UI.
+func (s *Service) ResetForAuthChange() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	hadState := s.hasStoredConversationLocked() || s.activeUserScope != ""
+	s.resetStateLocked()
+	s.activeUserScope = ""
+	s.mu.Unlock()
+	if hadState {
+		s.emitState("auth-reset")
+	}
 }
 
 // logSessionClosed registra o RESUMO da sessão encerrada (uma linha por
@@ -1726,6 +1942,9 @@ func (s *Service) FetchAttachmentPolicy(ctx context.Context) (AttachmentPolicy, 
 // DownloadAttachment baixa os bytes de um anexo do chat (o webview não tem o
 // token do agent; o download é feito pelo Go e devolvido em base64).
 func (s *Service) DownloadAttachment(ctx context.Context, attachmentID string) ([]byte, string, error) {
+	if s.syncUserScope(ctx) {
+		s.emitState("auth-reset")
+	}
 	s.mu.Lock()
 	sessionID := s.state.SessionID
 	s.mu.Unlock()
@@ -1748,6 +1967,9 @@ func (s *Service) DownloadAttachment(ctx context.Context, attachmentID string) (
 	}
 	if err := setAgentAuthHeaders(req, cfg); err != nil {
 		return nil, "", err
+	}
+	if uTok := ClientUserTokenFromContext(ctx); uTok != "" {
+		req.Header.Set("X-Client-User-Token", "Bearer "+uTok)
 	}
 
 	client := tlsutil.NewHTTPClient(requestTimeout)
@@ -1774,6 +1996,9 @@ func (s *Service) DownloadAttachment(ctx context.Context, attachmentID string) (
 
 // UploadAttachment executa o fluxo presigned completo (prepare -> PUT -> complete).
 func (s *Service) UploadAttachment(ctx context.Context, fileName, contentType string, data []byte) (string, error) {
+	if s.syncUserScope(ctx) {
+		s.emitState("auth-reset")
+	}
 	s.mu.Lock()
 	sessionID := s.state.SessionID
 	s.mu.Unlock()

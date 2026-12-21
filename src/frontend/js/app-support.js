@@ -34,6 +34,337 @@ var supportTicketsAll = [];
 // Offline o agente opera em modo somente consulta: controles de escrita ficam
 // desabilitados enquanto a listagem vier do cache.
 var supportOfflineReadOnly = false;
+// Autenticação corporativa do usuário final (SSO / AD Broker).
+var portalAuthState = null;
+var portalAuthBusy = false;
+var portalAuthBarEl = null;
+var portalAuthGateEl = null;
+var portalAuthSelectedProviderId = '';
+
+function portalAuthErrorIsRequired(err) {
+  var s = String(err || '').toLowerCase();
+  return s.indexOf('end_user_auth_required') >= 0 || s.indexOf('http 401') >= 0 && s.indexOf('autentica') >= 0;
+}
+
+function portalAuthErrorIsCrossTenant(err) {
+  return String(err || '').toLowerCase().indexOf('cross_tenant_user_mismatch') >= 0;
+}
+
+function portalAuthPolicy(state) {
+  return (state && state.policy) ? state.policy : {};
+}
+
+function portalAuthIsAuthenticated(state) {
+  return !!(state && state.status === 'authenticated' && state.user && state.user.id);
+}
+
+function portalAuthIsRequiredMode(state) {
+  var pol = portalAuthPolicy(state);
+  return !!(pol.clientPortalEnabled && String(pol.agentUserAuthMode || '').toLowerCase() === 'required');
+}
+
+function portalAuthMethodBadge(state) {
+  if (!portalAuthIsAuthenticated(state)) {
+    return { cls: 'portal-auth-badge--machine', label: 'Sessão da máquina' };
+  }
+  var method = String((state.user && state.user.authMethod) || '').toLowerCase();
+  if (method === 'ad_agent_asserted') {
+    return { cls: 'portal-auth-badge--ad', label: 'AD Automático' };
+  }
+  return { cls: 'portal-auth-badge--sso', label: 'SSO Corporativo' };
+}
+
+function portalUserInitials(user) {
+  var src = String((user && (user.fullName || user.email)) || 'U').trim();
+  var parts = src.split(/[\s@._-]+/).filter(Boolean);
+  if (!parts.length) return 'U';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
+}
+
+function ticketOriginBadgeHtml(t) {
+  if (!t || !t.originKind) return '';
+  var kind = String(t.originKind);
+  if (kind === 'my_ticket') {
+    var m = String(t.requesterAuthMethod || '').toLowerCase();
+    var suffix = m === 'ad_agent_asserted' ? ' (AD)' : (m ? ' (SSO)' : '');
+    return '<span class="ticket-origin-badge ticket-origin-badge--mine">' + escapeHtml('Minha conta' + suffix) + '</span>';
+  }
+  if (kind === 'machine_legacy') {
+    return '<span class="ticket-origin-badge ticket-origin-badge--machine">Da máquina</span>';
+  }
+  return '';
+}
+
+function ensurePortalAuthContainers() {
+  var supportPanel = document.querySelector('#supportView .support-panel');
+  var statusBar = document.getElementById('supportStatusBar');
+  if (!supportPanel || !statusBar) return;
+  if (!portalAuthBarEl) {
+    portalAuthBarEl = document.getElementById('portalAuthBar');
+    if (!portalAuthBarEl) {
+      portalAuthBarEl = document.createElement('div');
+      portalAuthBarEl.id = 'portalAuthBar';
+      portalAuthBarEl.className = 'portal-auth-bar hidden';
+      statusBar.insertAdjacentElement('afterend', portalAuthBarEl);
+    }
+  }
+  if (!portalAuthGateEl) {
+    portalAuthGateEl = document.getElementById('portalAuthGate');
+    if (!portalAuthGateEl) {
+      portalAuthGateEl = document.createElement('div');
+      portalAuthGateEl.id = 'portalAuthGate';
+      portalAuthGateEl.className = 'portal-auth-gate hidden';
+      portalAuthBarEl.insertAdjacentElement('afterend', portalAuthGateEl);
+    }
+  }
+}
+
+function updatePortalAuthGateAndControls() {
+  var blockedByPolicy = portalAuthIsRequiredMode(portalAuthState) && !portalAuthIsAuthenticated(portalAuthState);
+  var newBtn = document.getElementById('newTicketBtn');
+  if (newBtn) {
+    if (blockedByPolicy) newBtn.disabled = true;
+    else if (!supportOfflineReadOnly && !supportServerDisconnected) newBtn.disabled = false;
+  }
+  if (!portalAuthGateEl) return;
+  if (!blockedByPolicy) {
+    portalAuthGateEl.classList.add('hidden');
+    portalAuthGateEl.innerHTML = '';
+    return;
+  }
+  var pol = portalAuthPolicy(portalAuthState);
+  var providers = Array.isArray(pol.providers) ? pol.providers : [];
+  var errText = portalAuthState && portalAuthState.lastError ? String(portalAuthState.lastError) : '';
+  var desc = 'A política da empresa exige autenticação com sua conta corporativa para visualizar e abrir chamados neste computador.';
+  if (errText && portalAuthErrorIsCrossTenant(errText)) {
+    desc = 'A conta informada não pertence ao cliente deste computador. Entre com uma conta da organização correta.';
+  }
+  var btnLabel = providers.length ? 'Entrar com conta corporativa' : 'Autenticar automaticamente (AD/SSO)';
+  portalAuthGateEl.innerHTML =
+    '<div class="portal-auth-gate-title">Autenticação corporativa obrigatória</div>' +
+    '<div class="portal-auth-gate-desc">' + escapeHtml(desc) + '</div>' +
+    '<div class="portal-auth-actions">' +
+      '<button id="portalAuthGateSignInBtn" class="btn primary" type="button"' + (portalAuthBusy ? ' disabled' : '') + '>' + escapeHtml(btnLabel) + '</button>' +
+    '</div>';
+  portalAuthGateEl.classList.remove('hidden');
+  var gateBtn = document.getElementById('portalAuthGateSignInBtn');
+  if (gateBtn) {
+    gateBtn.addEventListener('click', function () {
+      if (providers.length) handleStartPortalLogin();
+      else handleTryTransparentPortalLogin();
+    });
+  }
+}
+
+function renderPortalAuthBar(state) {
+  portalAuthState = state || null;
+  ensurePortalAuthContainers();
+  if (!portalAuthBarEl) return;
+  var pol = portalAuthPolicy(state);
+  var authed = portalAuthIsAuthenticated(state);
+  var providers = Array.isArray(pol.providers) ? pol.providers : [];
+  // Oculta a barra apenas quando o portal está desabilitado e não há sessão nem provedores.
+  if (!pol.clientPortalEnabled && !authed && !providers.length && !(state && (state.canSilentSso || state.canAdAssert))) {
+    portalAuthBarEl.classList.add('hidden');
+    updatePortalAuthGateAndControls();
+    return;
+  }
+  portalAuthBarEl.classList.remove('hidden');
+  var badge = portalAuthMethodBadge(state);
+  var userHtml = '';
+  var actionsHtml = '';
+
+  if (authed && state.user) {
+    var displayName = state.user.fullName || state.user.email || 'Usuário autenticado';
+    var email = state.user.email || '';
+    userHtml =
+      '<div class="portal-auth-user">' +
+        '<div class="portal-auth-avatar" aria-hidden="true">' + escapeHtml(portalUserInitials(state.user)) + '</div>' +
+        '<div class="portal-auth-info">' +
+          '<div class="portal-auth-name-row">' +
+            '<span class="portal-auth-name">' + escapeHtml(displayName) + '</span>' +
+            '<span class="portal-auth-badge ' + badge.cls + '">' + escapeHtml(badge.label) + '</span>' +
+          '</div>' +
+          (email ? '<div class="portal-auth-email">' + escapeHtml(email) + '</div>' : '') +
+        '</div>' +
+      '</div>';
+    actionsHtml =
+      '<div class="portal-auth-actions">' +
+        (providers.length ? '<button id="portalSwitchUserBtn" class="btn subtle btn-sm" type="button"' + (portalAuthBusy ? ' disabled' : '') + '>Trocar usuário</button>' : '') +
+        '<button id="portalLogoutBtn" class="btn subtle btn-sm" type="button"' + (portalAuthBusy ? ' disabled' : '') + '>Sair</button>' +
+      '</div>';
+  } else {
+    var hintUpn = pol.windowsUpn ? 'Conta Windows detectada: ' + pol.windowsUpn : 'Chamados identificados apenas pelo equipamento';
+    userHtml =
+      '<div class="portal-auth-user">' +
+        '<div class="portal-auth-avatar" aria-hidden="true">PC</div>' +
+        '<div class="portal-auth-info">' +
+          '<div class="portal-auth-name-row">' +
+            '<span class="portal-auth-name">Sem conta corporativa conectada</span>' +
+            '<span class="portal-auth-badge ' + badge.cls + '">' + escapeHtml(badge.label) + '</span>' +
+          '</div>' +
+          '<div class="portal-auth-email">' + escapeHtml(hintUpn) + '</div>' +
+        '</div>' +
+      '</div>';
+
+    var selectorHtml = '';
+    if (providers.length > 1) {
+      if (!portalAuthSelectedProviderId || !providers.some(function (p) { return p.id === portalAuthSelectedProviderId; })) {
+        var def = providers.find(function (p) { return p.isDefault; }) || providers[0];
+        portalAuthSelectedProviderId = def ? def.id : '';
+      }
+      selectorHtml = '<select id="portalProviderSelect" class="portal-auth-provider-select">' +
+        providers.map(function (p) {
+          var sel = p.id === portalAuthSelectedProviderId ? ' selected' : '';
+          return '<option value="' + escapeHtml(p.id) + '"' + sel + '>' + escapeHtml(p.displayName || p.providerType || 'SSO') + '</option>';
+        }).join('') +
+      '</select>';
+    }
+    var signInBtn = providers.length
+      ? '<button id="portalSignInBtn" class="btn primary btn-sm" type="button"' + (portalAuthBusy ? ' disabled' : '') + '>' + (portalAuthBusy ? 'Autenticando…' : 'Entrar com conta corporativa') + '</button>'
+      : '';
+    var ssoRetryBtn = (state && (state.canSilentSso || state.canAdAssert))
+      ? '<button id="portalTryTransparentBtn" class="btn subtle btn-sm" type="button"' + (portalAuthBusy ? ' disabled' : '') + '>SSO Automático</button>'
+      : '';
+    actionsHtml = '<div class="portal-auth-actions">' + selectorHtml + signInBtn + ssoRetryBtn + '</div>';
+  }
+
+  portalAuthBarEl.innerHTML = userHtml + actionsHtml;
+
+  var selEl = document.getElementById('portalProviderSelect');
+  if (selEl) {
+    selEl.addEventListener('change', function () {
+      portalAuthSelectedProviderId = selEl.value;
+    });
+  }
+  var signInEl = document.getElementById('portalSignInBtn');
+  if (signInEl) signInEl.addEventListener('click', handleStartPortalLogin);
+  var switchEl = document.getElementById('portalSwitchUserBtn');
+  if (switchEl) switchEl.addEventListener('click', handleSwitchPortalUser);
+  var logoutEl = document.getElementById('portalLogoutBtn');
+  if (logoutEl) logoutEl.addEventListener('click', handleLogoutPortalUser);
+  var transparentEl = document.getElementById('portalTryTransparentBtn');
+  if (transparentEl) transparentEl.addEventListener('click', handleTryTransparentPortalLogin);
+
+  updatePortalAuthGateAndControls();
+}
+
+function selectedPortalProviderId() {
+  var pol = portalAuthPolicy(portalAuthState);
+  var providers = Array.isArray(pol.providers) ? pol.providers : [];
+  if (portalAuthSelectedProviderId && providers.some(function (p) { return p.id === portalAuthSelectedProviderId; })) {
+    return portalAuthSelectedProviderId;
+  }
+  var def = providers.find(function (p) { return p.isDefault; }) || providers[0];
+  return def ? def.id : '';
+}
+
+async function refreshPortalAuthBar(fetchRemote) {
+  var api = appApi();
+  if (!api) return;
+  try {
+    var st = null;
+    if (fetchRemote && typeof api.RefreshPortalPolicy === 'function') {
+      st = await api.RefreshPortalPolicy();
+    } else if (typeof api.GetPortalAuthState === 'function') {
+      st = await api.GetPortalAuthState();
+    }
+    if (st) renderPortalAuthBar(st);
+  } catch (err) {
+    if (typeof api.GetPortalAuthState === 'function') {
+      try { renderPortalAuthBar(await api.GetPortalAuthState()); } catch (e) {}
+    }
+  }
+}
+
+async function handleStartPortalLogin() {
+  var api = appApi();
+  if (!api || typeof api.StartPortalLogin !== 'function' || portalAuthBusy) return;
+  portalAuthBusy = true;
+  renderPortalAuthBar(portalAuthState);
+  try {
+    var next = await api.StartPortalLogin(selectedPortalProviderId());
+    renderPortalAuthBar(next);
+    showToast('Autenticação corporativa concluída.', 'success');
+    loadSupportTickets({ keepView: true });
+  } catch (err) {
+    if (portalAuthErrorIsCrossTenant(err)) {
+      showToast('Conta pertence a outra organização (cross-tenant). Use uma conta válida deste cliente.', 'error');
+    } else {
+      showToast('Falha na autenticação SSO: ' + String(err), 'error');
+    }
+    await refreshPortalAuthBar(false);
+  } finally {
+    portalAuthBusy = false;
+    renderPortalAuthBar(portalAuthState);
+  }
+}
+
+async function handleTryTransparentPortalLogin() {
+  var api = appApi();
+  if (!api || typeof api.TryTransparentPortalLogin !== 'function' || portalAuthBusy) return;
+  portalAuthBusy = true;
+  renderPortalAuthBar(portalAuthState);
+  try {
+    var next = await api.TryTransparentPortalLogin();
+    renderPortalAuthBar(next);
+    if (portalAuthIsAuthenticated(next)) {
+      showToast('Sessão corporativa conectada automaticamente.', 'success');
+      loadSupportTickets({ keepView: true });
+    } else {
+      showToast('SSO automático indisponível; entre manualmente com sua conta.', 'error');
+    }
+  } catch (err) {
+    showToast('Falha no SSO automático: ' + String(err), 'error');
+  } finally {
+    portalAuthBusy = false;
+    renderPortalAuthBar(portalAuthState);
+  }
+}
+
+async function handleSwitchPortalUser() {
+  var api = appApi();
+  if (!api || typeof api.SwitchPortalUser !== 'function' || portalAuthBusy) return;
+  portalAuthBusy = true;
+  renderPortalAuthBar(portalAuthState);
+  try {
+    var next = await api.SwitchPortalUser(selectedPortalProviderId());
+    renderPortalAuthBar(next);
+    if (typeof closeTicketDetail === 'function') closeTicketDetail();
+    loadSupportTickets({ keepView: false });
+    showToast('Usuário alterado com sucesso.', 'success');
+  } catch (err) {
+    if (portalAuthErrorIsCrossTenant(err)) {
+      showToast('Conta pertence a outra organização (cross-tenant).', 'error');
+    } else {
+      showToast('Não foi possível trocar de usuário: ' + String(err), 'error');
+    }
+    await refreshPortalAuthBar(false);
+  } finally {
+    portalAuthBusy = false;
+    renderPortalAuthBar(portalAuthState);
+  }
+}
+
+async function handleLogoutPortalUser() {
+  var api = appApi();
+  if (!api || typeof api.LogoutPortalUser !== 'function' || portalAuthBusy) return;
+  portalAuthBusy = true;
+  renderPortalAuthBar(portalAuthState);
+  try {
+    var next = await api.LogoutPortalUser();
+    renderPortalAuthBar(next);
+    if (typeof closeTicketDetail === 'function') closeTicketDetail();
+    loadSupportTickets({ keepView: false });
+    showToast('Sessão do portal encerrada.', 'info');
+  } catch (err) {
+    showToast('Erro ao encerrar sessão: ' + String(err), 'error');
+  } finally {
+    portalAuthBusy = false;
+    renderPortalAuthBar(portalAuthState);
+  }
+}
 // Offline de TRANSPORTE (sem comunicação com o servidor), derivado dos eventos
 // de conectividade: bloqueia a escrita mesmo antes de a listagem voltar do
 // cache (ex.: conexão cai com a página já aberta).
@@ -48,9 +379,10 @@ var SUPPORT_WRITE_CONTROLS = [
 
 function applySupportOfflineMode() {
   var offline = !!supportOfflineReadOnly || !!supportServerDisconnected;
+  var portalBlocked = portalAuthIsRequiredMode(portalAuthState) && !portalAuthIsAuthenticated(portalAuthState);
   SUPPORT_WRITE_CONTROLS.forEach(function (id) {
     var el = document.getElementById(id);
-    if (el) el.disabled = offline;
+    if (el) el.disabled = offline || (id === 'newTicketBtn' && portalBlocked);
   });
   // Aviso explícito no composer, além do botão desabilitado: deixa claro que
   // não é possível enviar comentário enquanto não houver comunicação.
@@ -1901,7 +2233,21 @@ function initSupport() {
     window.wails.on('support:ticket_updated', function () {
       loadSupportTickets({ keepView: true });
     });
+    window.wails.on('portal:auth_changed', function (nextState) {
+      var prevUid = portalAuthState && portalAuthState.user ? portalAuthState.user.id : '';
+      var nextUid = nextState && nextState.user ? nextState.user.id : '';
+      var prevStatus = portalAuthState ? portalAuthState.status : '';
+      var nextStatus = nextState ? nextState.status : '';
+      renderPortalAuthBar(nextState);
+      if (prevUid !== nextUid || prevStatus !== nextStatus) {
+        if (typeof closeTicketDetail === 'function' && currentTicketId) {
+          closeTicketDetail();
+        }
+        loadSupportTickets({ keepView: true });
+      }
+    });
   }
+  refreshPortalAuthBar(true);
   bindSupportScreenRecordingEvents();
 
   supportFormEl.addEventListener('submit', async function (e) {
@@ -2007,8 +2353,17 @@ function initSupport() {
       showSupportList();
       loadSupportTickets();
     } catch (err) {
-      showTicketFormStatus(translate('support.ticketCreateError', { error: String(err) }), true);
-      showToast(translate('support.ticketCreateError', { error: String(err) }), 'error');
+      if (portalAuthErrorIsRequired(err)) {
+        await refreshPortalAuthBar(true);
+        showTicketFormStatus('Entre com sua conta corporativa antes de abrir um chamado.', true);
+        showToast('Autenticação corporativa obrigatória.', 'error');
+      } else if (portalAuthErrorIsCrossTenant(err)) {
+        showTicketFormStatus('A conta autenticada não pertence a este cliente.', true);
+        showToast('Conta de organização incompatível (cross-tenant).', 'error');
+      } else {
+        showTicketFormStatus(translate('support.ticketCreateError', { error: String(err) }), true);
+        showToast(translate('support.ticketCreateError', { error: String(err) }), 'error');
+      }
     } finally {
       if (btn) btn.textContent = translate('action.sendTicket');
       // O botao volta ao estado calculado (online E departamento escolhido).
@@ -2325,6 +2680,38 @@ async function loadSupportTickets(opts) {
       });
       return;
     }
+    if (portalAuthErrorIsRequired(err)) {
+      await refreshPortalAuthBar(true);
+      var pol = portalAuthPolicy(portalAuthState);
+      var providers = Array.isArray(pol.providers) ? pol.providers : [];
+      supportTicketsListEl.innerHTML =
+        '<div class="portal-auth-gate">' +
+          '<div class="portal-auth-gate-title">Autenticação corporativa necessária</div>' +
+          '<div class="portal-auth-gate-desc">Entre com sua conta corporativa para carregar seus chamados neste equipamento.</div>' +
+          '<div class="portal-auth-actions">' +
+            '<button id="supportInlinePortalSignInBtn" class="btn primary" type="button">' +
+              escapeHtml(providers.length ? 'Entrar com conta corporativa' : 'Autenticar automaticamente') +
+            '</button>' +
+          '</div>' +
+        '</div>';
+      var inlineBtn = document.getElementById('supportInlinePortalSignInBtn');
+      if (inlineBtn) {
+        inlineBtn.addEventListener('click', function () {
+          if (providers.length) handleStartPortalLogin();
+          else handleTryTransparentPortalLogin();
+        });
+      }
+      return;
+    }
+    if (portalAuthErrorIsCrossTenant(err)) {
+      await refreshPortalAuthBar(false);
+      supportTicketsListEl.innerHTML =
+        '<div class="portal-auth-gate">' +
+          '<div class="portal-auth-gate-title">Conta corporativa incompatível</div>' +
+          '<div class="portal-auth-gate-desc">A conta conectada não pertence ao cliente deste computador. Clique em Trocar usuário acima para autenticar outra conta.</div>' +
+        '</div>';
+      return;
+    }
     supportTicketsListEl.innerHTML = '<div class="meta">' + escapeHtml(translate('support.ticketListLoadError', { error: String(err) })) + '</div>';
   }
 }
@@ -2389,6 +2776,7 @@ function renderSupportTicketList(tickets) {
         '<span class="ticket-id-badge">#' + escapeHtml(String(t.id).substring(0, 8)) + '</span>' +
         '<span class="ticket-status-badge"' + safeStatusBadgeStyle(status.color) + '>' + escapeHtml(status.name) + '</span>' +
         '<span class="ticket-priority-badge ' + priClass + '">' + escapeHtml(priLabel) + '</span>' +
+        ticketOriginBadgeHtml(t) +
         awaitingBadge +
       '</div>' +
       '<div class="ticket-meta">' +
@@ -2497,6 +2885,7 @@ function renderTicketDetail(t) {
   if (ticketDetailMetaEl) {
     ticketDetailMetaEl.innerHTML =
       (cat ? '<span>' + escapeHtml(cat) + '</span>' : '') +
+      (t.originKind ? '<span>' + ticketOriginBadgeHtml(t) + '</span>' : '') +
       (t.templateName ? '<span>' + escapeHtml(translate('support.templateLabel', { name: t.templateName })) + '</span>' : '') +
       (date ? '<span>' + escapeHtml(translate('support.ticketOpenedAt', { date: date })) + '</span>' : '') +
       (lastActivity ? '<span>' + escapeHtml(lastActivity) + '</span>' : '') +

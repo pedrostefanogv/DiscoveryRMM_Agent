@@ -166,8 +166,25 @@ func (a *App) ipcRPCChatAnswerA2uiAction(payload map[string]any) map[string]any 
 
 // ── Chat de Suporte (companion → serviço via IPC) ───────────────────────────
 
+func (a *App) supportChatContextFromPayload(payload map[string]any) context.Context {
+	ctx := a.supportChatBaseContext()
+	if payload != nil {
+		if tok, _ := payload["clientUserAccessToken"].(string); strings.TrimSpace(tok) != "" {
+			ctx = supportchat.WithClientUserToken(ctx, tok)
+		}
+		if uid, _ := payload["clientUserId"].(string); strings.TrimSpace(uid) != "" {
+			ctx = supportchat.WithClientUserID(ctx, uid)
+		}
+	}
+	return ctx
+}
+
 func (a *App) ipcRPCSupportChatRefresh(keepInvite bool) map[string]any {
-	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)
+	return a.ipcRPCSupportChatRefreshWithPayload(nil, keepInvite)
+}
+
+func (a *App) ipcRPCSupportChatRefreshWithPayload(payload map[string]any, keepInvite bool) map[string]any {
+	ctx, cancel := context.WithTimeout(a.supportChatContextFromPayload(payload), supportChatCallWait)
 	defer cancel()
 	var (
 		st  supportchat.State
@@ -198,7 +215,7 @@ func (a *App) ipcRPCSupportChatSend(payload map[string]any) map[string]any {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)
+	ctx, cancel := context.WithTimeout(a.supportChatContextFromPayload(payload), supportChatCallWait)
 	defer cancel()
 	if err := a.supportChatService().SendMessage(ctx, body, ids); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
@@ -208,7 +225,7 @@ func (a *App) ipcRPCSupportChatSend(payload map[string]any) map[string]any {
 
 func (a *App) ipcRPCSupportChatTyping(payload map[string]any) map[string]any {
 	isTyping, _ := payload["isTyping"].(bool)
-	ctx, cancel := context.WithTimeout(a.supportChatContext(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(a.supportChatContextFromPayload(payload), 5*time.Second)
 	defer cancel()
 	if err := a.supportChatService().SendTyping(ctx, isTyping); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
@@ -224,7 +241,7 @@ func (a *App) ipcRPCSupportChatUpload(payload map[string]any) map[string]any {
 	if err != nil {
 		return map[string]any{"ok": false, "error": errSupportChatInvalidAttachment.Error()}
 	}
-	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)
+	ctx, cancel := context.WithTimeout(a.supportChatContextFromPayload(payload), supportChatCallWait)
 	defer cancel()
 	id, err := a.supportChatService().UploadAttachment(ctx, fileName, contentType, data)
 	if err != nil {
@@ -235,7 +252,7 @@ func (a *App) ipcRPCSupportChatUpload(payload map[string]any) map[string]any {
 
 func (a *App) ipcRPCSupportChatDownload(payload map[string]any) map[string]any {
 	attachmentID, _ := payload["attachmentId"].(string)
-	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)
+	ctx, cancel := context.WithTimeout(a.supportChatContextFromPayload(payload), supportChatCallWait)
 	defer cancel()
 	data, contentType, err := a.supportChatService().DownloadAttachment(ctx, attachmentID)
 	if err != nil {
@@ -255,7 +272,7 @@ func (a *App) ipcRPCSupportChatDownload(payload map[string]any) map[string]any {
 
 func (a *App) ipcRPCSupportChatEnd(payload map[string]any) map[string]any {
 	reason, _ := payload["reason"].(string)
-	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)
+	ctx, cancel := context.WithTimeout(a.supportChatContextFromPayload(payload), supportChatCallWait)
 	defer cancel()
 	if err := a.supportChatService().End(ctx, reason); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
@@ -267,7 +284,7 @@ func (a *App) ipcRPCSupportChatRespondInvite(payload map[string]any) map[string]
 	sessionID, _ := payload["sessionId"].(string)
 	accepted, _ := payload["accepted"].(bool)
 	reason, _ := payload["reason"].(string)
-	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)
+	ctx, cancel := context.WithTimeout(a.supportChatContextFromPayload(payload), supportChatCallWait)
 	defer cancel()
 	var err error
 	if accepted {
@@ -281,8 +298,17 @@ func (a *App) ipcRPCSupportChatRespondInvite(payload map[string]any) map[string]
 	return map[string]any{"ok": true}
 }
 
+func (a *App) ipcRPCSupportChatReset() map[string]any {
+	a.supportChatService().ResetForAuthChange()
+	return map[string]any{"ok": true}
+}
+
 func (a *App) ipcRPCSupportChatActiveSession() map[string]any {
-	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)
+	return a.ipcRPCSupportChatActiveSessionWithPayload(nil)
+}
+
+func (a *App) ipcRPCSupportChatActiveSessionWithPayload(payload map[string]any) map[string]any {
+	ctx, cancel := context.WithTimeout(a.supportChatContextFromPayload(payload), supportChatCallWait)
 	defer cancel()
 	id, has, err := a.supportChatService().ActiveSessionID(ctx)
 	if err != nil {
@@ -292,7 +318,11 @@ func (a *App) ipcRPCSupportChatActiveSession() map[string]any {
 }
 
 func (a *App) ipcRPCSupportChatPolicy() map[string]any {
-	ctx, cancel := context.WithTimeout(a.supportChatContext(), supportChatCallWait)
+	return a.ipcRPCSupportChatPolicyWithPayload(nil)
+}
+
+func (a *App) ipcRPCSupportChatPolicyWithPayload(payload map[string]any) map[string]any {
+	ctx, cancel := context.WithTimeout(a.supportChatContextFromPayload(payload), supportChatCallWait)
 	defer cancel()
 	policy, err := a.supportChatService().FetchAttachmentPolicy(ctx)
 	if err != nil {
@@ -317,7 +347,21 @@ func (a *App) ipcCallError(method string, payload map[string]any, timeout time.D
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	resp, err := a.ipcClient.Request(ctx, method, payload)
+	sentPayload := payload
+	if strings.HasPrefix(method, "supportchat:") && method != "supportchat:reset" && a.PortalAuthSvc != nil {
+		if tok, uid, ok := a.PortalAuthSvc.ActiveToken(ctx); ok && strings.TrimSpace(tok) != "" {
+			cloned := make(map[string]any, len(payload)+2)
+			for k, v := range payload {
+				cloned[k] = v
+			}
+			cloned["clientUserAccessToken"] = tok
+			if strings.TrimSpace(uid) != "" {
+				cloned["clientUserId"] = uid
+			}
+			sentPayload = cloned
+		}
+	}
+	resp, err := a.ipcClient.Request(ctx, method, sentPayload)
 	if err != nil {
 		return nil, err
 	}

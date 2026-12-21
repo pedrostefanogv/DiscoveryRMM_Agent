@@ -169,6 +169,21 @@ export class APITicket {
              */
             this["submissionSnapshotMarkdown"] = undefined;
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * Origem do chamado e método de autenticação do solicitante (SSO/AD/machine).
+             * @member
+             * @type {string | undefined}
+             */
+            this["originKind"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["requesterAuthMethod"] = undefined;
+        }
 
         Object.assign(this, $$source);
     }

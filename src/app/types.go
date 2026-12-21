@@ -6,6 +6,7 @@ import (
 	"discovery/app/coreagent"
 	debug "discovery/app/debug"
 	p2pmeta "discovery/app/p2pmeta"
+	"discovery/app/portalauth"
 	supportmeta "discovery/app/supportmeta"
 )
 
@@ -184,6 +185,14 @@ type CloseTicketInput = supportmeta.CloseTicketInput
 type KnowledgeArticle = supportmeta.KnowledgeArticle
 
 type KnowledgePage = supportmeta.KnowledgePage
+
+type PortalPolicyProvider = portalauth.PolicyProvider
+
+type PortalPolicy = portalauth.PortalPolicy
+
+type PortalClientUser = portalauth.ClientUser
+
+type PortalAuthState = portalauth.AuthState
 
 // Automation* aliases keep the app public surface stable while types move into a dedicated subpackage.
 type AutomationTaskView = appautomation.TaskView

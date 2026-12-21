@@ -31,7 +31,7 @@ func (a *App) GetSupportTickets() ([]APITicket, error) {
 		return []APITicket{}, err
 	}
 	list, err := supportReadOrLocal(a, "support:tickets", nil, func() (appsupport.SupportTicketList, error) {
-		return a.SupportSvc.GetSupportTicketList()
+		return a.SupportSvc.GetSupportTicketListWithAuth(a.supportCallAuth())
 	})
 	if err != nil {
 		return []APITicket{}, err
@@ -46,7 +46,7 @@ func (a *App) GetSupportTicketsWithStatus() (appsupport.SupportTicketList, error
 		return appsupport.SupportTicketList{}, err
 	}
 	return supportReadOrLocal(a, "support:tickets", nil, func() (appsupport.SupportTicketList, error) {
-		return a.SupportSvc.GetSupportTicketList()
+		return a.SupportSvc.GetSupportTicketListWithAuth(a.supportCallAuth())
 	})
 }
 
@@ -55,7 +55,7 @@ func (a *App) GetTicketOptions() (TicketOptions, error) {
 		return TicketOptions{}, err
 	}
 	return supportReadOrLocal(a, "support:options", nil, func() (TicketOptions, error) {
-		return a.SupportSvc.GetTicketOptions()
+		return a.SupportSvc.GetTicketOptionsWithAuth(a.supportCallAuth())
 	})
 }
 
@@ -90,7 +90,7 @@ func (a *App) GetTicketDepartmentFields(departmentID string) ([]TicketDepartment
 		return []TicketDepartmentField{}, err
 	}
 	return supportReadOrLocal(a, "support:department_fields", map[string]any{"departmentId": departmentID}, func() ([]TicketDepartmentField, error) {
-		return a.SupportSvc.GetTicketDepartmentFields(departmentID)
+		return a.SupportSvc.GetTicketDepartmentFieldsWithAuth(departmentID, a.supportCallAuth())
 	})
 }
 
@@ -103,7 +103,7 @@ func (a *App) GetTicketDepartmentFormSchema(departmentID string) (TicketFormSche
 		return TicketFormSchema{}, err
 	}
 	return supportReadOrLocal(a, "support:department_form_schema", map[string]any{"departmentId": departmentID}, func() (TicketFormSchema, error) {
-		return a.SupportSvc.GetTicketDepartmentFormSchema(departmentID)
+		return a.SupportSvc.GetTicketDepartmentFormSchemaWithAuth(departmentID, a.supportCallAuth())
 	})
 }
 
@@ -114,7 +114,7 @@ func (a *App) ListDepartmentFieldsJSON(departmentID string) (json.RawMessage, er
 		return nil, err
 	}
 	fields, err := supportReadOrLocal(a, "support:department_fields", map[string]any{"departmentId": departmentID}, func() ([]TicketDepartmentField, error) {
-		return a.SupportSvc.GetTicketDepartmentFields(departmentID)
+		return a.SupportSvc.GetTicketDepartmentFieldsWithAuth(departmentID, a.supportCallAuth())
 	})
 	if err != nil {
 		return nil, err
@@ -129,7 +129,7 @@ func (a *App) GetTicketFields(ticketID string) ([]TicketFieldValue, error) {
 		return []TicketFieldValue{}, err
 	}
 	return supportReadOrLocal(a, "support:ticket_fields", map[string]any{"ticketId": ticketID}, func() ([]TicketFieldValue, error) {
-		return a.SupportSvc.GetTicketFields(ticketID)
+		return a.SupportSvc.GetTicketFieldsWithAuth(ticketID, a.supportCallAuth())
 	})
 }
 
@@ -140,7 +140,7 @@ func (a *App) GetTicketAnswers(ticketID string) ([]TicketAnswer, error) {
 		return []TicketAnswer{}, err
 	}
 	return supportReadOrLocal(a, "support:ticket_answers", map[string]any{"ticketId": ticketID}, func() ([]TicketAnswer, error) {
-		return a.SupportSvc.GetTicketAnswers(ticketID)
+		return a.SupportSvc.GetTicketAnswersWithAuth(ticketID, a.supportCallAuth())
 	})
 }
 
@@ -149,7 +149,7 @@ func (a *App) CreateSupportTicket(input CreateTicketInput) (APITicket, error) {
 		return APITicket{}, err
 	}
 	return supportWriteOrLocal(a, "support:create", map[string]any{"input": input}, func() (APITicket, error) {
-		return a.SupportSvc.CreateSupportTicket(input)
+		return a.SupportSvc.CreateSupportTicketWithAuth(input, a.supportCallAuth())
 	})
 }
 
@@ -158,7 +158,7 @@ func (a *App) GetSupportTicketDetails(ticketID string) (APITicket, error) {
 		return APITicket{}, err
 	}
 	return supportReadOrLocal(a, "support:ticket", map[string]any{"ticketId": ticketID}, func() (APITicket, error) {
-		return a.SupportSvc.GetSupportTicketDetails(ticketID)
+		return a.SupportSvc.GetSupportTicketDetailsWithAuth(ticketID, a.supportCallAuth())
 	})
 }
 
@@ -167,7 +167,7 @@ func (a *App) GetTicketWorkflowStates() ([]APIWorkflowState, error) {
 		return []APIWorkflowState{}, err
 	}
 	return supportReadOrLocal(a, "support:workflow_states", nil, func() ([]APIWorkflowState, error) {
-		return a.SupportSvc.GetTicketWorkflowStates()
+		return a.SupportSvc.GetTicketWorkflowStatesWithAuth(a.supportCallAuth())
 	})
 }
 
@@ -176,7 +176,7 @@ func (a *App) GetTicketComments(ticketID string) ([]TicketComment, error) {
 		return []TicketComment{}, err
 	}
 	return supportReadOrLocal(a, "support:comments", map[string]any{"ticketId": ticketID}, func() ([]TicketComment, error) {
-		return a.SupportSvc.GetTicketComments(ticketID)
+		return a.SupportSvc.GetTicketCommentsWithAuth(ticketID, a.supportCallAuth())
 	})
 }
 
@@ -202,7 +202,7 @@ func (a *App) UploadTicketAttachment(ticketID, fileName, contentType, dataBase64
 		if decodeErr != nil {
 			return result{}, fmt.Errorf("anexo inválido: %w", decodeErr)
 		}
-		attachmentID, uploadErr := a.SupportSvc.UploadTicketAttachment(ticketID, fileName, contentType, data)
+		attachmentID, uploadErr := a.SupportSvc.UploadTicketAttachmentWithAuth(ticketID, fileName, contentType, data, a.supportCallAuth())
 		if uploadErr != nil {
 			return result{}, uploadErr
 		}
@@ -226,7 +226,7 @@ func (a *App) DownloadTicketAttachment(ticketID, attachmentID string) (map[strin
 		"ticketId":     ticketID,
 		"attachmentId": attachmentID,
 	}, func() (payload, error) {
-		data, contentType, downloadErr := a.SupportSvc.DownloadTicketAttachment(ticketID, attachmentID)
+		data, contentType, downloadErr := a.SupportSvc.DownloadTicketAttachmentWithAuth(ticketID, attachmentID, a.supportCallAuth())
 		if downloadErr != nil {
 			return payload{}, downloadErr
 		}
@@ -243,7 +243,7 @@ func (a *App) TicketAttachmentSettings() (json.RawMessage, error) {
 		return nil, err
 	}
 	settings, err := supportReadOrLocal(a, "support:ticket_attachment_settings", nil, func() (appsupport.TicketAttachmentSettings, error) {
-		return a.SupportSvc.GetTicketAttachmentSettings()
+		return a.SupportSvc.GetTicketAttachmentSettingsWithAuth(a.supportCallAuth())
 	})
 	if err != nil {
 		return nil, err
@@ -274,8 +274,8 @@ func (a *App) UploadTicketCommentAttachment(ticketID, commentID, fileName, conte
 		if decodeErr != nil {
 			return result{}, fmt.Errorf("anexo inválido: %w", decodeErr)
 		}
-		attachmentID, uploadErr := a.SupportSvc.UploadTicketCommentAttachment(
-			ticketID, commentID, fileName, contentType, data)
+		attachmentID, uploadErr := a.SupportSvc.UploadTicketCommentAttachmentWithAuth(
+			ticketID, commentID, fileName, contentType, data, a.supportCallAuth())
 		if uploadErr != nil {
 			return result{}, uploadErr
 		}
@@ -300,7 +300,7 @@ func (a *App) DownloadTicketCommentAttachment(ticketID, commentID, attachmentID 
 		"commentId":    commentID,
 		"attachmentId": attachmentID,
 	}, func() (payload, error) {
-		data, contentType, downloadErr := a.SupportSvc.DownloadTicketCommentAttachment(ticketID, commentID, attachmentID)
+		data, contentType, downloadErr := a.SupportSvc.DownloadTicketCommentAttachmentWithAuth(ticketID, commentID, attachmentID, a.supportCallAuth())
 		if downloadErr != nil {
 			return payload{}, downloadErr
 		}
@@ -317,7 +317,7 @@ func (a *App) TicketCommentAttachmentSettings() (json.RawMessage, error) {
 		return nil, err
 	}
 	settings, err := supportReadOrLocal(a, "support:comment_attachment_settings", nil, func() (appsupport.TicketAttachmentSettings, error) {
-		return a.SupportSvc.GetTicketCommentAttachmentSettings()
+		return a.SupportSvc.GetTicketCommentAttachmentSettingsWithAuth(a.supportCallAuth())
 	})
 	if err != nil {
 		return nil, err
@@ -330,7 +330,7 @@ func (a *App) AddTicketCommentWithOptions(ticketID, content string) (TicketComme
 		return TicketComment{}, err
 	}
 	return supportWriteOrLocal(a, "support:comment_add", map[string]any{"ticketId": ticketID, "content": content}, func() (TicketComment, error) {
-		return a.SupportSvc.AddTicketCommentWithOptions(ticketID, content)
+		return a.SupportSvc.AddTicketCommentWithOptionsAuth(ticketID, content, a.supportCallAuth())
 	})
 }
 
@@ -339,7 +339,8 @@ func (a *App) AddTicketComment(ticketID, author, content string) error {
 		return err
 	}
 	_, err := supportWriteOrLocal(a, "support:comment_add_legacy", map[string]any{"ticketId": ticketID, "author": author, "content": content}, func() (struct{}, error) {
-		return struct{}{}, a.SupportSvc.AddTicketComment(ticketID, author, content)
+		_, err := a.SupportSvc.AddTicketCommentWithOptionsAuth(ticketID, content, a.supportCallAuth())
+		return struct{}{}, err
 	})
 	return err
 }
@@ -379,7 +380,7 @@ func (a *App) CloseSupportTicket(ticketID string, input CloseTicketInput) (APITi
 		return APITicket{}, err
 	}
 	return supportWriteOrLocal(a, "support:close", map[string]any{"ticketId": ticketID, "input": input}, func() (APITicket, error) {
-		return a.SupportSvc.CloseSupportTicket(ticketID, input)
+		return a.SupportSvc.CloseSupportTicketWithAuth(ticketID, input, a.supportCallAuth())
 	})
 }
 
@@ -391,7 +392,7 @@ func (a *App) ReopenAgentTicket(ticketID, reason string) (json.RawMessage, error
 		return nil, err
 	}
 	ticket, err := supportWriteOrLocal(a, "support:reopen", map[string]any{"ticketId": ticketID, "reason": reason}, func() (APITicket, error) {
-		return a.SupportSvc.ReopenSupportTicket(ticketID, reason)
+		return a.SupportSvc.ReopenSupportTicketWithAuth(ticketID, reason, a.supportCallAuth())
 	})
 	if err != nil {
 		return nil, err
@@ -406,7 +407,7 @@ func (a *App) RateAgentTicket(ticketID string, rating int, feedback string) (jso
 		return nil, err
 	}
 	ticket, err := supportWriteOrLocal(a, "support:rate", map[string]any{"ticketId": ticketID, "rating": float64(rating), "feedback": feedback}, func() (APITicket, error) {
-		return a.SupportSvc.RateSupportTicket(ticketID, rating, feedback)
+		return a.SupportSvc.RateSupportTicketWithAuth(ticketID, rating, feedback, a.supportCallAuth())
 	})
 	if err != nil {
 		return nil, err
@@ -421,7 +422,7 @@ func (a *App) ReopenSupportTicket(ticketID string) (APITicket, error) {
 		return APITicket{}, err
 	}
 	return supportWriteOrLocal(a, "support:reopen", map[string]any{"ticketId": ticketID}, func() (APITicket, error) {
-		return a.SupportSvc.ReopenSupportTicket(ticketID, "")
+		return a.SupportSvc.ReopenSupportTicketWithAuth(ticketID, "", a.supportCallAuth())
 	})
 }
 
@@ -432,7 +433,7 @@ func (a *App) RateSupportTicket(ticketID string, rating int, feedback string) (A
 		return APITicket{}, err
 	}
 	return supportWriteOrLocal(a, "support:rate", map[string]any{"ticketId": ticketID, "rating": float64(rating), "feedback": feedback}, func() (APITicket, error) {
-		return a.SupportSvc.RateSupportTicket(ticketID, rating, feedback)
+		return a.SupportSvc.RateSupportTicketWithAuth(ticketID, rating, feedback, a.supportCallAuth())
 	})
 }
 

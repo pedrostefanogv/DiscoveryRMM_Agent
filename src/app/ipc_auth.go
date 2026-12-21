@@ -381,6 +381,7 @@ var ipcKnownMutatingMethods = map[string]struct{}{
 	"supportchat:upload":                 {},
 	"supportchat:end":                    {},
 	"supportchat:respond_invite":         {},
+	"supportchat:reset":                  {},
 	// Chamadas de suporte: o proxy HTTP pode fazer POST (accept/join/heartbeat/
 	// end/...). Admin obrigatório também para GET /current — é pela mesma RPC.
 	"supportcall:request":                 {},
@@ -419,7 +420,20 @@ var ipcKnownMutatingMethods = map[string]struct{}{
 	"p2p:sync_bootstrap":     {},
 	"sensors:run_now":        {},
 	"sensors:refresh_policy": {},
+	"portal:ssoStart":        {},
+	"portal:ssoExchange":     {},
+	"portal:ssoRefresh":      {},
+	"portal:ssoLogout":       {},
+	"portal:adAssert":        {},
 }
+
+var ipcKnownMutatingMethodsLower = func() map[string]struct{} {
+	out := make(map[string]struct{}, len(ipcKnownMutatingMethods))
+	for k := range ipcKnownMutatingMethods {
+		out[strings.ToLower(strings.TrimSpace(k))] = struct{}{}
+	}
+	return out
+}()
 
 // isIPCMutatingMethod classifica um método RPC como mutante (exige canal
 // admin + token) ou leitura. Tudo que não casa é leitura — preserva o caminho
@@ -429,7 +443,7 @@ func isIPCMutatingMethod(method string) bool {
 	if m == "" {
 		return false
 	}
-	if _, ok := ipcKnownMutatingMethods[m]; ok {
+	if _, ok := ipcKnownMutatingMethodsLower[m]; ok {
 		return true
 	}
 	suffix := m

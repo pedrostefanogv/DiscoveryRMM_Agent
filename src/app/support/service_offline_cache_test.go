@@ -537,3 +537,227 @@ func TestCleanupOldKnowledgeScope_RemovesMeta(t *testing.T) {
 		t.Fatal("data do backup do escopo anterior deveria ter sido removida")
 	}
 }
+
+func waitForCacheKey(t *testing.T, db *memCacheDB, key string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		db.mu.Lock()
+		_, ok := db.data[key]
+		db.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("chave esperada não foi gravada no cache a tempo: %s", key)
+}
+
+func waitForPrefetchIdle(t *testing.T, svc *Service) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.ticketsPrefetchMu.Lock()
+		busy := svc.ticketsPrefetching
+		svc.ticketsPrefetchMu.Unlock()
+		if !busy {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("prefetch de chamados não finalizou a tempo")
+}
+
+func TestMultiUserOfflineCache_IsolatesAllTicketDataAndNeverLeaksTokens(t *testing.T) {
+	const (
+		ticketSharedID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		ticketAliceID  = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+		ticketBobID    = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+		ticketMachID   = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+		tokAlice = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJjdS1hbGljZSJ9.sig_alice_secret"
+		tokBob   = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJjdS1ib2IifQ.sig_bob_secret"
+	)
+
+	authAlice := CallAuth{ClientUserAccessToken: tokAlice, ClientUserID: "cu-alice"}
+	authBob := CallAuth{ClientUserAccessToken: tokBob, ClientUserID: "cu-bob"}
+	authMachine := CallAuth{}
+
+	var mu sync.Mutex
+	seenUserHeaders := []string{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := r.URL.Path
+		if strings.HasSuffix(p, "/configuration") {
+			_, _ = w.Write([]byte(`{"agentId":"` + lifecycleAgentID + `","clientId":"client-1","siteId":"site-1"}`))
+			return
+		}
+
+		userHdr := r.Header.Get("X-Client-User-Token")
+		mu.Lock()
+		seenUserHeaders = append(seenUserHeaders, userHdr)
+		mu.Unlock()
+
+		var actor string
+		switch userHdr {
+		case "Bearer " + tokAlice:
+			actor = "alice"
+		case "Bearer " + tokBob:
+			actor = "bob"
+		case "":
+			actor = "machine"
+		default:
+			http.Error(w, "unexpected token", http.StatusUnauthorized)
+			return
+		}
+
+		switch {
+		case p == "/api/v1/agent-auth/me/tickets":
+			switch actor {
+			case "alice":
+				_, _ = w.Write([]byte(`[{"id":"` + ticketAliceID + `","title":"Alice Ticket","updatedAt":"2026-01-01T00:00:00Z"},{"id":"` + ticketSharedID + `","title":"Shared Alice View","updatedAt":"2026-01-01T00:00:00Z"}]`))
+			case "bob":
+				_, _ = w.Write([]byte(`[{"id":"` + ticketBobID + `","title":"Bob Ticket","updatedAt":"2026-01-01T00:00:00Z"},{"id":"` + ticketSharedID + `","title":"Shared Bob View","updatedAt":"2026-01-01T00:00:00Z"}]`))
+			case "machine":
+				_, _ = w.Write([]byte(`[{"id":"` + ticketMachID + `","title":"Machine Ticket","updatedAt":"2026-01-01T00:00:00Z"},{"id":"` + ticketSharedID + `","title":"Shared Machine View","updatedAt":"2026-01-01T00:00:00Z"}]`))
+			}
+		case strings.HasSuffix(p, "/comments"):
+			_, _ = w.Write([]byte(`[{"id":"c-` + actor + `","author":"` + actor + `","content":"comment for ` + actor + `","isInternal":false}]`))
+		case strings.HasSuffix(p, "/fields"):
+			_, _ = w.Write([]byte(`[{"definitionId":"d-1","label":"Owner","dataType":"Text","valueJson":"\"` + actor + `\""}]`))
+		case strings.HasSuffix(p, "/answers"):
+			_, _ = w.Write([]byte(`[{"id":"a-1","questionKey":"owner","questionLabel":"Owner","valueText":"` + actor + `"}]`))
+		case strings.HasPrefix(p, "/api/v1/agent-auth/me/tickets/"):
+			id := strings.TrimPrefix(p, "/api/v1/agent-auth/me/tickets/")
+			_, _ = w.Write([]byte(`{"id":"` + id + `","title":"Detail ` + actor + ` ` + id[:8] + `"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	cfg := offlineConfig(strings.TrimPrefix(srv.URL, "http://"))
+	db := newMemCacheDB()
+	svc := NewService(Options{DB: db, DebugConfig: func() debug.Config { return cfg }})
+
+	// 1. Machine fallback, Alice, and Bob all fetch online and prefetch details/comments/fields/answers.
+	for _, tc := range []struct {
+		name      string
+		auth      CallAuth
+		userScope string
+		ticketID  string
+	}{
+		{"machine", authMachine, "machine", ticketMachID},
+		{"alice", authAlice, "u:cu-alice", ticketAliceID},
+		{"bob", authBob, "u:cu-bob", ticketBobID},
+	} {
+		list, err := svc.GetSupportTicketListWithAuth(tc.auth)
+		if err != nil {
+			t.Fatalf("%s online list failed: %v", tc.name, err)
+		}
+		if len(list.Tickets) != 2 || list.Tickets[0].ID != tc.ticketID {
+			t.Fatalf("%s online list mismatch: %+v", tc.name, list.Tickets)
+		}
+		waitForCacheKey(t, db, ticketAnswersBackupKeyForScope(cfg, tc.ticketID, tc.userScope))
+		waitForCacheKey(t, db, ticketAnswersBackupKeyForScope(cfg, ticketSharedID, tc.userScope))
+		waitForPrefetchIdle(t, svc)
+	}
+
+	// Verify X-Client-User-Token was sent on HTTP requests and NEVER persisted to cache DB.
+	mu.Lock()
+	headersCopy := append([]string(nil), seenUserHeaders...)
+	mu.Unlock()
+	var sawAliceHdr, sawBobHdr, sawEmptyHdr bool
+	for _, h := range headersCopy {
+		switch h {
+		case "Bearer " + tokAlice:
+			sawAliceHdr = true
+		case "Bearer " + tokBob:
+			sawBobHdr = true
+		case "":
+			sawEmptyHdr = true
+		}
+	}
+	if !sawAliceHdr || !sawBobHdr || !sawEmptyHdr {
+		t.Fatalf("expected X-Client-User-Token headers for alice, bob, and machine; alice=%v bob=%v machine=%v", sawAliceHdr, sawBobHdr, sawEmptyHdr)
+	}
+
+	db.mu.Lock()
+	for k, v := range db.data {
+		if strings.Contains(k, tokAlice) || strings.Contains(k, tokBob) ||
+			strings.Contains(string(v), tokAlice) || strings.Contains(string(v), tokBob) {
+			db.mu.Unlock()
+			t.Fatalf("user access token leaked into cache DB entry %q: %s", k, string(v))
+		}
+	}
+	db.mu.Unlock()
+
+	// Verify prefetch bookkeeping partitioned by userScope + ":" + ticketId.
+	svc.ticketsPrefetchMu.Lock()
+	_, hasSharedAlice := svc.ticketsPrefetched["u:cu-alice:"+ticketSharedID]
+	_, hasSharedBob := svc.ticketsPrefetched["u:cu-bob:"+ticketSharedID]
+	_, hasSharedMach := svc.ticketsPrefetched["machine:"+ticketSharedID]
+	svc.ticketsPrefetchMu.Unlock()
+	if !hasSharedAlice || !hasSharedBob || !hasSharedMach {
+		t.Fatalf("expected distinct prefetch keys per userScope, got alice=%v bob=%v machine=%v", hasSharedAlice, hasSharedBob, hasSharedMach)
+	}
+
+	// 2. Take server offline: Bob's earlier login/prefetch must NOT wipe Alice's or machine's offline cache,
+	//    and each identity sees ONLY its own cached tickets, details, comments, fields, and answers.
+	srv.Close()
+
+	checkOfflineActor := func(name string, auth CallAuth, wantTicketID, wantSharedTitle, wantActorStr, forbiddenTicketID string) {
+		t.Helper()
+		list, err := svc.GetSupportTicketListWithAuth(auth)
+		if err != nil {
+			t.Fatalf("%s offline list failed: %v", name, err)
+		}
+		if !list.Stale || len(list.Tickets) != 2 || list.Tickets[0].ID != wantTicketID || list.Tickets[1].Title != wantSharedTitle {
+			t.Fatalf("%s offline list leaked/corrupted: %+v", name, list)
+		}
+
+		detail, err := svc.GetSupportTicketDetailsWithAuth(ticketSharedID, auth)
+		if err != nil || !strings.Contains(detail.Title, wantActorStr) {
+			t.Fatalf("%s offline detail mismatch: detail=%+v err=%v", name, detail, err)
+		}
+		comments, err := svc.GetTicketCommentsWithAuth(ticketSharedID, auth)
+		if err != nil || len(comments) != 1 || comments[0].Content != "comment for "+wantActorStr {
+			t.Fatalf("%s offline comments mismatch: comments=%+v err=%v", name, comments, err)
+		}
+		fields, err := svc.GetTicketFieldsWithAuth(ticketSharedID, auth)
+		if err != nil || len(fields) != 1 || fields[0].ValueJSON == nil || *fields[0].ValueJSON != `"`+wantActorStr+`"` {
+			t.Fatalf("%s offline fields mismatch: fields=%+v err=%v", name, fields, err)
+		}
+		answers, err := svc.GetTicketAnswersWithAuth(ticketSharedID, auth)
+		if err != nil || len(answers) != 1 || answers[0].ValueText != wantActorStr {
+			t.Fatalf("%s offline answers mismatch: answers=%+v err=%v", name, answers, err)
+		}
+
+		// Cross-user isolation: requesting another user's ticket ID offline must fail, never leak!
+		if _, err := svc.GetSupportTicketDetailsWithAuth(forbiddenTicketID, auth); err == nil {
+			t.Fatalf("%s offline detail leaked forbidden ticket %s", name, forbiddenTicketID)
+		}
+		if _, err := svc.GetTicketCommentsWithAuth(forbiddenTicketID, auth); err == nil {
+			t.Fatalf("%s offline comments leaked forbidden ticket %s", name, forbiddenTicketID)
+		}
+		if _, err := svc.GetTicketFieldsWithAuth(forbiddenTicketID, auth); err == nil {
+			t.Fatalf("%s offline fields leaked forbidden ticket %s", name, forbiddenTicketID)
+		}
+		if _, err := svc.GetTicketAnswersWithAuth(forbiddenTicketID, auth); err == nil {
+			t.Fatalf("%s offline answers leaked forbidden ticket %s", name, forbiddenTicketID)
+		}
+	}
+
+	checkOfflineActor("alice", authAlice, ticketAliceID, "Shared Alice View", "alice", ticketBobID)
+	checkOfflineActor("bob", authBob, ticketBobID, "Shared Bob View", "bob", ticketAliceID)
+	checkOfflineActor("machine", authMachine, ticketMachID, "Shared Machine View", "machine", ticketAliceID)
+
+	// 3. Opaque token without ClientUserID or JWT sub must NEVER read or write "machine" cache.
+	opaqueAuth := CallAuth{ClientUserAccessToken: "opaque-token-without-sub"}
+	if _, err := svc.GetSupportTicketListWithAuth(opaqueAuth); err == nil {
+		t.Fatal("opaque user token without sub must not fall back to machine offline ticket list")
+	}
+	if _, err := svc.GetSupportTicketDetailsWithAuth(ticketMachID, opaqueAuth); err == nil {
+		t.Fatal("opaque user token without sub must not read machine offline ticket details")
+	}
+}

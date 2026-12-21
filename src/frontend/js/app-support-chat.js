@@ -1129,6 +1129,53 @@
     return statePart;
   }
 
+  var lastPortalAuthUserId = "";
+  var lastPortalAuthStatus = "";
+  var snapshotRequestedSession = "";
+
+  function clearThumbnailCache() {
+    Object.keys(thumbnailUrls).forEach(function (id) {
+      if (thumbnailUrls[id]) {
+        try { URL.revokeObjectURL(thumbnailUrls[id]); } catch (_) {}
+      }
+    });
+    thumbnailUrls = {};
+    thumbnailFailed = {};
+    thumbnailOrder = [];
+    savedAttachmentPaths = {};
+    pendingAttachmentSaves = {};
+  }
+
+  function resetChatTranscript() {
+    closeAttachmentViewer();
+    clearThumbnailCache();
+    state.status = "none";
+    state.hasSession = false;
+    state.chatSessionId = "";
+    state.liveSession = "";
+    state.sessionState = {};
+    state.messages = [];
+    state.pending = [];
+    state.ticketId = "";
+    state.ticketTitle = "";
+    state.supportName = "";
+    state.comments = [];
+    state.commentsLoadedFor = "";
+    state.commentsLoading = false;
+    state.commentsOpen = false;
+    state.lastSnapshotError = false;
+    applyState._lastCount = 0;
+    snapshotRequestedSession = "";
+    if (els.assistedAction) {
+      els.assistedAction.hidden = true;
+      els.assistedAction.innerHTML = "";
+    }
+    if (els.typingIndicator) {
+      els.typingIndicator.hidden = true;
+      els.typingIndicator.textContent = "";
+    }
+  }
+
   /**
    * applyState aplica um snapshot/evento de estado de forma MONOTÔNICA por
    * sessão. O evento `supportchat:state` e o resultado de `SupportChatRefresh`
@@ -1157,11 +1204,22 @@
     var nextStatus = next.status || "none";
     var nextSession = String(next.sessionId || "");
 
-    // "ended" é TERMINAL para a conversa exibida: snapshot sem sessão ou evento
-    // atrasado não pode devolver a UI para "sem conversa". Sem esta guarda o
-    // chip/serviço oscilava ("encerrado" x "sem conversa") e o campo ficava
-    // desabilitado enquanto o usuário ainda lia o histórico. Uma sessão NOVA
-    // (sessionId diferente) continua liberada.
+    // "none" sem sessão explícita (logout, troca de usuário em PC compartilhado,
+    // reset do serviço) limpa qualquer conversa/metadados anteriores, inclusive
+    // se a UI ainda estava exibindo uma sessão "ended".
+    if (nextStatus === "none" && !nextSession && !next.hasSession) {
+      resetChatTranscript();
+      if (next.realtime && typeof next.realtime.active === "boolean") {
+        state.connected = next.realtime.active;
+      }
+      recomputeLink();
+      render();
+      updateSupportChatTabSurface();
+      return;
+    }
+
+    // "ended" é TERMINAL para a conversa exibida: evento atrasado da mesma
+    // sessão (ex.: `waiting`/`active` fora de ordem) não reabre a conversa.
     if (state.status === "ended" && nextStatus !== "ended" &&
         (!nextSession || nextSession === state.chatSessionId)) {
       if (next.realtime && typeof next.realtime.active === "boolean") {
@@ -2154,7 +2212,7 @@
     // O handler de estado NÃO pode pedir um snapshot a cada evento: refresh()
     // emite supportchat:state e o handler pedia outro refresh — loop contínuo
     // de GET /active + re-render (flicker/"friz" e carga no servidor).
-    var snapshotRequestedSession = "";
+    snapshotRequestedSession = "";
     window.wails.on("supportchat:state", function (payload) {
       applyState(payload);
       // Só falta snapshot quando a conversa está ATIVA e o evento chegou sem
@@ -2222,6 +2280,32 @@
       if (!payload || !state.chatSessionId) return;
       if (payload.sessionId && payload.sessionId !== state.chatSessionId) return;
       showAssistedActionCard(payload);
+    });
+
+    window.wails.on("portal:auth_changed", function (payload) {
+      var auth = Array.isArray(payload) ? payload[0] : payload;
+      var nextUid = auth && auth.user && auth.user.id ? String(auth.user.id) : "";
+      var nextStatus = auth && auth.status ? String(auth.status) : "";
+      var prevUid = lastPortalAuthUserId;
+      var prevStatus = lastPortalAuthStatus;
+      lastPortalAuthUserId = nextUid;
+      lastPortalAuthStatus = nextStatus;
+
+      var userSwitchedOrLoggedOut =
+        (prevUid !== "" && nextUid !== prevUid) ||
+        (prevStatus === "authenticated" && nextStatus !== "authenticated") ||
+        (nextStatus === "unauthenticated" && state.status === "ended") ||
+        (!auth && (state.status === "ended" || state.messages.length > 0 || state.ticketId));
+
+      if (userSwitchedOrLoggedOut) {
+        resetChatTranscript();
+        recomputeLink();
+        render();
+        updateSupportChatTabSurface();
+      }
+      if (state.status === "active" || state.status === "waiting" || EMBEDDED_IN_MAIN_WINDOW) {
+        requestSnapshotSoon(true);
+      }
     });
   }
 
@@ -2526,6 +2610,14 @@
     }
     applyState({ status: "none", connected: false, messages: [] });
 
+    call("GetPortalAuthState")
+      .then(function (auth) {
+        if (!auth) return;
+        lastPortalAuthStatus = auth.status ? String(auth.status) : "";
+        lastPortalAuthUserId = auth.user && auth.user.id ? String(auth.user.id) : "";
+      })
+      .catch(function () {});
+
     // EMBUTIDO (janela principal): o boot NÃO é "janela do chat aberta" —
     // beginOpening + retries eram o custo de NASCIMENTO da janela dedicada.
     // O snapshot inicial roda APÓS o applyState inicial (contrato do
@@ -2562,7 +2654,14 @@
     // agendaria retries de "abertura" sem janela nenhuma.
     if (!EMBEDDED_IN_MAIN_WINDOW) {
       refresh().catch(function (err) {
-        showBanner("Não foi possível carregar a conversa: " + describe(err));
+        var msg = String(err || "");
+        if (msg.indexOf("end_user_auth_required") >= 0) {
+          showBanner("Entre com sua conta corporativa na aba Suporte para acessar o chat.");
+        } else if (msg.indexOf("cross_tenant_user_mismatch") >= 0) {
+          showBanner("Conta corporativa incompatível com este dispositivo. Troque o usuário na aba Suporte.");
+        } else {
+          showBanner("Não foi possível carregar a conversa: " + describe(err));
+        }
       });
     }
   }

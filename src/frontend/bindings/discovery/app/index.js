@@ -49,6 +49,7 @@ export {
     P2PPeerView,
     P2PSeedPlan,
     P2PSeedPlanRecommendation,
+    PortalAuthState,
     RealtimeStatus,
     RuntimeFlags,
     StatusOverview,

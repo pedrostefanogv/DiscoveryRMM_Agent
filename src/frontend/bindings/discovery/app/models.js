@@ -29,6 +29,9 @@ import * as p2p$0 from "./p2p/models.js";
 import * as p2pmeta$0 from "./p2pmeta/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as portalauth$0 from "./portalauth/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as hardwareid$0 from "./services/hardwareid/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -1122,6 +1125,12 @@ export const P2PSeedPlanRecommendation = p2pmeta$0.SeedPlanRecommendation;
 
 /**
  * @typedef {p2pmeta$0.SeedPlanRecommendation} P2PSeedPlanRecommendation
+ */
+
+export const PortalAuthState = portalauth$0.AuthState;
+
+/**
+ * @typedef {portalauth$0.AuthState} PortalAuthState
  */
 
 export const RealtimeStatus = debug$0.RealtimeStatus;

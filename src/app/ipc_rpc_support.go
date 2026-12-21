@@ -95,46 +95,77 @@ func (a *App) ipcRPCSupportAgentInfoJSON() map[string]any {
 	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetAgentInfoJSON() })
 }
 
+func ipcRPCSupportAuth(payload map[string]any) appsupport.CallAuth {
+	if payload == nil {
+		return appsupport.CallAuth{}
+	}
+	return appsupport.CallAuth{
+		ClientUserAccessToken: ipcRPCString(payload, "clientUserAccessToken"),
+		ClientUserID:          ipcRPCString(payload, "clientUserId"),
+	}
+}
+
 func (a *App) ipcRPCSupportTicketList() map[string]any {
-	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetSupportTicketList() })
+	return a.ipcRPCSupportTicketListWithPayload(nil)
+}
+
+func (a *App) ipcRPCSupportTicketListWithPayload(payload map[string]any) map[string]any {
+	auth := ipcRPCSupportAuth(payload)
+	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetSupportTicketListWithAuth(auth) })
 }
 
 func (a *App) ipcRPCSupportTicket(payload map[string]any) map[string]any {
 	ticketID := ipcRPCString(payload, "ticketId")
-	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetSupportTicketDetails(ticketID) })
+	auth := ipcRPCSupportAuth(payload)
+	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetSupportTicketDetailsWithAuth(ticketID, auth) })
 }
 
 func (a *App) ipcRPCSupportTicketFields(payload map[string]any) map[string]any {
 	ticketID := ipcRPCString(payload, "ticketId")
-	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketFields(ticketID) })
+	auth := ipcRPCSupportAuth(payload)
+	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketFieldsWithAuth(ticketID, auth) })
 }
 
 func (a *App) ipcRPCSupportTicketAnswers(payload map[string]any) map[string]any {
 	ticketID := ipcRPCString(payload, "ticketId")
-	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketAnswers(ticketID) })
+	auth := ipcRPCSupportAuth(payload)
+	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketAnswersWithAuth(ticketID, auth) })
 }
 
 func (a *App) ipcRPCSupportComments(payload map[string]any) map[string]any {
 	ticketID := ipcRPCString(payload, "ticketId")
-	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketComments(ticketID) })
+	auth := ipcRPCSupportAuth(payload)
+	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketCommentsWithAuth(ticketID, auth) })
 }
 
 func (a *App) ipcRPCSupportOptions() map[string]any {
-	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketOptions() })
+	return a.ipcRPCSupportOptionsWithPayload(nil)
+}
+
+func (a *App) ipcRPCSupportOptionsWithPayload(payload map[string]any) map[string]any {
+	auth := ipcRPCSupportAuth(payload)
+	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketOptionsWithAuth(auth) })
 }
 
 func (a *App) ipcRPCSupportDepartmentFields(payload map[string]any) map[string]any {
 	departmentID := ipcRPCString(payload, "departmentId")
-	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketDepartmentFields(departmentID) })
+	auth := ipcRPCSupportAuth(payload)
+	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketDepartmentFieldsWithAuth(departmentID, auth) })
 }
 
 func (a *App) ipcRPCSupportDepartmentFormSchema(payload map[string]any) map[string]any {
 	departmentID := ipcRPCString(payload, "departmentId")
-	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketDepartmentFormSchema(departmentID) })
+	auth := ipcRPCSupportAuth(payload)
+	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketDepartmentFormSchemaWithAuth(departmentID, auth) })
 }
 
 func (a *App) ipcRPCSupportWorkflowStates() map[string]any {
-	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketWorkflowStates() })
+	return a.ipcRPCSupportWorkflowStatesWithPayload(nil)
+}
+
+func (a *App) ipcRPCSupportWorkflowStatesWithPayload(payload map[string]any) map[string]any {
+	auth := ipcRPCSupportAuth(payload)
+	return a.ipcRPCSupportCall(func() (any, error) { return a.SupportSvc.GetTicketWorkflowStatesWithAuth(auth) })
 }
 
 func (a *App) ipcRPCSupportTemplates() map[string]any {
@@ -160,7 +191,7 @@ func (a *App) ipcRPCSupportCreate(payload map[string]any) map[string]any {
 	if err := ipcRPCDecodeInput(payload, "input", &input); err != nil {
 		return ipcRPCError(err)
 	}
-	ticket, err := a.SupportSvc.CreateSupportTicket(input)
+	ticket, err := a.SupportSvc.CreateSupportTicketWithAuth(input, ipcRPCSupportAuth(payload))
 	if err != nil {
 		return ipcRPCError(err)
 	}
@@ -170,17 +201,19 @@ func (a *App) ipcRPCSupportCreate(payload map[string]any) map[string]any {
 func (a *App) ipcRPCSupportAddComment(payload map[string]any) map[string]any {
 	ticketID := ipcRPCString(payload, "ticketId")
 	content, _ := payload["content"].(string)
+	auth := ipcRPCSupportAuth(payload)
 	return a.ipcRPCSupportCall(func() (any, error) {
-		return a.SupportSvc.AddTicketCommentWithOptions(ticketID, content)
+		return a.SupportSvc.AddTicketCommentWithOptionsAuth(ticketID, content, auth)
 	})
 }
 
 func (a *App) ipcRPCSupportAddCommentLegacy(payload map[string]any) map[string]any {
 	ticketID := ipcRPCString(payload, "ticketId")
-	author := ipcRPCString(payload, "author")
 	content, _ := payload["content"].(string)
+	auth := ipcRPCSupportAuth(payload)
 	return a.ipcRPCSupportCall(func() (any, error) {
-		return struct{}{}, a.SupportSvc.AddTicketComment(ticketID, author, content)
+		_, err := a.SupportSvc.AddTicketCommentWithOptionsAuth(ticketID, content, auth)
+		return struct{}{}, err
 	})
 }
 
@@ -215,7 +248,7 @@ func (a *App) ipcRPCSupportTicketAttachmentUpload(payload map[string]any) map[st
 	if err != nil {
 		return ipcRPCError(fmt.Errorf("anexo inválido: %w", err))
 	}
-	attachmentID, err := a.SupportSvc.UploadTicketAttachment(ticketID, fileName, contentType, data)
+	attachmentID, err := a.SupportSvc.UploadTicketAttachmentWithAuth(ticketID, fileName, contentType, data, ipcRPCSupportAuth(payload))
 	if err != nil {
 		return ipcRPCError(err)
 	}
@@ -226,8 +259,8 @@ func (a *App) ipcRPCSupportTicketAttachmentDownload(payload map[string]any) map[
 	if err := a.requireSupportSvc(); err != nil {
 		return ipcRPCError(err)
 	}
-	data, contentType, err := a.SupportSvc.DownloadTicketAttachment(
-		ipcRPCString(payload, "ticketId"), ipcRPCString(payload, "attachmentId"))
+	data, contentType, err := a.SupportSvc.DownloadTicketAttachmentWithAuth(
+		ipcRPCString(payload, "ticketId"), ipcRPCString(payload, "attachmentId"), ipcRPCSupportAuth(payload))
 	if err != nil {
 		return ipcRPCError(err)
 	}
@@ -241,7 +274,7 @@ func (a *App) ipcRPCSupportTicketAttachmentSettings(payload map[string]any) map[
 	if err := a.requireSupportSvc(); err != nil {
 		return ipcRPCError(err)
 	}
-	settings, err := a.SupportSvc.GetTicketAttachmentSettings()
+	settings, err := a.SupportSvc.GetTicketAttachmentSettingsWithAuth(ipcRPCSupportAuth(payload))
 	if err != nil {
 		return ipcRPCError(err)
 	}
@@ -258,7 +291,7 @@ func (a *App) ipcRPCSupportTicketAttachmentsAll(payload map[string]any) map[stri
 	if err := a.requireSupportSvc(); err != nil {
 		return ipcRPCError(err)
 	}
-	items, err := a.SupportSvc.GetTicketAttachments(ipcRPCString(payload, "ticketId"))
+	items, err := a.SupportSvc.GetTicketAttachmentsWithAuth(ipcRPCString(payload, "ticketId"), ipcRPCSupportAuth(payload))
 	if err != nil {
 		return ipcRPCError(err)
 	}
@@ -300,8 +333,8 @@ func (a *App) ipcRPCSupportTicketAttachmentSave(payload map[string]any) map[stri
 	if err != nil {
 		return ipcRPCError(err)
 	}
-	if err := a.SupportSvc.DownloadTicketAttachmentToFile(
-		ipcRPCString(payload, "ticketId"), ipcRPCString(payload, "attachmentId"), target); err != nil {
+	if err := a.SupportSvc.DownloadTicketAttachmentToFileWithAuth(
+		ipcRPCString(payload, "ticketId"), ipcRPCString(payload, "attachmentId"), target, ipcRPCSupportAuth(payload)); err != nil {
 		return ipcRPCError(err)
 	}
 	return ipcRPCResult(map[string]any{"path": target})
@@ -315,11 +348,12 @@ func (a *App) ipcRPCSupportCommentAttachmentSave(payload map[string]any) map[str
 	if err != nil {
 		return ipcRPCError(err)
 	}
-	if err := a.SupportSvc.DownloadTicketCommentAttachmentToFile(
+	if err := a.SupportSvc.DownloadTicketCommentAttachmentToFileWithAuth(
 		ipcRPCString(payload, "ticketId"),
 		ipcRPCString(payload, "commentId"),
 		ipcRPCString(payload, "attachmentId"),
-		target); err != nil {
+		target,
+		ipcRPCSupportAuth(payload)); err != nil {
 		return ipcRPCError(err)
 	}
 	return ipcRPCResult(map[string]any{"path": target})
@@ -335,12 +369,13 @@ func (a *App) ipcRPCSupportCommentAttachmentUpload(payload map[string]any) map[s
 	if err != nil {
 		return ipcRPCError(fmt.Errorf("anexo inválido: %w", err))
 	}
-	attachmentID, err := a.SupportSvc.UploadTicketCommentAttachment(
+	attachmentID, err := a.SupportSvc.UploadTicketCommentAttachmentWithAuth(
 		ipcRPCString(payload, "ticketId"),
 		ipcRPCString(payload, "commentId"),
 		ipcRPCString(payload, "fileName"),
 		ipcRPCString(payload, "contentType"),
-		data)
+		data,
+		ipcRPCSupportAuth(payload))
 	if err != nil {
 		return ipcRPCError(err)
 	}
@@ -351,10 +386,11 @@ func (a *App) ipcRPCSupportCommentAttachmentDownload(payload map[string]any) map
 	if err := a.requireSupportSvc(); err != nil {
 		return ipcRPCError(err)
 	}
-	data, contentType, err := a.SupportSvc.DownloadTicketCommentAttachment(
+	data, contentType, err := a.SupportSvc.DownloadTicketCommentAttachmentWithAuth(
 		ipcRPCString(payload, "ticketId"),
 		ipcRPCString(payload, "commentId"),
-		ipcRPCString(payload, "attachmentId"))
+		ipcRPCString(payload, "attachmentId"),
+		ipcRPCSupportAuth(payload))
 	if err != nil {
 		return ipcRPCError(err)
 	}
@@ -368,7 +404,7 @@ func (a *App) ipcRPCSupportCommentAttachmentSettings(payload map[string]any) map
 	if err := a.requireSupportSvc(); err != nil {
 		return ipcRPCError(err)
 	}
-	settings, err := a.SupportSvc.GetTicketCommentAttachmentSettings()
+	settings, err := a.SupportSvc.GetTicketCommentAttachmentSettingsWithAuth(ipcRPCSupportAuth(payload))
 	if err != nil {
 		return ipcRPCError(err)
 	}
@@ -384,7 +420,7 @@ func (a *App) ipcRPCSupportClose(payload map[string]any) map[string]any {
 	if err := ipcRPCDecodeInput(payload, "input", &input); err != nil {
 		return ipcRPCError(err)
 	}
-	ticket, err := a.SupportSvc.CloseSupportTicket(ticketID, input)
+	ticket, err := a.SupportSvc.CloseSupportTicketWithAuth(ticketID, input, ipcRPCSupportAuth(payload))
 	if err != nil {
 		return ipcRPCError(err)
 	}
@@ -394,8 +430,9 @@ func (a *App) ipcRPCSupportClose(payload map[string]any) map[string]any {
 func (a *App) ipcRPCSupportReopen(payload map[string]any) map[string]any {
 	ticketID := ipcRPCString(payload, "ticketId")
 	reason := ipcRPCString(payload, "reason")
+	auth := ipcRPCSupportAuth(payload)
 	return a.ipcRPCSupportCall(func() (any, error) {
-		return a.SupportSvc.ReopenSupportTicket(ticketID, reason)
+		return a.SupportSvc.ReopenSupportTicketWithAuth(ticketID, reason, auth)
 	})
 }
 
@@ -403,8 +440,9 @@ func (a *App) ipcRPCSupportRate(payload map[string]any) map[string]any {
 	ticketID := ipcRPCString(payload, "ticketId")
 	rating := ipcRPCInt(payload, "rating")
 	feedback, _ := payload["feedback"].(string)
+	auth := ipcRPCSupportAuth(payload)
 	return a.ipcRPCSupportCall(func() (any, error) {
-		return a.SupportSvc.RateSupportTicket(ticketID, rating, feedback)
+		return a.SupportSvc.RateSupportTicketWithAuth(ticketID, rating, feedback, auth)
 	})
 }
 

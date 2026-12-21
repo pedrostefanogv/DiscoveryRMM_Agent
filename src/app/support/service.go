@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -168,6 +169,8 @@ type CloseTicketInput = supportmeta.CloseTicketInput
 type KnowledgeArticle = supportmeta.KnowledgeArticle
 
 type KnowledgePage = supportmeta.KnowledgePage
+
+type CallAuth = supportmeta.CallAuth
 
 // AgentInfoCache handles cached agent identity values.
 type AgentInfoCache interface {
@@ -532,7 +535,10 @@ func apiScheme(cfg debug.Config) string {
 // apenas dados locais (apiScheme/apiServer/agentId) — não depende de
 // clientId/siteId, que só existem depois de uma resposta do servidor. Assim o
 // backup continua legível mesmo quando /configuration está inacessível.
-func ticketListCacheKey(cfg debug.Config) string {
+// ticketScope é o escopo local (scheme/servidor/agentId) usado nas chaves.
+// Mantido sempre no nível da máquina para que cleanupOldTicketScope apague todo
+// o escopo anterior (incluindo todos os usuários em PC compartilhado).
+func ticketScope(cfg debug.Config) string {
 	parts := []string{
 		apiScheme(cfg),
 		strings.TrimSpace(strings.ToLower(cfg.ApiServer)),
@@ -541,40 +547,131 @@ func ticketListCacheKey(cfg debug.Config) string {
 	for i, p := range parts {
 		parts[i] = url.QueryEscape(p)
 	}
-	return "tickets:list:" + strings.Join(parts, ":")
+	return strings.Join(parts, ":")
 }
 
-// ticketScope é o escopo local (scheme/servidor/agentId) usado nas chaves.
-func ticketScope(cfg debug.Config) string {
-	return strings.TrimPrefix(ticketListCacheKey(cfg), "tickets:list:")
+// extractJWTSubjectUnverified lê apenas a claim "sub" do payload JWT em memória
+// como fallback de particionamento de cache quando ClientUserID não foi enviado.
+func extractJWTSubjectUnverified(tok string) string {
+	parts := strings.Split(strings.TrimSpace(tok), ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Sub string `json:"sub"`
+	}
+	if json.Unmarshal(raw, &claims) != nil {
+		return ""
+	}
+	return strings.TrimSpace(claims.Sub)
+}
+
+// normalizeUserScope define o segmento de usuário no cache offline:
+//   - sem usuário nem token -> "machine" (escopo legado da máquina), cacheAllowed=true
+//   - ClientUserID preenchido (ou "sub" extraível do JWT) -> "u:<id>", cacheAllowed=true
+//   - token presente sem ClientUserID/sub -> "", cacheAllowed=false (NUNCA vaza em "machine")
+func normalizeUserScope(auth CallAuth) (string, bool) {
+	uid := strings.TrimSpace(auth.ClientUserID)
+	if uid != "" {
+		return "u:" + url.QueryEscape(strings.ToLower(uid)), true
+	}
+	if tok := strings.TrimSpace(auth.ClientUserAccessToken); tok != "" {
+		if sub := extractJWTSubjectUnverified(tok); sub != "" {
+			return "u:" + url.QueryEscape(strings.ToLower(sub)), true
+		}
+		return "", false
+	}
+	return "machine", true
+}
+
+func setSupportAuthHeaders(req *http.Request, cfg debug.Config, agentIDOverride string, auth CallAuth) error {
+	aid := cfg.AgentID
+	if strings.TrimSpace(agentIDOverride) != "" {
+		aid = agentIDOverride
+	}
+	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, aid); err != nil {
+		return err
+	}
+	if tok := strings.TrimSpace(auth.ClientUserAccessToken); tok != "" {
+		req.Header.Set("X-Client-User-Token", "Bearer "+tok)
+	}
+	return nil
+}
+
+// ticketListCacheKey identifica a listagem de chamados desta instalação usando
+// apenas dados locais (apiScheme/apiServer/agentId) + escopo do usuário final.
+func ticketListCacheKeyForScope(cfg debug.Config, userScope string) string {
+	if strings.TrimSpace(userScope) == "" {
+		return ""
+	}
+	return "tickets:list:" + ticketScope(cfg) + ":" + userScope
+}
+
+func ticketListCacheKey(cfg debug.Config) string {
+	return ticketListCacheKeyForScope(cfg, "machine")
 }
 
 // ticketListBackupKey produz a chave do snapshot offline a partir da chave de
 // listagem. Fica FORA do prefixo "tickets:list:" para nunca ser confundido com
 // cache quente e sobreviver a limpezas de cache por prefixo.
 func ticketListBackupKey(cacheKey string) string {
+	if strings.TrimSpace(cacheKey) == "" {
+		return ""
+	}
 	return "tickets:backup:" + strings.TrimPrefix(cacheKey, "tickets:")
 }
 
+func ticketDetailBackupKeyForScope(cfg debug.Config, ticketID, userScope string) string {
+	if strings.TrimSpace(userScope) == "" {
+		return ""
+	}
+	return "tickets:backup:detail:" + ticketScope(cfg) + ":" + userScope + ":" + url.QueryEscape(strings.ToLower(strings.TrimSpace(ticketID)))
+}
+
 func ticketDetailBackupKey(cfg debug.Config, ticketID string) string {
-	return "tickets:backup:detail:" + ticketScope(cfg) + ":" + url.QueryEscape(strings.ToLower(strings.TrimSpace(ticketID)))
+	return ticketDetailBackupKeyForScope(cfg, ticketID, "machine")
+}
+
+func ticketCommentsBackupKeyForScope(cfg debug.Config, ticketID, userScope string) string {
+	if strings.TrimSpace(userScope) == "" {
+		return ""
+	}
+	return "tickets:backup:comments:" + ticketScope(cfg) + ":" + userScope + ":" + url.QueryEscape(strings.ToLower(strings.TrimSpace(ticketID)))
 }
 
 func ticketCommentsBackupKey(cfg debug.Config, ticketID string) string {
-	return "tickets:backup:comments:" + ticketScope(cfg) + ":" + url.QueryEscape(strings.ToLower(strings.TrimSpace(ticketID)))
+	return ticketCommentsBackupKeyForScope(cfg, ticketID, "machine")
+}
+
+func ticketFieldsBackupKeyForScope(cfg debug.Config, ticketID, userScope string) string {
+	if strings.TrimSpace(userScope) == "" {
+		return ""
+	}
+	return "tickets:backup:fields:" + ticketScope(cfg) + ":" + userScope + ":" + url.QueryEscape(strings.ToLower(strings.TrimSpace(ticketID)))
 }
 
 func ticketFieldsBackupKey(cfg debug.Config, ticketID string) string {
-	return "tickets:backup:fields:" + ticketScope(cfg) + ":" + url.QueryEscape(strings.ToLower(strings.TrimSpace(ticketID)))
+	return ticketFieldsBackupKeyForScope(cfg, ticketID, "machine")
+}
+
+func ticketAnswersBackupKeyForScope(cfg debug.Config, ticketID, userScope string) string {
+	if strings.TrimSpace(userScope) == "" {
+		return ""
+	}
+	return "tickets:backup:answers:" + ticketScope(cfg) + ":" + userScope + ":" + url.QueryEscape(strings.ToLower(strings.TrimSpace(ticketID)))
 }
 
 func ticketAnswersBackupKey(cfg debug.Config, ticketID string) string {
-	return "tickets:backup:answers:" + ticketScope(cfg) + ":" + url.QueryEscape(strings.ToLower(strings.TrimSpace(ticketID)))
+	return ticketAnswersBackupKeyForScope(cfg, ticketID, "machine")
 }
 
 // saveTicketBackup grava um snapshot local sem expiração (best-effort).
 func (s *Service) saveTicketBackup(key string, value any) {
-	if s.db == nil {
+	if s.db == nil || strings.TrimSpace(key) == "" {
 		return
 	}
 	if err := s.db.CacheSetJSON(key, value, ticketListBackupTTL); err != nil {
@@ -586,6 +683,9 @@ func (s *Service) saveTicketBackup(key string, value any) {
 // gravado (exibida no aviso de modo somente consulta).
 func (s *Service) saveTicketListSnapshot(cacheKey string, tickets []APITicket) {
 	backupKey := ticketListBackupKey(cacheKey)
+	if backupKey == "" {
+		return
+	}
 	s.saveTicketBackup(backupKey, tickets)
 	if s.db == nil {
 		return
@@ -633,7 +733,15 @@ func selectTicketsForPrefetch(tickets []APITicket) []APITicket {
 // Deve ser chamado só no caminho de REDE da listagem (snapshot offline não
 // deve disparar refetch).
 func (s *Service) scheduleTicketDetailPrefetch(tickets []APITicket) {
+	s.scheduleTicketDetailPrefetchWithAuth(tickets, CallAuth{})
+}
+
+func (s *Service) scheduleTicketDetailPrefetchWithAuth(tickets []APITicket, auth CallAuth) {
 	if s.db == nil || len(tickets) == 0 {
+		return
+	}
+	userScope, ok := normalizeUserScope(auth)
+	if !ok {
 		return
 	}
 	candidates := selectTicketsForPrefetch(tickets)
@@ -660,13 +768,18 @@ func (s *Service) scheduleTicketDetailPrefetch(tickets []APITicket) {
 			s.ticketsPrefetching = false
 			s.ticketsPrefetchMu.Unlock()
 		}()
-		s.prefetchTicketDetails(candidates)
+		s.prefetchTicketDetailsWithAuth(candidates, userScope, auth)
 	}()
 }
 
 func (s *Service) prefetchTicketDetails(tickets []APITicket) {
+	s.prefetchTicketDetailsWithAuth(tickets, "machine", CallAuth{})
+}
+
+func (s *Service) prefetchTicketDetailsWithAuth(tickets []APITicket, userScope string, auth CallAuth) {
 	type job struct {
 		id        string
+		prefetchK string
 		updatedAt string
 		fails     int
 	}
@@ -676,15 +789,16 @@ func (s *Service) prefetchTicketDetails(tickets []APITicket) {
 		if id == "" {
 			continue
 		}
+		prefetchK := userScope + ":" + id
 		updatedAt := strings.TrimSpace(t.UpdatedAt)
 		s.ticketsPrefetchMu.Lock()
-		already := s.ticketsPrefetched[id] == updatedAt
-		fails := s.ticketsPrefetchFails[id]
+		already := s.ticketsPrefetched[prefetchK] == updatedAt
+		fails := s.ticketsPrefetchFails[prefetchK]
 		s.ticketsPrefetchMu.Unlock()
 		if already {
 			continue
 		}
-		jobs = append(jobs, job{id: id, updatedAt: updatedAt, fails: fails})
+		jobs = append(jobs, job{id: id, prefetchK: prefetchK, updatedAt: updatedAt, fails: fails})
 	}
 	if len(jobs) == 0 {
 		return
@@ -719,26 +833,26 @@ func (s *Service) prefetchTicketDetails(tickets []APITicket) {
 			// markReach=false: o prefetch não altera online/offline.
 			// Detalhe E comentários precisam entrar no cache; campos e respostas
 			// são best-effort.
-			if _, err := s.getSupportTicketDetails(j.id, false); err != nil {
-				s.recordTicketPrefetchFailure(j.id)
+			if _, err := s.getSupportTicketDetailsWithAuth(j.id, false, auth); err != nil {
+				s.recordTicketPrefetchFailure(j.prefetchK)
 				mu.Lock()
 				failed++
 				mu.Unlock()
 				return
 			}
-			if _, err := s.getTicketComments(j.id, false); err != nil {
-				s.recordTicketPrefetchFailure(j.id)
+			if _, err := s.getTicketCommentsWithAuth(j.id, false, auth); err != nil {
+				s.recordTicketPrefetchFailure(j.prefetchK)
 				mu.Lock()
 				failed++
 				mu.Unlock()
 				return
 			}
-			_, _ = s.getTicketFields(j.id, false)
-			_, _ = s.getTicketAnswers(j.id, false)
+			_, _ = s.getTicketFieldsWithAuth(j.id, false, auth)
+			_, _ = s.getTicketAnswersWithAuth(j.id, false, auth)
 
 			s.ticketsPrefetchMu.Lock()
-			s.ticketsPrefetched[j.id] = j.updatedAt
-			delete(s.ticketsPrefetchFails, j.id)
+			s.ticketsPrefetched[j.prefetchK] = j.updatedAt
+			delete(s.ticketsPrefetchFails, j.prefetchK)
 			s.ticketsPrefetchMu.Unlock()
 			mu.Lock()
 			ok++
@@ -746,23 +860,27 @@ func (s *Service) prefetchTicketDetails(tickets []APITicket) {
 		}(j)
 	}
 	wg.Wait()
-	s.supportLogf("prefetch de chamados: %d ok, %d falha(s) de %d candidato(s)", ok, failed, len(jobs))
+	s.supportLogf("prefetch de chamados (%s): %d ok, %d falha(s) de %d candidato(s)", userScope, ok, failed, len(jobs))
 }
 
 // recordTicketPrefetchFailure incrementa o contador de falhas do chamado — na
 // próxima passada ele vai para o fim da fila e não bloqueia os demais.
-func (s *Service) recordTicketPrefetchFailure(id string) {
+func (s *Service) recordTicketPrefetchFailure(key string) {
 	s.ticketsPrefetchMu.Lock()
 	if s.ticketsPrefetchFails == nil {
 		s.ticketsPrefetchFails = map[string]int{}
 	}
-	s.ticketsPrefetchFails[id]++
+	s.ticketsPrefetchFails[key]++
 	s.ticketsPrefetchMu.Unlock()
 }
 
 func (s *Service) ticketSnapshotSavedAt(cacheKey string) string {
+	backupKey := ticketListBackupKey(cacheKey)
+	if backupKey == "" {
+		return ""
+	}
 	var savedAt string
-	if !s.readTicketBackup(ticketSnapshotSavedAtKey(ticketListBackupKey(cacheKey)), &savedAt) {
+	if !s.readTicketBackup(ticketSnapshotSavedAtKey(backupKey), &savedAt) {
 		return ""
 	}
 	return strings.TrimSpace(savedAt)
@@ -770,7 +888,7 @@ func (s *Service) ticketSnapshotSavedAt(cacheKey string) string {
 
 // readTicketBackup lê um snapshot local (stale-if-error).
 func (s *Service) readTicketBackup(key string, out any) bool {
-	if s.db == nil {
+	if s.db == nil || strings.TrimSpace(key) == "" {
 		return false
 	}
 	found, err := s.db.CacheGetJSON(key, out)
@@ -779,8 +897,12 @@ func (s *Service) readTicketBackup(key string, out any) bool {
 
 // readTicketListBackup lê o snapshot local de chamados (stale-if-error).
 func (s *Service) readTicketListBackup(cacheKey string) ([]APITicket, bool) {
+	backupKey := ticketListBackupKey(cacheKey)
+	if backupKey == "" {
+		return nil, false
+	}
 	var backup []APITicket
-	if !s.readTicketBackup(ticketListBackupKey(cacheKey), &backup) {
+	if !s.readTicketBackup(backupKey, &backup) {
 		return nil, false
 	}
 	if backup == nil {
@@ -792,7 +914,7 @@ func (s *Service) readTicketListBackup(cacheKey string) ([]APITicket, bool) {
 // hasTicketBackup informa se já existe snapshot local para a chave — usado
 // para encurtar o timeout/retry quando o fallback offline está disponível.
 func (s *Service) hasTicketBackup(key string) bool {
-	if s.db == nil {
+	if s.db == nil || strings.TrimSpace(key) == "" {
 		return false
 	}
 	var raw json.RawMessage
@@ -1152,6 +1274,10 @@ func (s *Service) GetSupportTickets() ([]APITicket, error) {
 
 // GetSupportTicketList devolve a listagem + indicador de cache offline.
 func (s *Service) GetSupportTicketList() (SupportTicketList, error) {
+	return s.GetSupportTicketListWithAuth(CallAuth{})
+}
+
+func (s *Service) GetSupportTicketListWithAuth(auth CallAuth) (SupportTicketList, error) {
 	if !s.featureEnabled(s.supportEnabled()) {
 		s.supportLogf("suporte desabilitado pela configuração do agente")
 		return SupportTicketList{Tickets: []APITicket{}}, nil
@@ -1159,7 +1285,11 @@ func (s *Service) GetSupportTicketList() (SupportTicketList, error) {
 
 	s.supportLogf("listando chamados vinculados ao agente")
 	cfg := s.debugConfig()
-	cacheKey := ticketListCacheKey(cfg)
+	userScope, cacheAllowed := normalizeUserScope(auth)
+	cacheKey := ""
+	if cacheAllowed {
+		cacheKey = ticketListCacheKeyForScope(cfg, userScope)
+	}
 	s.cleanupOldTicketScope(ticketScope(cfg))
 
 	info, err := s.fetchAgentContext()
@@ -1193,7 +1323,7 @@ func (s *Service) GetSupportTicketList() (SupportTicketList, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+		if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 			return nil, err
 		}
 		return req, nil
@@ -1253,9 +1383,11 @@ func (s *Service) GetSupportTicketList() (SupportTicketList, error) {
 	s.markReachable()
 	// Snapshot offline sem expiração: consulta local quando /configuration ou
 	// /tickets estiverem inacessíveis.
-	s.saveTicketListSnapshot(cacheKey, tickets)
-	// Cacheia detalhe + comentários de cada chamado para consulta offline.
-	s.scheduleTicketDetailPrefetch(tickets)
+	if cacheAllowed {
+		s.saveTicketListSnapshot(cacheKey, tickets)
+		// Cacheia detalhe + comentários de cada chamado para consulta offline.
+		s.scheduleTicketDetailPrefetchWithAuth(tickets, auth)
+	}
 
 	s.supportLogf("listagem concluída: %d chamado(s) retornado(s)", len(tickets))
 	return SupportTicketList{Tickets: tickets}, nil
@@ -1264,6 +1396,10 @@ func (s *Service) GetSupportTicketList() (SupportTicketList, error) {
 // GetTicketOptions returns departments and workflow profiles for the agent ticket
 // form (department picker). Without a department the server cannot compute SLA.
 func (s *Service) GetTicketOptions() (TicketOptions, error) {
+	return s.GetTicketOptionsWithAuth(CallAuth{})
+}
+
+func (s *Service) GetTicketOptionsWithAuth(auth CallAuth) (TicketOptions, error) {
 	s.supportLogf("carregando opções de chamado (departamentos/perfis)")
 	info, err := s.fetchAgentContext()
 	if err != nil {
@@ -1278,7 +1414,7 @@ func (s *Service) GetTicketOptions() (TicketOptions, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, info.AgentID); err != nil {
+		if err := setSupportAuthHeaders(req, cfg, info.AgentID, auth); err != nil {
 			return nil, err
 		}
 		return req, nil
@@ -1311,6 +1447,10 @@ func (s *Service) GetTicketOptions() (TicketOptions, error) {
 // departamento. Eles valem para todo chamado do departamento (com ou sem
 // template) e são validados obrigatoriamente pelo servidor na abertura.
 func (s *Service) GetTicketDepartmentFields(departmentID string) ([]TicketDepartmentField, error) {
+	return s.GetTicketDepartmentFieldsWithAuth(departmentID, CallAuth{})
+}
+
+func (s *Service) GetTicketDepartmentFieldsWithAuth(departmentID string, auth CallAuth) ([]TicketDepartmentField, error) {
 	departmentID = strings.TrimSpace(departmentID)
 	if !guidPattern.MatchString(departmentID) {
 		return nil, fmt.Errorf("departmentId inválido")
@@ -1324,7 +1464,7 @@ func (s *Service) GetTicketDepartmentFields(departmentID string) ([]TicketDepart
 		if err != nil {
 			return nil, err
 		}
-		if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+		if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 			return nil, err
 		}
 		return req, nil
@@ -1357,6 +1497,10 @@ func (s *Service) GetTicketDepartmentFields(departmentID string) ([]TicketDepart
 // departamento (modelos ativos e histórico do próprio departamento), por isso a
 // busca acontece só depois da seleção do departamento.
 func (s *Service) GetTicketDepartmentFormSchema(departmentID string) (TicketFormSchema, error) {
+	return s.GetTicketDepartmentFormSchemaWithAuth(departmentID, CallAuth{})
+}
+
+func (s *Service) GetTicketDepartmentFormSchemaWithAuth(departmentID string, auth CallAuth) (TicketFormSchema, error) {
 	departmentID = strings.TrimSpace(departmentID)
 	if !guidPattern.MatchString(departmentID) {
 		return TicketFormSchema{}, fmt.Errorf("departmentId inválido")
@@ -1370,7 +1514,7 @@ func (s *Service) GetTicketDepartmentFormSchema(departmentID string) (TicketForm
 		if err != nil {
 			return nil, err
 		}
-		if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+		if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 			return nil, err
 		}
 		return req, nil
@@ -1397,19 +1541,31 @@ func (s *Service) GetTicketDepartmentFormSchema(departmentID string) (TicketForm
 // GetTicketFields retorna os campos personalizados do departamento do chamado
 // com os valores gravados (detalhe do agent, somente leitura).
 func (s *Service) GetTicketFields(ticketID string) ([]TicketFieldValue, error) {
-	return s.getTicketFields(ticketID, true)
+	return s.GetTicketFieldsWithAuth(ticketID, CallAuth{})
 }
 
-// getTicketFields é a variante interna. markReach=false (prefetch) evita que
-// uma leitura de fundo altere o estado online/offline do serviço.
+func (s *Service) GetTicketFieldsWithAuth(ticketID string, auth CallAuth) ([]TicketFieldValue, error) {
+	return s.getTicketFieldsWithAuth(ticketID, true, auth)
+}
+
 func (s *Service) getTicketFields(ticketID string, markReach bool) ([]TicketFieldValue, error) {
+	return s.getTicketFieldsWithAuth(ticketID, markReach, CallAuth{})
+}
+
+// getTicketFieldsWithAuth é a variante interna. markReach=false (prefetch) evita que
+// uma leitura de fundo altere o estado online/offline do serviço.
+func (s *Service) getTicketFieldsWithAuth(ticketID string, markReach bool, auth CallAuth) ([]TicketFieldValue, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if !guidPattern.MatchString(ticketID) {
 		return nil, fmt.Errorf("ticketId inválido")
 	}
 
 	cfg := s.debugConfig()
-	backupKey := ticketFieldsBackupKey(cfg, ticketID)
+	userScope, cacheAllowed := normalizeUserScope(auth)
+	backupKey := ""
+	if cacheAllowed {
+		backupKey = ticketFieldsBackupKeyForScope(cfg, ticketID, userScope)
+	}
 	ctx := s.ctxOrBackground()
 	target := apiScheme(cfg) + "://" + cfg.ApiServer + "/api/v1/agent-auth/me/tickets/" + ticketID + "/fields"
 	attempts, timeout := 2, 10*time.Second
@@ -1421,7 +1577,7 @@ func (s *Service) getTicketFields(ticketID string, markReach bool) ([]TicketFiel
 		if err != nil {
 			return nil, err
 		}
-		if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+		if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 			return nil, err
 		}
 		return req, nil
@@ -1458,25 +1614,39 @@ func (s *Service) getTicketFields(ticketID string, markReach bool) ([]TicketFiel
 		fields = []TicketFieldValue{}
 	}
 	s.markReachability(markReach, true)
-	s.saveTicketBackup(backupKey, fields)
+	if cacheAllowed {
+		s.saveTicketBackup(backupKey, fields)
+	}
 	return fields, nil
 }
 
 // GetTicketAnswers retorna as respostas do mini questionário do template de um
 // chamado (detalhe do agent, somente leitura).
 func (s *Service) GetTicketAnswers(ticketID string) ([]TicketAnswer, error) {
-	return s.getTicketAnswers(ticketID, true)
+	return s.GetTicketAnswersWithAuth(ticketID, CallAuth{})
 }
 
-// getTicketAnswers é a variante interna (markReach=false no prefetch).
+func (s *Service) GetTicketAnswersWithAuth(ticketID string, auth CallAuth) ([]TicketAnswer, error) {
+	return s.getTicketAnswersWithAuth(ticketID, true, auth)
+}
+
 func (s *Service) getTicketAnswers(ticketID string, markReach bool) ([]TicketAnswer, error) {
+	return s.getTicketAnswersWithAuth(ticketID, markReach, CallAuth{})
+}
+
+// getTicketAnswersWithAuth é a variante interna (markReach=false no prefetch).
+func (s *Service) getTicketAnswersWithAuth(ticketID string, markReach bool, auth CallAuth) ([]TicketAnswer, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if !guidPattern.MatchString(ticketID) {
 		return nil, fmt.Errorf("ticketId inválido")
 	}
 
 	cfg := s.debugConfig()
-	backupKey := ticketAnswersBackupKey(cfg, ticketID)
+	userScope, cacheAllowed := normalizeUserScope(auth)
+	backupKey := ""
+	if cacheAllowed {
+		backupKey = ticketAnswersBackupKeyForScope(cfg, ticketID, userScope)
+	}
 	ctx := s.ctxOrBackground()
 	target := apiScheme(cfg) + "://" + cfg.ApiServer + "/api/v1/agent-auth/me/tickets/" + ticketID + "/answers"
 	attempts, timeout := 2, 10*time.Second
@@ -1488,7 +1658,7 @@ func (s *Service) getTicketAnswers(ticketID string, markReach bool) ([]TicketAns
 		if err != nil {
 			return nil, err
 		}
-		if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+		if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 			return nil, err
 		}
 		return req, nil
@@ -1525,12 +1695,18 @@ func (s *Service) getTicketAnswers(ticketID string, markReach bool) ([]TicketAns
 		answers = []TicketAnswer{}
 	}
 	s.markReachability(markReach, true)
-	s.saveTicketBackup(backupKey, answers)
+	if cacheAllowed {
+		s.saveTicketBackup(backupKey, answers)
+	}
 	return answers, nil
 }
 
 // CreateSupportTicket opens a new ticket linked to this agent.
 func (s *Service) CreateSupportTicket(input CreateTicketInput) (APITicket, error) {
+	return s.CreateSupportTicketWithAuth(input, CallAuth{})
+}
+
+func (s *Service) CreateSupportTicketWithAuth(input CreateTicketInput, auth CallAuth) (APITicket, error) {
 	if !s.featureEnabled(s.supportEnabled()) {
 		// Mesmo gate da listagem: não criar chamado com suporte desabilitado.
 		s.supportLogf("suporte desabilitado pela configuração do agente")
@@ -1617,7 +1793,7 @@ func (s *Service) CreateSupportTicket(input CreateTicketInput) (APITicket, error
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", newIdempotencyKey())
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return APITicket{}, err
 	}
 
@@ -1650,18 +1826,30 @@ func (s *Service) CreateSupportTicket(input CreateTicketInput) (APITicket, error
 
 // GetSupportTicketDetails returns a single ticket if it belongs to the authenticated agent.
 func (s *Service) GetSupportTicketDetails(ticketID string) (APITicket, error) {
-	return s.getSupportTicketDetails(ticketID, true)
+	return s.GetSupportTicketDetailsWithAuth(ticketID, CallAuth{})
 }
 
-// getSupportTicketDetails é a variante interna (markReach=false no prefetch).
+func (s *Service) GetSupportTicketDetailsWithAuth(ticketID string, auth CallAuth) (APITicket, error) {
+	return s.getSupportTicketDetailsWithAuth(ticketID, true, auth)
+}
+
 func (s *Service) getSupportTicketDetails(ticketID string, markReach bool) (APITicket, error) {
+	return s.getSupportTicketDetailsWithAuth(ticketID, markReach, CallAuth{})
+}
+
+// getSupportTicketDetailsWithAuth é a variante interna (markReach=false no prefetch).
+func (s *Service) getSupportTicketDetailsWithAuth(ticketID string, markReach bool, auth CallAuth) (APITicket, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if !guidPattern.MatchString(ticketID) {
 		return APITicket{}, fmt.Errorf("ticketId inválido")
 	}
 
 	cfg := s.debugConfig()
-	backupKey := ticketDetailBackupKey(cfg, ticketID)
+	userScope, cacheAllowed := normalizeUserScope(auth)
+	backupKey := ""
+	if cacheAllowed {
+		backupKey = ticketDetailBackupKeyForScope(cfg, ticketID, userScope)
+	}
 	ctx := s.ctxOrBackground()
 
 	target := apiScheme(cfg) + "://" + cfg.ApiServer + "/api/v1/agent-auth/me/tickets/" + ticketID
@@ -1674,7 +1862,7 @@ func (s *Service) getSupportTicketDetails(ticketID string, markReach bool) (APIT
 		if err != nil {
 			return nil, err
 		}
-		if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+		if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 			return nil, err
 		}
 		return req, nil
@@ -1761,6 +1949,10 @@ func parseWorkflowStatesFromBody(body []byte) ([]APIWorkflowState, error) {
 
 // GetTicketWorkflowStates returns available workflow states for tickets.
 func (s *Service) GetTicketWorkflowStates() ([]APIWorkflowState, error) {
+	return s.GetTicketWorkflowStatesWithAuth(CallAuth{})
+}
+
+func (s *Service) GetTicketWorkflowStatesWithAuth(auth CallAuth) ([]APIWorkflowState, error) {
 	cfg := s.debugConfig()
 	ctx := s.ctxOrBackground()
 
@@ -1771,7 +1963,7 @@ func (s *Service) GetTicketWorkflowStates() ([]APIWorkflowState, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+		if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 			return nil, err
 		}
 		return req, nil
@@ -1808,17 +2000,29 @@ func (s *Service) GetTicketWorkflowStates() ([]APIWorkflowState, error) {
 
 // GetTicketComments returns comments for a given ticket.
 func (s *Service) GetTicketComments(ticketID string) ([]TicketComment, error) {
-	return s.getTicketComments(ticketID, true)
+	return s.GetTicketCommentsWithAuth(ticketID, CallAuth{})
 }
 
-// getTicketComments é a variante interna (markReach=false no prefetch).
+func (s *Service) GetTicketCommentsWithAuth(ticketID string, auth CallAuth) ([]TicketComment, error) {
+	return s.getTicketCommentsWithAuth(ticketID, true, auth)
+}
+
 func (s *Service) getTicketComments(ticketID string, markReach bool) ([]TicketComment, error) {
+	return s.getTicketCommentsWithAuth(ticketID, markReach, CallAuth{})
+}
+
+// getTicketCommentsWithAuth é a variante interna (markReach=false no prefetch).
+func (s *Service) getTicketCommentsWithAuth(ticketID string, markReach bool, auth CallAuth) ([]TicketComment, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if !guidPattern.MatchString(ticketID) {
 		return nil, fmt.Errorf("ticketId inválido")
 	}
 	cfg := s.debugConfig()
-	backupKey := ticketCommentsBackupKey(cfg, ticketID)
+	userScope, cacheAllowed := normalizeUserScope(auth)
+	backupKey := ""
+	if cacheAllowed {
+		backupKey = ticketCommentsBackupKeyForScope(cfg, ticketID, userScope)
+	}
 	ctx := s.ctxOrBackground()
 
 	target := apiScheme(cfg) + "://" + cfg.ApiServer + "/api/v1/agent-auth/me/tickets/" + ticketID + "/comments"
@@ -1831,7 +2035,7 @@ func (s *Service) getTicketComments(ticketID string, markReach bool) ([]TicketCo
 		if err != nil {
 			return nil, err
 		}
-		if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+		if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 			return nil, err
 		}
 		return req, nil
@@ -1887,9 +2091,13 @@ func (s *Service) getTicketComments(ticketID string, markReach bool) ([]TicketCo
 	return visible, nil
 }
 
-// AddTicketComment adds a PUBLIC comment and returns the created one.
+// AddTicketCommentWithOptions adds a PUBLIC comment and returns the created one.
 // Notas internas são exclusivas do portal (opção de produto a).
 func (s *Service) AddTicketCommentWithOptions(ticketID, content string) (TicketComment, error) {
+	return s.AddTicketCommentWithOptionsAuth(ticketID, content, CallAuth{})
+}
+
+func (s *Service) AddTicketCommentWithOptionsAuth(ticketID, content string, auth CallAuth) (TicketComment, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if !guidPattern.MatchString(ticketID) {
 		return TicketComment{}, fmt.Errorf("ticketId inválido")
@@ -1918,7 +2126,7 @@ func (s *Service) AddTicketCommentWithOptions(ticketID, content string) (TicketC
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", newIdempotencyKey())
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return TicketComment{}, err
 	}
 
@@ -1949,15 +2157,27 @@ func (s *Service) AddTicketCommentWithOptions(ticketID, content string) (TicketC
 // (ProblemDetails) — sem isso a UI mostraria o JSON cru ("{\"error\":...)").
 func ticketAPIErrorMessage(status int, raw string) string {
 	var payload struct {
+		Code    string `json:"code"`
 		Message string `json:"message"`
 		Error   string `json:"error"`
 	}
 	if json.Unmarshal([]byte(raw), &payload) == nil {
-		if msg := strings.TrimSpace(payload.Message); msg != "" {
+		code := strings.TrimSpace(payload.Code)
+		msg := strings.TrimSpace(payload.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(payload.Error)
+		}
+		if code != "" && msg != "" {
+			if strings.Contains(msg, code) {
+				return msg
+			}
+			return code + ": " + msg
+		}
+		if msg != "" {
 			return msg
 		}
-		if msg := strings.TrimSpace(payload.Error); msg != "" {
-			return msg
+		if code != "" {
+			return code
 		}
 	}
 	trimmed := strings.TrimSpace(raw)
@@ -2040,13 +2260,17 @@ type ticketPresignedUpload struct {
 
 // GetTicketAttachmentSettings devolve a policy vigente (tipos/tamanho/habilitado).
 func (s *Service) GetTicketAttachmentSettings() (TicketAttachmentSettings, error) {
+	return s.GetTicketAttachmentSettingsWithAuth(CallAuth{})
+}
+
+func (s *Service) GetTicketAttachmentSettingsWithAuth(auth CallAuth) (TicketAttachmentSettings, error) {
 	cfg := s.debugConfig()
 	target := apiScheme(cfg) + "://" + cfg.ApiServer + "/api/v1/agent-auth/me/tickets/attachment-settings"
 	req, err := http.NewRequestWithContext(s.ctxOrBackground(), http.MethodGet, target, nil)
 	if err != nil {
 		return TicketAttachmentSettings{}, err
 	}
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return TicketAttachmentSettings{}, err
 	}
 	resp, err := tlsutil.NewHTTPClient(10 * time.Second).Do(req)
@@ -2069,6 +2293,10 @@ func (s *Service) GetTicketAttachmentSettings() (TicketAttachmentSettings, error
 // UploadTicketAttachment sobe um anexo do chamado (prepare -> PUT -> complete) e
 // devolve o ID do anexo criado.
 func (s *Service) UploadTicketAttachment(ticketID, fileName, contentType string, data []byte) (string, error) {
+	return s.UploadTicketAttachmentWithAuth(ticketID, fileName, contentType, data, CallAuth{})
+}
+
+func (s *Service) UploadTicketAttachmentWithAuth(ticketID, fileName, contentType string, data []byte, auth CallAuth) (string, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if !guidPattern.MatchString(ticketID) {
 		return "", fmt.Errorf("ticketId inválido")
@@ -2094,7 +2322,7 @@ func (s *Service) UploadTicketAttachment(ticketID, fileName, contentType string,
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return "", err
 	}
 	resp, err := doPostWithRetry(ctx, tlsutil.NewHTTPClient(15*time.Second), req)
@@ -2141,7 +2369,7 @@ func (s *Service) UploadTicketAttachment(ticketID, fileName, contentType string,
 		return "", err
 	}
 	completeReq.Header.Set("Content-Type", "application/json")
-	if err := netutil.SetAgentAuthHeadersWithAgentID(completeReq, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(completeReq, cfg, "", auth); err != nil {
 		return "", err
 	}
 	completeResp, err := doPostWithRetry(ctx, tlsutil.NewHTTPClient(30*time.Second), completeReq)
@@ -2196,13 +2424,17 @@ func (s *Service) GetAIChatAttachmentSettings() (AIAttachmentSettings, error) {
 
 // GetTicketCommentAttachmentSettings devolve a policy do nível conversa.
 func (s *Service) GetTicketCommentAttachmentSettings() (TicketAttachmentSettings, error) {
+	return s.GetTicketCommentAttachmentSettingsWithAuth(CallAuth{})
+}
+
+func (s *Service) GetTicketCommentAttachmentSettingsWithAuth(auth CallAuth) (TicketAttachmentSettings, error) {
 	cfg := s.debugConfig()
 	target := apiScheme(cfg) + "://" + cfg.ApiServer + "/api/v1/agent-auth/me/tickets/comment-attachment-settings"
 	req, err := http.NewRequestWithContext(s.ctxOrBackground(), http.MethodGet, target, nil)
 	if err != nil {
 		return TicketAttachmentSettings{}, err
 	}
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return TicketAttachmentSettings{}, err
 	}
 	resp, err := tlsutil.NewHTTPClient(10 * time.Second).Do(req)
@@ -2224,6 +2456,10 @@ func (s *Service) GetTicketCommentAttachmentSettings() (TicketAttachmentSettings
 
 // UploadTicketCommentAttachment sobe um anexo do COMENTÁRIO e devolve o ID.
 func (s *Service) UploadTicketCommentAttachment(ticketID, commentID, fileName, contentType string, data []byte) (string, error) {
+	return s.UploadTicketCommentAttachmentWithAuth(ticketID, commentID, fileName, contentType, data, CallAuth{})
+}
+
+func (s *Service) UploadTicketCommentAttachmentWithAuth(ticketID, commentID, fileName, contentType string, data []byte, auth CallAuth) (string, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	commentID = strings.TrimSpace(commentID)
 	if !guidPattern.MatchString(ticketID) || !guidPattern.MatchString(commentID) {
@@ -2251,7 +2487,7 @@ func (s *Service) UploadTicketCommentAttachment(ticketID, commentID, fileName, c
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return "", err
 	}
 	resp, err := doPostWithRetry(ctx, tlsutil.NewHTTPClient(15*time.Second), req)
@@ -2298,7 +2534,7 @@ func (s *Service) UploadTicketCommentAttachment(ticketID, commentID, fileName, c
 		return "", err
 	}
 	completeReq.Header.Set("Content-Type", "application/json")
-	if err := netutil.SetAgentAuthHeadersWithAgentID(completeReq, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(completeReq, cfg, "", auth); err != nil {
 		return "", err
 	}
 	completeResp, err := doPostWithRetry(ctx, tlsutil.NewHTTPClient(30*time.Second), completeReq)
@@ -2317,6 +2553,10 @@ func (s *Service) UploadTicketCommentAttachment(ticketID, commentID, fileName, c
 
 // DownloadTicketCommentAttachment baixa um anexo do comentário.
 func (s *Service) DownloadTicketCommentAttachment(ticketID, commentID, attachmentID string) ([]byte, string, error) {
+	return s.DownloadTicketCommentAttachmentWithAuth(ticketID, commentID, attachmentID, CallAuth{})
+}
+
+func (s *Service) DownloadTicketCommentAttachmentWithAuth(ticketID, commentID, attachmentID string, auth CallAuth) ([]byte, string, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	commentID = strings.TrimSpace(commentID)
 	attachmentID = strings.TrimSpace(attachmentID)
@@ -2331,7 +2571,7 @@ func (s *Service) DownloadTicketCommentAttachment(ticketID, commentID, attachmen
 	if err != nil {
 		return nil, "", err
 	}
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return nil, "", err
 	}
 	resp, err := tlsutil.NewHTTPClient(60 * time.Second).Do(req)
@@ -2357,6 +2597,10 @@ func (s *Service) DownloadTicketCommentAttachment(ticketID, commentID, attachmen
 
 // DownloadTicketCommentAttachmentToFile faz streaming de um anexo do comentário direto para destPath (sem carregar em RAM).
 func (s *Service) DownloadTicketCommentAttachmentToFile(ticketID, commentID, attachmentID, destPath string) error {
+	return s.DownloadTicketCommentAttachmentToFileWithAuth(ticketID, commentID, attachmentID, destPath, CallAuth{})
+}
+
+func (s *Service) DownloadTicketCommentAttachmentToFileWithAuth(ticketID, commentID, attachmentID, destPath string, auth CallAuth) error {
 	ticketID = strings.TrimSpace(ticketID)
 	commentID = strings.TrimSpace(commentID)
 	attachmentID = strings.TrimSpace(attachmentID)
@@ -2367,11 +2611,15 @@ func (s *Service) DownloadTicketCommentAttachmentToFile(ticketID, commentID, att
 	cfg := s.debugConfig()
 	target := apiScheme(cfg) + "://" + cfg.ApiServer + "/api/v1/agent-auth/me/tickets/" + ticketID +
 		"/comments/" + commentID + "/attachments/" + attachmentID + "/download"
-	return s.streamDownloadToFile(target, "baixar anexo do comentário", destPath)
+	return s.streamDownloadToFileWithAuth(target, "baixar anexo do comentário", destPath, auth)
 }
 
 // DownloadTicketAttachmentToFile faz streaming de um anexo do chamado direto para destPath (sem carregar em RAM).
 func (s *Service) DownloadTicketAttachmentToFile(ticketID, attachmentID, destPath string) error {
+	return s.DownloadTicketAttachmentToFileWithAuth(ticketID, attachmentID, destPath, CallAuth{})
+}
+
+func (s *Service) DownloadTicketAttachmentToFileWithAuth(ticketID, attachmentID, destPath string, auth CallAuth) error {
 	ticketID = strings.TrimSpace(ticketID)
 	attachmentID = strings.TrimSpace(attachmentID)
 	if !guidPattern.MatchString(ticketID) || !guidPattern.MatchString(attachmentID) {
@@ -2381,16 +2629,20 @@ func (s *Service) DownloadTicketAttachmentToFile(ticketID, attachmentID, destPat
 	cfg := s.debugConfig()
 	target := apiScheme(cfg) + "://" + cfg.ApiServer + "/api/v1/agent-auth/me/tickets/" + ticketID +
 		"/attachments/" + attachmentID + "/download"
-	return s.streamDownloadToFile(target, "baixar anexo", destPath)
+	return s.streamDownloadToFileWithAuth(target, "baixar anexo", destPath, auth)
 }
 
 func (s *Service) streamDownloadToFile(target, action, destPath string) error {
+	return s.streamDownloadToFileWithAuth(target, action, destPath, CallAuth{})
+}
+
+func (s *Service) streamDownloadToFileWithAuth(target, action, destPath string, auth CallAuth) error {
 	cfg := s.debugConfig()
 	req, err := http.NewRequestWithContext(s.ctxOrBackground(), http.MethodGet, target, nil)
 	if err != nil {
 		return err
 	}
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return err
 	}
 	resp, err := tlsutil.NewHTTPClient(90 * time.Second).Do(req)
@@ -2436,6 +2688,10 @@ func (s *Service) streamDownloadToFile(target, action, destPath string) error {
 // enxergava os anexos de conversa grudados nos comentários; os do repositório
 // nao apareciam em lugar nenhum.
 func (s *Service) GetTicketAttachments(ticketID string) ([]TicketAttachment, error) {
+	return s.GetTicketAttachmentsWithAuth(ticketID, CallAuth{})
+}
+
+func (s *Service) GetTicketAttachmentsWithAuth(ticketID string, auth CallAuth) ([]TicketAttachment, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if !guidPattern.MatchString(ticketID) {
 		return nil, fmt.Errorf("ticketId inválido")
@@ -2448,7 +2704,7 @@ func (s *Service) GetTicketAttachments(ticketID string) ([]TicketAttachment, err
 	if err != nil {
 		return nil, err
 	}
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return nil, err
 	}
 	resp, err := tlsutil.NewHTTPClient(20 * time.Second).Do(req)
@@ -2479,6 +2735,10 @@ func (s *Service) GetTicketAttachments(ticketID string) ([]TicketAttachment, err
 // DownloadTicketAttachment baixa um anexo do chamado (o webview nao carrega o
 // token do agent, entao os bytes vem por aqui).
 func (s *Service) DownloadTicketAttachment(ticketID, attachmentID string) ([]byte, string, error) {
+	return s.DownloadTicketAttachmentWithAuth(ticketID, attachmentID, CallAuth{})
+}
+
+func (s *Service) DownloadTicketAttachmentWithAuth(ticketID, attachmentID string, auth CallAuth) ([]byte, string, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	attachmentID = strings.TrimSpace(attachmentID)
 	if !guidPattern.MatchString(ticketID) || !guidPattern.MatchString(attachmentID) {
@@ -2492,7 +2752,7 @@ func (s *Service) DownloadTicketAttachment(ticketID, attachmentID string) ([]byt
 	if err != nil {
 		return nil, "", err
 	}
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return nil, "", err
 	}
 	resp, err := tlsutil.NewHTTPClient(60 * time.Second).Do(req)
@@ -2528,6 +2788,10 @@ func (s *Service) AddTicketComment(ticketID, author, content string) error {
 
 // CloseSupportTicket closes a ticket with optional rating/comment/final workflow state.
 func (s *Service) CloseSupportTicket(ticketID string, input CloseTicketInput) (APITicket, error) {
+	return s.CloseSupportTicketWithAuth(ticketID, input, CallAuth{})
+}
+
+func (s *Service) CloseSupportTicketWithAuth(ticketID string, input CloseTicketInput, auth CallAuth) (APITicket, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if !guidPattern.MatchString(ticketID) {
 		return APITicket{}, fmt.Errorf("ticketId inválido")
@@ -2578,7 +2842,7 @@ func (s *Service) CloseSupportTicket(ticketID string, input CloseTicketInput) (A
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", newIdempotencyKey())
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return APITicket{}, err
 	}
 
@@ -2600,7 +2864,7 @@ func (s *Service) CloseSupportTicket(ticketID string, input CloseTicketInput) (A
 	// vazio (id "") e a UI quebrava ao renderizar o detalhe. Reler sempre os
 	// detalhes garante closedAt/rating/workflowStateId atualizados.
 	s.supportLogf("chamado %s fechado; buscando detalhes atualizados (%d bytes de resposta)", ticketID, len(respBody))
-	ticket, err := s.GetSupportTicketDetails(ticketID)
+	ticket, err := s.GetSupportTicketDetailsWithAuth(ticketID, auth)
 	if err != nil {
 		return APITicket{}, err
 	}
@@ -2613,6 +2877,10 @@ func (s *Service) CloseSupportTicket(ticketID string, input CloseTicketInput) (A
 // inicial, limpa ClosedAt e descarta a avaliação anterior (reabrir invalida o
 // CSAT do fechamento antigo).
 func (s *Service) ReopenSupportTicket(ticketID, reason string) (APITicket, error) {
+	return s.ReopenSupportTicketWithAuth(ticketID, reason, CallAuth{})
+}
+
+func (s *Service) ReopenSupportTicketWithAuth(ticketID, reason string, auth CallAuth) (APITicket, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if !guidPattern.MatchString(ticketID) {
 		return APITicket{}, fmt.Errorf("ticketId inválido")
@@ -2642,7 +2910,7 @@ func (s *Service) ReopenSupportTicket(ticketID, reason string) (APITicket, error
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", newIdempotencyKey())
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return APITicket{}, err
 	}
 
@@ -2659,7 +2927,7 @@ func (s *Service) ReopenSupportTicket(ticketID, reason string) (APITicket, error
 		return APITicket{}, fmt.Errorf("%s", ticketAPIErrorMessage(resp.StatusCode, string(respBody)))
 	}
 
-	ticket, err := s.GetSupportTicketDetails(ticketID)
+	ticket, err := s.GetSupportTicketDetailsWithAuth(ticketID, auth)
 	if err != nil {
 		return APITicket{}, err
 	}
@@ -2670,6 +2938,10 @@ func (s *Service) ReopenSupportTicket(ticketID, reason string) (APITicket, error
 // RateSupportTicket envia a avaliação (CSAT 1..5) e o feedback de um chamado
 // encerrado, devolvendo o ticket atualizado.
 func (s *Service) RateSupportTicket(ticketID string, rating int, feedback string) (APITicket, error) {
+	return s.RateSupportTicketWithAuth(ticketID, rating, feedback, CallAuth{})
+}
+
+func (s *Service) RateSupportTicketWithAuth(ticketID string, rating int, feedback string, auth CallAuth) (APITicket, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if !guidPattern.MatchString(ticketID) {
 		return APITicket{}, fmt.Errorf("ticketId inválido")
@@ -2701,7 +2973,7 @@ func (s *Service) RateSupportTicket(ticketID string, rating int, feedback string
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", newIdempotencyKey())
-	if err := netutil.SetAgentAuthHeadersWithAgentID(req, cfg.AuthToken, cfg.AgentID); err != nil {
+	if err := setSupportAuthHeaders(req, cfg, "", auth); err != nil {
 		return APITicket{}, err
 	}
 
@@ -2718,7 +2990,7 @@ func (s *Service) RateSupportTicket(ticketID string, rating int, feedback string
 		return APITicket{}, fmt.Errorf("%s", ticketAPIErrorMessage(resp.StatusCode, string(respBody)))
 	}
 
-	ticket, err := s.GetSupportTicketDetails(ticketID)
+	ticket, err := s.GetSupportTicketDetailsWithAuth(ticketID, auth)
 	if err != nil {
 		return APITicket{}, err
 	}

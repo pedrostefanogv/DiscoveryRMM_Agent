@@ -19,6 +19,7 @@ import (
 	"discovery/app/core/screenshot"
 	"discovery/app/coreagent"
 	"discovery/app/debughttp"
+	"discovery/app/portalauth"
 	"discovery/app/services/chat"
 	"discovery/app/services/psadt"
 	"discovery/app/support"
@@ -120,6 +121,13 @@ type App struct {
 	supportChatSvc *supportchat.Service
 	supportChatMu  sync.Mutex
 	supportChatWin uiWindow
+
+	// ── Sessão do usuário final (Portal SSO / AD Broker no processo do usuário) ──
+	// Nil em ServiceMode=true (o serviço nunca lê nem persiste sessão de usuário).
+	PortalAuthSvc        *portalauth.Service
+	portalAuthUserMu     sync.Mutex
+	portalAuthLastUserID string
+	portalAuthLastStatus string
 
 	// ── Chamada de voz/vídeo do suporte (ponte nativa) ─────────────────────
 	// O serviço mantém em memória a chamada atual e a conexão NATS core

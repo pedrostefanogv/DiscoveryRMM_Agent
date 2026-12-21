@@ -68,8 +68,8 @@ func TestTicketPrefetch_CommentsFailureDoesNotMarkDone(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		svc.ticketsPrefetchMu.Lock()
-		fails := svc.ticketsPrefetchFails[lifecycleTicketID]
-		done := svc.ticketsPrefetched[lifecycleTicketID]
+		fails := svc.ticketsPrefetchFails["machine:"+lifecycleTicketID]
+		done := svc.ticketsPrefetched["machine:"+lifecycleTicketID]
 		svc.ticketsPrefetchMu.Unlock()
 		if done != "" {
 			t.Fatalf("chamado não pode ser marcado como prefetchado quando /comments falha")

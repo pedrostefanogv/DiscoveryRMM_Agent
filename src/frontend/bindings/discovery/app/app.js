@@ -62,6 +62,9 @@ import * as p2p$0 from "./p2p/models.js";
 import * as p2pmeta$0 from "./p2pmeta/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as portalauth$0 from "./portalauth/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as hardwareid$0 from "./services/hardwareid/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -1360,6 +1363,15 @@ export function GetPendingUpdatesJSON() {
 }
 
 /**
+ * @returns {$CancellablePromise<$models.PortalAuthState>}
+ */
+export function GetPortalAuthState() {
+    return $Call.ByID(1989836615).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType58($result);
+    }));
+}
+
+/**
  * @returns {$CancellablePromise<string>}
  */
 export function GetPowerShellScriptTemplate() {
@@ -1394,7 +1406,7 @@ export function GetPrinterConfigJSON(name) {
  */
 export function GetRealtimeStatus() {
     return $Call.ByID(2038236921).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType58($result);
+        return $$createType59($result);
     }));
 }
 
@@ -1403,7 +1415,7 @@ export function GetRealtimeStatus() {
  */
 export function GetRuntimeFlags() {
     return $Call.ByID(2140353209).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType59($result);
+        return $$createType60($result);
     }));
 }
 
@@ -1417,7 +1429,7 @@ export function GetRuntimeFlags() {
  */
 export function GetRuntimeMemory() {
     return $Call.ByID(4102407577).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType60($result);
+        return $$createType61($result);
     }));
 }
 
@@ -1534,7 +1546,7 @@ export function GetStartupError() {
  */
 export function GetStatusOverview() {
     return $Call.ByID(4003627099).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType61($result);
+        return $$createType62($result);
     }));
 }
 
@@ -1553,7 +1565,7 @@ export function GetSupportTicketDetails(ticketID) {
  */
 export function GetSupportTickets() {
     return $Call.ByID(2418825250).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType62($result);
+        return $$createType63($result);
     }));
 }
 
@@ -1564,7 +1576,7 @@ export function GetSupportTickets() {
  */
 export function GetSupportTicketsWithStatus() {
     return $Call.ByID(2050019344).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType63($result);
+        return $$createType64($result);
     }));
 }
 
@@ -1576,7 +1588,7 @@ export function GetSupportTicketsWithStatus() {
  */
 export function GetTicketAnswers(ticketID) {
     return $Call.ByID(2116543733, ticketID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType65($result);
+        return $$createType66($result);
     }));
 }
 
@@ -1587,7 +1599,7 @@ export function GetTicketAnswers(ticketID) {
  */
 export function GetTicketAttachments(ticketID) {
     return $Call.ByID(962701780, ticketID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType67($result);
+        return $$createType68($result);
     }));
 }
 
@@ -1597,7 +1609,7 @@ export function GetTicketAttachments(ticketID) {
  */
 export function GetTicketComments(ticketID) {
     return $Call.ByID(3718392116, ticketID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType68($result);
+        return $$createType69($result);
     }));
 }
 
@@ -1610,7 +1622,7 @@ export function GetTicketComments(ticketID) {
  */
 export function GetTicketDepartmentFields(departmentID) {
     return $Call.ByID(2753525893, departmentID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType70($result);
+        return $$createType71($result);
     }));
 }
 
@@ -1624,7 +1636,7 @@ export function GetTicketDepartmentFields(departmentID) {
  */
 export function GetTicketDepartmentFormSchema(departmentID) {
     return $Call.ByID(1010227033, departmentID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType71($result);
+        return $$createType72($result);
     }));
 }
 
@@ -1636,7 +1648,7 @@ export function GetTicketDepartmentFormSchema(departmentID) {
  */
 export function GetTicketFields(ticketID) {
     return $Call.ByID(3134798079, ticketID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType73($result);
+        return $$createType74($result);
     }));
 }
 
@@ -1645,7 +1657,7 @@ export function GetTicketFields(ticketID) {
  */
 export function GetTicketOptions() {
     return $Call.ByID(1795408764).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType74($result);
+        return $$createType75($result);
     }));
 }
 
@@ -1657,7 +1669,7 @@ export function GetTicketOptions() {
  */
 export function GetTicketTemplates() {
     return $Call.ByID(2958474053).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType76($result);
+        return $$createType77($result);
     }));
 }
 
@@ -1666,7 +1678,7 @@ export function GetTicketTemplates() {
  */
 export function GetTicketWorkflowStates() {
     return $Call.ByID(2054776725).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType78($result);
+        return $$createType79($result);
     }));
 }
 
@@ -1680,7 +1692,7 @@ export function GetTicketWorkflowStates() {
  */
 export function GetTpmVaultStatus() {
     return $Call.ByID(3561704785).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType79($result);
+        return $$createType80($result);
     }));
 }
 
@@ -1838,7 +1850,7 @@ export function IsTrayReady() {
  */
 export function ListAgentFiles() {
     return $Call.ByID(2260836010).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType81($result);
+        return $$createType82($result);
     }));
 }
 
@@ -1910,7 +1922,7 @@ export function ListOpenWindowsJSON(includeUntitled) {
  */
 export function ListP2PArtifacts() {
     return $Call.ByID(1832312099).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType82($result);
+        return $$createType83($result);
     }));
 }
 
@@ -1919,7 +1931,7 @@ export function ListP2PArtifacts() {
  */
 export function ListP2PAuditEvents() {
     return $Call.ByID(2100415322).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType84($result);
+        return $$createType85($result);
     }));
 }
 
@@ -1931,7 +1943,7 @@ export function ListP2PAuditEvents() {
  */
 export function ListP2PAuditEventsFiltered(action, peerAgentID, status) {
     return $Call.ByID(1530405413, action, peerAgentID, status).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType84($result);
+        return $$createType85($result);
     }));
 }
 
@@ -2004,7 +2016,7 @@ export function LoadCachedAgentMtlsIdentity() {
  */
 export function LoadEffectiveAppStorePolicy(forceRefresh) {
     return $Call.ByID(2011064705, forceRefresh).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType85($result);
+        return $$createType86($result);
     }));
 }
 
@@ -2014,7 +2026,7 @@ export function LoadEffectiveAppStorePolicy(forceRefresh) {
  */
 export function LoadInstallerConfig() {
     return $Call.ByID(336072596).then(/** @type {($result: any) => any} */(($result) => {
-        $result[0] = $$createType86($result[0]);
+        $result[0] = $$createType87($result[0]);
         return $result;
     }));
 }
@@ -2040,6 +2052,15 @@ export function Log(line) {
  */
 export function LogFrontend(level, message) {
     return $Call.ByID(3994059524, level, message);
+}
+
+/**
+ * @returns {$CancellablePromise<$models.PortalAuthState>}
+ */
+export function LogoutPortalUser() {
+    return $Call.ByID(674516261).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType58($result);
+    }));
 }
 
 /**
@@ -2329,7 +2350,7 @@ export function RefreshKnowledgeBase() {
  */
 export function RefreshListeningPorts() {
     return $Call.ByID(1221992142).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType88($result);
+        return $$createType89($result);
     }));
 }
 
@@ -2338,7 +2359,7 @@ export function RefreshListeningPorts() {
  */
 export function RefreshNetworkConnections() {
     return $Call.ByID(964299066).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType89($result);
+        return $$createType90($result);
     }));
 }
 
@@ -2359,6 +2380,15 @@ export function RefreshPeerArtifactIndex(source) {
 }
 
 /**
+ * @returns {$CancellablePromise<$models.PortalAuthState>}
+ */
+export function RefreshPortalPolicy() {
+    return $Call.ByID(4102381585).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType58($result);
+    }));
+}
+
+/**
  * RefreshSensorPolicyDebug relê a policy de sensores e reagenda TODOS eles
  * (POST /api/RefreshSensorPolicyDebug). É o "aplicar agora" do operador: ele
  * edita o sensor no console e quer ver o efeito sem esperar o próximo ciclo.
@@ -2376,7 +2406,7 @@ export function RefreshSensorPolicyDebug() {
  */
 export function RefreshSoftware() {
     return $Call.ByID(2717679924).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType91($result);
+        return $$createType92($result);
     }));
 }
 
@@ -2385,7 +2415,7 @@ export function RefreshSoftware() {
  */
 export function RefreshStartupItems() {
     return $Call.ByID(3800784882).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType93($result);
+        return $$createType94($result);
     }));
 }
 
@@ -2577,7 +2607,7 @@ export function RunCore() {
  */
 export function RunNativePreflightChecks() {
     return $Call.ByID(1841104790).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType94($result);
+        return $$createType95($result);
     }));
 }
 
@@ -2801,7 +2831,7 @@ export function SendTestHeartbeat() {
  */
 export function SensorDebugSnapshotCore() {
     return $Call.ByID(3612081968).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType95($result);
+        return $$createType96($result);
     }));
 }
 
@@ -2826,7 +2856,7 @@ export function SensorDebugSnapshotCore() {
  */
 export function SensorDebugSnapshotForMCP() {
     return $Call.ByID(1611227978).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType95($result);
+        return $$createType96($result);
     }));
 }
 
@@ -3040,6 +3070,25 @@ export function StartP2PTelemetryLoop() {
 }
 
 /**
+ * StartPortalAuthLifecycle ativa o auto-refresh e tenta SSO silencioso/AD após o
+ * IPC companion estabilizar — sem bloquear o startup da janela principal.
+ * @returns {$CancellablePromise<void>}
+ */
+export function StartPortalAuthLifecycle() {
+    return $Call.ByID(2085664554);
+}
+
+/**
+ * @param {string} providerID
+ * @returns {$CancellablePromise<$models.PortalAuthState>}
+ */
+export function StartPortalLogin(providerID) {
+    return $Call.ByID(2013303637, providerID).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType58($result);
+    }));
+}
+
+/**
  * StartScreenRecording prepara a gravação de tela, oculta a janela principal e
  * exibe o HUD flutuante no estado "ready" para o usuário escolher o monitor e
  * clicar em Iniciar (contagem regressiva de 3s). maxSeconds <= 0 significa sem limite.
@@ -3091,7 +3140,7 @@ export function StopScreenRecording() {
  */
 export function SupportCallAccept(callID) {
     return $Call.ByID(2013574113, callID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType96($result);
+        return $$createType97($result);
     }));
 }
 
@@ -3103,7 +3152,7 @@ export function SupportCallAccept(callID) {
  */
 export function SupportCallCurrent() {
     return $Call.ByID(2929282930).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType97($result);
+        return $$createType98($result);
     }));
 }
 
@@ -3113,7 +3162,7 @@ export function SupportCallCurrent() {
  */
 export function SupportCallDecline(callID) {
     return $Call.ByID(2664923697, callID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType96($result);
+        return $$createType97($result);
     }));
 }
 
@@ -3123,7 +3172,7 @@ export function SupportCallDecline(callID) {
  */
 export function SupportCallEnd(callID) {
     return $Call.ByID(1226605698, callID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType96($result);
+        return $$createType97($result);
     }));
 }
 
@@ -3151,7 +3200,7 @@ export function SupportCallExitMiniHUD() {
  */
 export function SupportCallHeartbeat(callID, generation) {
     return $Call.ByID(279731791, callID, generation).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType98($result);
+        return $$createType99($result);
     }));
 }
 
@@ -3166,7 +3215,7 @@ export function SupportCallHeartbeat(callID, generation) {
  */
 export function SupportCallJoin(callID) {
     return $Call.ByID(2151105073, callID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType99($result);
+        return $$createType100($result);
     }));
 }
 
@@ -3178,7 +3227,7 @@ export function SupportCallJoin(callID) {
  */
 export function SupportCallLeave(callID) {
     return $Call.ByID(1834605272, callID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType96($result);
+        return $$createType97($result);
     }));
 }
 
@@ -3213,7 +3262,7 @@ export function SupportCallSetActive(active, hasVideo) {
  */
 export function SupportCallState() {
     return $Call.ByID(1976603102).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType97($result);
+        return $$createType98($result);
     }));
 }
 
@@ -3307,7 +3356,7 @@ export function SupportChatOpenInviteWindow(sessionID, ticketID, ticketTitle, su
  */
 export function SupportChatRefresh() {
     return $Call.ByID(277848266).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType100($result);
+        return $$createType101($result);
     }));
 }
 
@@ -3425,6 +3474,16 @@ export function SupportChatWindowReady() {
 }
 
 /**
+ * @param {string} providerID
+ * @returns {$CancellablePromise<$models.PortalAuthState>}
+ */
+export function SwitchPortalUser(providerID) {
+    return $Call.ByID(710461755, providerID).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType58($result);
+    }));
+}
+
+/**
  * @returns {$CancellablePromise<void>}
  */
 export function SyncNetworkConnections() {
@@ -3485,6 +3544,15 @@ export function TicketCommentAttachmentSettings() {
  */
 export function TriggerZeroTouchConfigRegistrationOnPeerDiscovery(peer) {
     return $Call.ByID(2787610141, peer);
+}
+
+/**
+ * @returns {$CancellablePromise<$models.PortalAuthState>}
+ */
+export function TryTransparentPortalLogin() {
+    return $Call.ByID(3154827442).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType58($result);
+    }));
 }
 
 /**
@@ -3650,46 +3718,47 @@ const $$createType54 = $Create.Array($$createType53);
 const $$createType55 = p2pmeta$0.SeedPlanRecommendation.createFrom;
 const $$createType56 = models$0.UpgradeItem.createFrom;
 const $$createType57 = $Create.Array($$createType56);
-const $$createType58 = debug$0.RealtimeStatus.createFrom;
-const $$createType59 = coreagent$0.RuntimeFlags.createFrom;
-const $$createType60 = runtimediag$0.Snapshot.createFrom;
-const $$createType61 = status$0.Overview.createFrom;
-const $$createType62 = $Create.Array($$createType6);
-const $$createType63 = support$0.SupportTicketList.createFrom;
-const $$createType64 = supportmeta$0.TicketAnswer.createFrom;
-const $$createType65 = $Create.Array($$createType64);
-const $$createType66 = supportmeta$0.TicketAttachment.createFrom;
-const $$createType67 = $Create.Array($$createType66);
-const $$createType68 = $Create.Array($$createType2);
-const $$createType69 = supportmeta$0.TicketDepartmentField.createFrom;
-const $$createType70 = $Create.Array($$createType69);
-const $$createType71 = supportmeta$0.TicketFormSchema.createFrom;
-const $$createType72 = supportmeta$0.TicketFieldValue.createFrom;
-const $$createType73 = $Create.Array($$createType72);
-const $$createType74 = supportmeta$0.TicketOptions.createFrom;
-const $$createType75 = supportmeta$0.TicketTemplateOption.createFrom;
-const $$createType76 = $Create.Array($$createType75);
-const $$createType77 = supportmeta$0.APIWorkflowState.createFrom;
-const $$createType78 = $Create.Array($$createType77);
-const $$createType79 = tpmvault$0.Status.createFrom;
-const $$createType80 = $models.AgentFileItem.createFrom;
-const $$createType81 = $Create.Array($$createType80);
-const $$createType82 = $Create.Array($$createType15);
-const $$createType83 = p2pmeta$0.AuditEvent.createFrom;
-const $$createType84 = $Create.Array($$createType83);
-const $$createType85 = appstore$0.EffectivePolicy.createFrom;
-const $$createType86 = debug$0.InstallerConfig.createFrom;
-const $$createType87 = models$0.ListeningPortInfo.createFrom;
-const $$createType88 = $Create.Array($$createType87);
-const $$createType89 = models$0.NetworkConnectionsReport.createFrom;
-const $$createType90 = models$0.SoftwareItem.createFrom;
-const $$createType91 = $Create.Array($$createType90);
-const $$createType92 = models$0.StartupItem.createFrom;
-const $$createType93 = $Create.Array($$createType92);
-const $$createType94 = $models.NativePreflightResult.createFrom;
-const $$createType95 = automation$1.SensorDebugSnapshot.createFrom;
-const $$createType96 = supportcall$0.Call.createFrom;
-const $$createType97 = supportcall$0.State.createFrom;
-const $$createType98 = supportcall$0.Lease.createFrom;
-const $$createType99 = supportcall$0.Join.createFrom;
-const $$createType100 = supportchat$0.State.createFrom;
+const $$createType58 = portalauth$0.AuthState.createFrom;
+const $$createType59 = debug$0.RealtimeStatus.createFrom;
+const $$createType60 = coreagent$0.RuntimeFlags.createFrom;
+const $$createType61 = runtimediag$0.Snapshot.createFrom;
+const $$createType62 = status$0.Overview.createFrom;
+const $$createType63 = $Create.Array($$createType6);
+const $$createType64 = support$0.SupportTicketList.createFrom;
+const $$createType65 = supportmeta$0.TicketAnswer.createFrom;
+const $$createType66 = $Create.Array($$createType65);
+const $$createType67 = supportmeta$0.TicketAttachment.createFrom;
+const $$createType68 = $Create.Array($$createType67);
+const $$createType69 = $Create.Array($$createType2);
+const $$createType70 = supportmeta$0.TicketDepartmentField.createFrom;
+const $$createType71 = $Create.Array($$createType70);
+const $$createType72 = supportmeta$0.TicketFormSchema.createFrom;
+const $$createType73 = supportmeta$0.TicketFieldValue.createFrom;
+const $$createType74 = $Create.Array($$createType73);
+const $$createType75 = supportmeta$0.TicketOptions.createFrom;
+const $$createType76 = supportmeta$0.TicketTemplateOption.createFrom;
+const $$createType77 = $Create.Array($$createType76);
+const $$createType78 = supportmeta$0.APIWorkflowState.createFrom;
+const $$createType79 = $Create.Array($$createType78);
+const $$createType80 = tpmvault$0.Status.createFrom;
+const $$createType81 = $models.AgentFileItem.createFrom;
+const $$createType82 = $Create.Array($$createType81);
+const $$createType83 = $Create.Array($$createType15);
+const $$createType84 = p2pmeta$0.AuditEvent.createFrom;
+const $$createType85 = $Create.Array($$createType84);
+const $$createType86 = appstore$0.EffectivePolicy.createFrom;
+const $$createType87 = debug$0.InstallerConfig.createFrom;
+const $$createType88 = models$0.ListeningPortInfo.createFrom;
+const $$createType89 = $Create.Array($$createType88);
+const $$createType90 = models$0.NetworkConnectionsReport.createFrom;
+const $$createType91 = models$0.SoftwareItem.createFrom;
+const $$createType92 = $Create.Array($$createType91);
+const $$createType93 = models$0.StartupItem.createFrom;
+const $$createType94 = $Create.Array($$createType93);
+const $$createType95 = $models.NativePreflightResult.createFrom;
+const $$createType96 = automation$1.SensorDebugSnapshot.createFrom;
+const $$createType97 = supportcall$0.Call.createFrom;
+const $$createType98 = supportcall$0.State.createFrom;
+const $$createType99 = supportcall$0.Lease.createFrom;
+const $$createType100 = supportcall$0.Join.createFrom;
+const $$createType101 = supportchat$0.State.createFrom;

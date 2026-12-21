@@ -116,6 +116,16 @@ type APITicket struct {
 	TemplateName *string `json:"templateName,omitempty"`
 	// Snapshot markdown (somente leitura) do formulário/template enviado na abertura.
 	SubmissionSnapshotMarkdown *string `json:"submissionSnapshotMarkdown,omitempty"`
+	// Origem do chamado e método de autenticação do solicitante (SSO/AD/machine).
+	OriginKind          string `json:"originKind,omitempty"`
+	RequesterAuthMethod string `json:"requesterAuthMethod,omitempty"`
+}
+
+// CallAuth transporta, EXCLUSIVAMENTE em memória para uma chamada de suporte,
+// o accessToken efêmero e o clientUserId do usuário final autenticado.
+type CallAuth struct {
+	ClientUserAccessToken string `json:"-"`
+	ClientUserID          string `json:"-"`
 }
 
 // TicketComment is a comment on a ticket.
