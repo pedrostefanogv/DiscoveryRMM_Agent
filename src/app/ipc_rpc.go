@@ -135,6 +135,10 @@ func (a *App) handleIPCRequest(ctx context.Context, payload map[string]any) map[
 	// (:414-419), logo é LEITURA e não exige admin — igual a automation:state.
 	case "sensors:debug_snapshot":
 		return a.ipcRPCSensorsDebugSnapshot()
+	case "sensors:run_now":
+		return a.ipcRPCSensorsRunNow(ctx, payload)
+	case "sensors:refresh_policy":
+		return a.ipcRPCSensorsRefreshPolicy(ctx)
 	case "updates:scan":
 		return a.ipcRPCUpdatesScan()
 	// Loja de apps (companion → serviço): a instalação roda no SERVIÇO, que é

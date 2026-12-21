@@ -84,8 +84,15 @@ func TestSensorPendingSamplesRoundTrip(t *testing.T) {
 		sensorPendingSample("s1", `{"runId":"r2"}`, now.Add(time.Second)),
 		sensorPendingSample("s2", `{"runId":"r3"}`, now.Add(2*time.Second)),
 	}
-	if err := db.SavePendingSensorSamples("agent-1", batch); err != nil {
+	ids, err := db.SavePendingSensorSamples("agent-1", batch)
+	if err != nil {
 		t.Fatalf("save: %v", err)
+	}
+	if len(ids) != len(batch) || ids[0] == 0 || ids[1] <= ids[0] || ids[2] <= ids[1] {
+		t.Fatalf("ids retornados invalidos: %v", ids)
+	}
+	if oldest, err := db.OldestPendingSensorSampleAt("agent-1"); err != nil || oldest.Unix() != now.Unix() {
+		t.Fatalf("oldest = %v err=%v, want %v", oldest, err, now)
 	}
 	if total, err := db.CountPendingSensorSamples("agent-1"); err != nil || total != 3 {
 		t.Fatalf("count = %d err=%v, want 3", total, err)
@@ -161,7 +168,7 @@ func TestSensorPendingSamplesPruneByIdade(t *testing.T) {
 		sensorPendingSample("s1", `{"runId":"velha"}`, old),
 		sensorPendingSample("s1", `{"runId":"nova"}`, fresh),
 	}
-	if err := db.SavePendingSensorSamples("agent-1", batch); err != nil {
+	if _, err := db.SavePendingSensorSamples("agent-1", batch); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 
@@ -197,7 +204,7 @@ func TestSensorPendingSamplesPruneByTamanho(t *testing.T) {
 	for i := 0; i < total; i++ {
 		batch = append(batch, sensorPendingSample("s1", fmt.Sprintf(`{"runId":"r%d"}`, i), now.Add(time.Duration(i)*time.Second)))
 	}
-	if err := db.SavePendingSensorSamples("agent-1", batch); err != nil {
+	if _, err := db.SavePendingSensorSamples("agent-1", batch); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 
@@ -235,7 +242,7 @@ func TestSensorPendingSamplesPruneEscopoPorAgente(t *testing.T) {
 
 	now := time.Now()
 	for _, agent := range []string{"agent-1", "agent-2"} {
-		if err := db.SavePendingSensorSamples(agent, []SensorPendingSample{sensorPendingSample("s1", `{"runId":"x"}`, now)}); err != nil {
+		if _, err := db.SavePendingSensorSamples(agent, []SensorPendingSample{sensorPendingSample("s1", `{"runId":"x"}`, now)}); err != nil {
 			t.Fatalf("save %s: %v", agent, err)
 		}
 	}
@@ -255,13 +262,43 @@ func TestSensorPendingSamplesNoOp(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	if err := db.SavePendingSensorSamples("agent-1", nil); err != nil {
+	if _, err := db.SavePendingSensorSamples("agent-1", nil); err != nil {
 		t.Fatalf("save vazio: %v", err)
 	}
-	if err := db.SavePendingSensorSamples("", []SensorPendingSample{sensorPendingSample("s1", `{}`, time.Now())}); err != nil {
+	if _, err := db.SavePendingSensorSamples("", []SensorPendingSample{sensorPendingSample("s1", `{}`, time.Now())}); err != nil {
 		t.Fatalf("save sem agente: %v", err)
 	}
 	if total, err := db.CountPendingSensorSamples("agent-1"); err != nil || total != 0 {
 		t.Fatalf("count = %d err=%v, want 0", total, err)
+	}
+}
+
+// TestSensorPendingSamplesDeleteChunked garante remoção acima de 500 IDs sem
+// estourar o limite de variáveis SQLite.
+func TestSensorPendingSamplesDeleteChunked(t *testing.T) {
+	db, err := Open(testutil.TempDir(t))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	now := time.Now()
+	const total = 1105
+	batch := make([]SensorPendingSample, 0, total)
+	for i := 0; i < total; i++ {
+		batch = append(batch, sensorPendingSample("s1", fmt.Sprintf(`{"runId":"r%d"}`, i), now))
+	}
+	ids, err := db.SavePendingSensorSamples("agent-1", batch)
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if len(ids) != total {
+		t.Fatalf("ids=%d, want %d", len(ids), total)
+	}
+	if err := db.DeletePendingSensorSamples(ids); err != nil {
+		t.Fatalf("delete chunked: %v", err)
+	}
+	if remaining, err := db.CountPendingSensorSamples("agent-1"); err != nil || remaining != 0 {
+		t.Fatalf("remaining=%d err=%v, want 0", remaining, err)
 	}
 }

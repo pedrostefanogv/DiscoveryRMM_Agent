@@ -17,6 +17,7 @@ import (
 
 	"discovery/app/core/database"
 	"discovery/app/core/errutil"
+	"discovery/app/core/platform"
 )
 
 const (
@@ -171,25 +172,38 @@ type Service struct {
 	// sensorLastRun guarda o último disparo por sensor|alvo. Chave com alvo
 	// vazio = agenda do sensor; alvo preenchido = último resultado do alvo.
 	sensorLastRun map[string]time.Time
-	// sensorSem limita coletas concorrentes (4).
+	// sensorSem limita coletas concorrentes rápidas (in-process).
 	sensorSem chan struct{}
+	// sensorSlowSem limita coletas concorrentes lentas (subprocesso/rede).
+	sensorSlowSem chan struct{}
 	// sensorWake acorda o loop no run-now, sem esperar o ticker.
 	sensorWake chan struct{}
-	// sensorPending é o buffer de amostras aguardando entrega.
+	// sensorFlushWake acorda a drenagem de amostras ao reconectar.
+	sensorFlushWake chan struct{}
+	// sensorCPUSampler mantém a baseline de CPU entre ciclos para média real.
+	sensorCPUSampler *platform.CPUSampler
+	// sensorPending é o buffer de fallback em RAM (usado somente quando db == nil
+	// ou quando a gravação no SQLite falha momentaneamente).
 	sensorPending []SensorResult
-	// sensorPendingIDs guarda o id da linha persistida de cada amostra em
-	// sensorPending (MESMA ordem). Permite apagar do banco exatamente o lote
-	// entregue. Vazio quando a persistência está desligada (db == nil).
+	// sensorPendingIDs acompanha sensorPending (0 quando sem linha persistida).
 	sensorPendingIDs []int64
 	// sensorFlushMu serializa a entrega de lotes (loop + run-now + shutdown).
 	sensorFlushMu sync.Mutex
 	// sensorDisabled desliga o motor quando o servidor não tem o endpoint de
 	// sensores (404): sem isso cada ciclo faria um POST inútil.
-	sensorDisabled         bool
-	sensorNotFoundLogged   bool
-	sensorSyncBackoffUntil time.Time
-	sensorLastSyncAt       time.Time
-	sensorPolicyLoaded     bool
+	sensorDisabled          bool
+	sensorNotFoundLogged    bool
+	sensorSyncBackoffUntil  time.Time
+	sensorLastSyncAt        time.Time
+	sensorPolicyLoaded      bool
+	sensorSupportsGzip      bool
+	sensorFlushBackoffUntil time.Time
+	sensorFlushFailures     int
+	sensorLastFlushAt       time.Time
+	sensorLastError         string
+	sensorLastPruneAt       time.Time
+	sensorInsertsSincePrune int
+	sensorPrunedTotal       int64
 	// sensorHistoryMu protege o ring de histórico de amostras exibido no painel
 	// de diagnóstico. Mutex próprio: o histórico é lido pela UI enquanto a
 	// coleta (sensorMu) segue rodando — um lock compartilhado criaria contenção
@@ -220,8 +234,11 @@ func NewService(getConfig func() RuntimeConfig, logger func(string)) *Service {
 		processStartAt:   time.Now().UTC(),
 		cfCache:          make(map[string]*ExecutionCustomFieldCtx),
 		sensorLastRun:    make(map[string]time.Time),
-		sensorSem:        make(chan struct{}, sensorMaxConcurrency),
+		sensorSem:        make(chan struct{}, sensorFastMaxConcurrency),
+		sensorSlowSem:    make(chan struct{}, sensorSlowMaxConcurrency),
 		sensorWake:       make(chan struct{}, 1),
+		sensorFlushWake:  make(chan struct{}, 1),
+		sensorCPUSampler: platform.NewCPUSampler(),
 	}
 }
 
@@ -2057,6 +2074,13 @@ func (s *Service) processCallbackQueue(ctx context.Context) {
 		if strings.Contains(strings.ToLower(callbackErr.Error()), "404") {
 			s.logf("automacao: callback %s rejeitado por 404 para commandId=%s", entry.CallbackType, entry.CommandID)
 		}
+	}
+
+	// Poda de segurança para lotes legados de sensores na outbox da automação (>7d).
+	if pruned, err := s.db.PruneOldAutomationCallbacksByType(agentID, string(CallbackTypeSensorSamples), time.Now().Add(-time.Duration(sensorPendingRetentionDays)*24*time.Hour)); err != nil {
+		s.logf("sensores: falha ao podar lotes legados da outbox: %v", err)
+	} else if pruned > 0 {
+		s.logf("sensores: poda removeu %d lote(s) legado(s) antigos da outbox", pruned)
 	}
 
 	s.refreshDerivedState(agentID)

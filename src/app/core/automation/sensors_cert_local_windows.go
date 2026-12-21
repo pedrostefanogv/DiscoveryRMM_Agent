@@ -225,8 +225,7 @@ func normalizarThumbprint(raw string) string {
 const iisBindingScript = `$ErrorActionPreference = 'SilentlyContinue'
 Import-Module WebAdministration -ErrorAction SilentlyContinue
 if (-not (Get-Command Get-WebBinding -ErrorAction SilentlyContinue)) { exit 0 }
-$out = @()
-Get-WebBinding | Where-Object { $_.protocol -eq 'https' } | ForEach-Object {
+$out = @(Get-WebBinding | Where-Object { $_.protocol -eq 'https' } | ForEach-Object {
   $thumb = $null
   try {
     $cert = Get-Item ("Cert:\LocalMachine\My\" + $_.certificateHash) -ErrorAction SilentlyContinue
@@ -238,7 +237,7 @@ Get-WebBinding | Where-Object { $_.protocol -eq 'https' } | ForEach-Object {
     Binding    = $_.bindingInformation
     Thumbprint = $thumb
   }
-}
+})
 $out | ConvertTo-Json -Compress -Depth 3`
 
 // iisBindingRow é a linha crua de binding do IIS.

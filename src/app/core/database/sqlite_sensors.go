@@ -72,19 +72,20 @@ type SensorPendingSample struct {
 	CreatedAt time.Time
 }
 
-// SavePendingSensorSamples grava amostras no buffer durável.
+// SavePendingSensorSamples grava amostras no buffer durável e devolve os IDs
+// inseridos na MESMA ordem de samples (via LastInsertId dentro da transação).
 //
 // A gravação é UMA transação: ou o lote inteiro entra, ou nada entra — um lote
 // pela metade confundiria a remoção pós-entrega (que apaga por id). agentID vazio
 // ou lista vazia são no-op (nada a persistir), não erro.
-func (db *DB) SavePendingSensorSamples(agentID string, samples []SensorPendingSample) error {
+func (db *DB) SavePendingSensorSamples(agentID string, samples []SensorPendingSample) ([]int64, error) {
 	agentID = strings.TrimSpace(agentID)
 	if db == nil || db.conn == nil || agentID == "" || len(samples) == 0 {
-		return nil
+		return nil, nil
 	}
 	tx, err := db.conn.Begin()
 	if err != nil {
-		return fmt.Errorf("iniciar transacao do buffer de sensores: %w", err)
+		return nil, fmt.Errorf("iniciar transacao do buffer de sensores: %w", err)
 	}
 	// Rollback é no-op depois do Commit; garante limpeza em qualquer saída de erro.
 	defer func() { _ = tx.Rollback() }()
@@ -93,23 +94,30 @@ func (db *DB) SavePendingSensorSamples(agentID string, samples []SensorPendingSa
 		"INSERT INTO sensor_pending_samples (agent_id, sensor_id, payload_json, created_at) VALUES (?, ?, ?, ?)",
 	)
 	if err != nil {
-		return fmt.Errorf("preparar insert do buffer de sensores: %w", err)
+		return nil, fmt.Errorf("preparar insert do buffer de sensores: %w", err)
 	}
 	defer stmt.Close()
 
+	ids := make([]int64, 0, len(samples))
 	for _, sample := range samples {
 		createdAt := sample.CreatedAt
 		if createdAt.IsZero() {
 			createdAt = time.Now()
 		}
-		if _, err := stmt.Exec(agentID, sample.SensorID, string(sample.Payload), createdAt.Unix()); err != nil {
-			return fmt.Errorf("gravar amostra pendente (sensor=%q): %w", sample.SensorID, err)
+		res, err := stmt.Exec(agentID, sample.SensorID, string(sample.Payload), createdAt.Unix())
+		if err != nil {
+			return nil, fmt.Errorf("gravar amostra pendente (sensor=%q): %w", sample.SensorID, err)
 		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return nil, fmt.Errorf("obter id da amostra pendente (sensor=%q): %w", sample.SensorID, err)
+		}
+		ids = append(ids, id)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("confirmar transacao do buffer de sensores: %w", err)
+		return nil, fmt.Errorf("confirmar transacao do buffer de sensores: %w", err)
 	}
-	return nil
+	return ids, nil
 }
 
 // ListPendingSensorSamples devolve até limit amostras do agente em ordem FIFO
@@ -151,22 +159,30 @@ func (db *DB) ListPendingSensorSamples(agentID string, limit int) ([]SensorPendi
 	return out, nil
 }
 
-// DeletePendingSensorSamples apaga as linhas entregues por id. Lista vazia é
-// no-op. A operação é idempotente: id já removido não é erro (a remoção acontece
-// depois de um envio que pode ter sido concorrente com a poda).
+// DeletePendingSensorSamples apaga as linhas entregues por id em lotes de até
+// 500 (evita limite SQLITE_MAX_VARIABLE_NUMBER em limpezas maiores). Lista vazia
+// é no-op. A operação é idempotente: id já removido não é erro.
 func (db *DB) DeletePendingSensorSamples(ids []int64) error {
 	if db == nil || db.conn == nil || len(ids) == 0 {
 		return nil
 	}
-	placeholders := make([]string, 0, len(ids))
-	args := make([]any, 0, len(ids))
-	for _, id := range ids {
-		placeholders = append(placeholders, "?")
-		args = append(args, id)
-	}
-	query := "DELETE FROM sensor_pending_samples WHERE id IN (" + strings.Join(placeholders, ",") + ")"
-	if _, err := db.conn.Exec(query, args...); err != nil {
-		return fmt.Errorf("apagar amostras pendentes entregues: %w", err)
+	const chunkSize = 500
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := make([]string, 0, len(chunk))
+		args := make([]any, 0, len(chunk))
+		for _, id := range chunk {
+			placeholders = append(placeholders, "?")
+			args = append(args, id)
+		}
+		query := "DELETE FROM sensor_pending_samples WHERE id IN (" + strings.Join(placeholders, ",") + ")"
+		if _, err := db.conn.Exec(query, args...); err != nil {
+			return fmt.Errorf("apagar amostras pendentes entregues: %w", err)
+		}
 	}
 	return nil
 }
@@ -215,6 +231,25 @@ func (db *DB) PrunePendingSensorSamples(agentID string, cutoff time.Time, keepLa
 		}
 	}
 	return removed, nil
+}
+
+// OldestPendingSensorSampleAt devolve o instante de coleta da amostra pendente
+// mais antiga do agente (zero quando não há pendências).
+func (db *DB) OldestPendingSensorSampleAt(agentID string) (time.Time, error) {
+	agentID = strings.TrimSpace(agentID)
+	if db == nil || db.conn == nil || agentID == "" {
+		return time.Time{}, nil
+	}
+	var ts sql.NullInt64
+	if err := db.conn.QueryRow(
+		"SELECT MIN(created_at) FROM sensor_pending_samples WHERE agent_id = ?", agentID,
+	).Scan(&ts); err != nil {
+		return time.Time{}, fmt.Errorf("consultar amostra pendente mais antiga: %w", err)
+	}
+	if !ts.Valid || ts.Int64 <= 0 {
+		return time.Time{}, nil
+	}
+	return time.Unix(ts.Int64, 0).UTC(), nil
 }
 
 // CountPendingSensorSamples devolve quantas amostras estão persistidas aguardando

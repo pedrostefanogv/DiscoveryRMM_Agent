@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -43,8 +44,20 @@ const (
 	sensorFlushInterval = 10 * time.Second
 	// sensorResultBatchSize espelha SensorDefaults.MaxBatchSamples do servidor.
 	sensorResultBatchSize = 100
-	// sensorMaxConcurrency limita coletas simultâneas.
-	sensorMaxConcurrency = 4
+	// sensorMaxConcurrency é o total de coletas simultâneas (mantido por compatibilidade).
+	sensorMaxConcurrency = 8
+	// Pools separados: sensores nativos in-process (rápidos) não ficam atrás de
+	// scripts/AD/SMART/HTTP lentos.
+	sensorFastMaxConcurrency = 4
+	sensorSlowMaxConcurrency = 4
+	// Pacing na drenagem pós-offline: evita thundering herd na API.
+	sensorFlushBatchPacing        = 200 * time.Millisecond
+	sensorFlushMaxBatchesPerCycle = 10
+	// Throttling da poda do buffer durável.
+	sensorPruneInterval      = 5 * time.Minute
+	sensorPruneInsertTrigger = 500
+	// Teto do fallback em memória quando db == nil ou o SQLite falhou.
+	sensorMemoryFallbackMax = 2000
 	// sensorMaxTimeout é o teto por coleta (timeoutSeconds acima disso é
 	// ignorado): sensor travado não pode segurar o semáforo indefinidamente.
 	sensorMaxTimeout = 300 * time.Second
@@ -269,6 +282,42 @@ func (s *Service) signalSensorWake() {
 	}
 }
 
+// signalSensorFlushWake acorda a entrega de amostras pendentes (ex.: reconexão).
+func (s *Service) signalSensorFlushWake() {
+	if s == nil || s.sensorFlushWake == nil {
+		return
+	}
+	select {
+	case s.sensorFlushWake <- struct{}{}:
+	default:
+	}
+}
+
+// sensorDedupKey gera a chave composta de deduplicação (suporta sensores multi-alvo
+// como DiskSpace que compartilham o mesmo RunID entre C:, D:, E:).
+func sensorDedupKey(r SensorResult) string {
+	return strings.TrimSpace(r.SensorID) + "|" + strings.TrimSpace(r.TargetKey) + "|" + strings.TrimSpace(r.RunID)
+}
+
+// isFastSensor informa se o sensor é nativo/in-process (pool rápido).
+func isFastSensor(sensorType SensorType) bool {
+	switch sensorType {
+	case SensorTypeDiskSpace,
+		SensorTypeCpu,
+		SensorTypeMemory,
+		SensorTypeUptime,
+		SensorTypeService,
+		SensorTypeProcess,
+		SensorTypeBandwidth,
+		SensorTypeDiskIO,
+		SensorTypeFileAge,
+		SensorTypeFolderSize:
+		return true
+	default:
+		return false
+	}
+}
+
 // markSensorsDue marca os sensores para coleta imediata. ids vazio = todos.
 // Devolve quantos sensores foram marcados.
 func (s *Service) markSensorsDue(ids []string) int {
@@ -302,93 +351,28 @@ func (s *Service) markSensorsDue(ids []string) int {
 
 // ── Buffer durável (recuperação no boot) ──
 
-// restorePendingSensorSamples recupera para a memória o buffer que ficou no banco
-// (queda de energia/crash/kill na janela de flush). Sem isso, um restart perderia
-// as coletas que ainda não tinham sido entregues.
-//
-// Roda ANTES do primeiro flush. É IDEMPOTENTE sem precisar de flag: a dedup por
-// RunID (único por coleta) garante que chamar duas vezes não duplica amostra —
-// mais robusto que um marcador "já rodei", que falharia se o primeiro boot
-// abortasse no meio.
-//
-// As amostras recuperadas entram COM O ID REAL da linha: a leitura é FIFO por id
-// e o pareamento payload↔linha é posicional (mesma ordem), então o id é confiável
-// e permite apagar exatamente o que for entregue. Sem isso a amostra recuperada
-// ficaria com id 0, seria entregue e a linha NUNCA sairia do banco — o buffer
-// cresceria para sempre até a poda por idade.
+// restorePendingSensorSamples executa a poda inicial do spool durável
+// (sensor_pending_samples) e registra no log quantas amostras estão represadas
+// aguardando envio. Como o SQLite é a fonte única de verdade, NÃO duplicamos as
+// linhas para a RAM (exceto se db == nil).
 func (s *Service) restorePendingSensorSamples() {
-	if s == nil {
-		return
-	}
-	if s.db == nil || s.getConfig == nil {
+	if s == nil || s.db == nil || s.getConfig == nil {
 		return
 	}
 	agentID := strings.TrimSpace(s.getConfig().AgentID)
 	if agentID == "" {
 		return
 	}
-	rows, err := s.db.ListPendingSensorSamples(agentID, sensorPendingMaxSamples)
-	if err != nil {
-		s.logf("sensores: falha ao recuperar buffer persistido: %v", err)
-		return
-	}
-	if len(rows) == 0 {
-		// Mesmo sem nada a recuperar, a poda roda no boot.
-		s.prunePendingSensorSamples(agentID)
-		return
-	}
-	// Payload e id são pareados posicionalmente: a leitura é FIFO por id e cada
-	// linha vira exatamente um SensorResult. Manter os dois slices juntos aqui é o
-	// que permite apagar depois só o que foi entregue.
-	restored := make([]SensorResult, 0, len(rows))
-	restoredIDs := make([]int64, 0, len(rows))
-	for _, row := range rows {
-		var result SensorResult
-		if err := json.Unmarshal(row.Payload, &result); err != nil {
-			s.logf("sensores: amostra persistida ilegivel (id=%d), descartada: %v", row.ID, err)
-			// Linha corrompida: remove para não travar a fila a cada boot.
-			if delErr := s.db.DeletePendingSensorSamples([]int64{row.ID}); delErr != nil {
-				s.logf("sensores: falha ao remover amostra ilegivel (id=%d): %v", row.ID, delErr)
-			}
-			continue
-		}
-		restored = append(restored, result)
-		restoredIDs = append(restoredIDs, row.ID)
-	}
-	if len(restored) == 0 {
-		s.prunePendingSensorSamples(agentID)
-		return
-	}
-
-	s.sensorMu.Lock()
-	// Dedup por RunID contra o que já está em memória (idempotência sem flag).
-	// Os ids acompanham: só entram os pares que sobreviveram ao filtro.
-	known := make(map[string]bool, len(s.sensorPending))
-	for _, pending := range s.sensorPending {
-		known[pending.RunID] = true
-	}
-	fresh := make([]SensorResult, 0, len(restored))
-	freshIDs := make([]int64, 0, len(restoredIDs))
-	for i, result := range restored {
-		if result.RunID != "" && known[result.RunID] {
-			continue
-		}
-		fresh = append(fresh, result)
-		freshIDs = append(freshIDs, restoredIDs[i])
-	}
-	if len(fresh) == 0 {
-		s.sensorMu.Unlock()
-		s.prunePendingSensorSamples(agentID)
-		return
-	}
-	// FIFO: as recuperadas são as MAIS ANTIGAS, então vão para a frente, com os
-	// ids na mesma ordem.
-	s.sensorPending = append(fresh, s.sensorPending...)
-	s.sensorPendingIDs = append(freshIDs, s.sensorPendingIDs...)
-	s.sensorMu.Unlock()
-
 	s.prunePendingSensorSamples(agentID)
-	s.logf("sensores: %d amostra(s) recuperada(s) do buffer persistido", len(fresh))
+	total, err := s.db.CountPendingSensorSamples(agentID)
+	if err != nil {
+		s.logf("sensores: falha ao contar buffer persistido: %v", err)
+		return
+	}
+	if total > 0 {
+		s.logf("sensores: %d amostra(s) aguardando entrega no buffer persistido", total)
+		s.signalSensorFlushWake()
+	}
 }
 
 // ── Policy (sync) ──
@@ -481,6 +465,17 @@ func (s *Service) refreshSensors(ctx context.Context, force bool) {
 		return
 	}
 	s.applySensorPolicy(agentID, response, true)
+	// Sync voltou a responder: limpa backoff de entrega e tenta drenar o spool
+	// offline imediatamente.
+	s.sensorMu.Lock()
+	s.sensorFlushBackoffUntil = time.Time{}
+	s.sensorFlushFailures = 0
+	s.sensorLastError = ""
+	if response.SupportsGzip {
+		s.sensorSupportsGzip = true
+	}
+	s.sensorMu.Unlock()
+	s.signalSensorFlushWake()
 
 	// Recuperação: policy aplicada sem o CORPO de um script de sensor (ex.: cache
 	// local corrompido). Um segundo sync com IncludeScriptContent=true ignora o
@@ -522,10 +517,12 @@ func (s *Service) handleSensorSyncError(err error) {
 		if disabled {
 			logMessage = fmt.Sprintf("sensores: servidor nao expoe /sensors/sync (404) - monitoramento desabilitado, nova tentativa em %s", sensorSyncBackoffNotFound)
 		}
+		s.sensorLastError = "endpoint /sensors/sync indisponivel (404)"
 	} else {
 		s.sensorDisabled = false
 		s.sensorSyncBackoffUntil = now.Add(sensorSyncBackoffError)
 		logMessage = fmt.Sprintf("sensores: falha no sync da policy: %v", err)
+		s.sensorLastError = err.Error()
 	}
 	s.sensorMu.Unlock()
 
@@ -585,6 +582,9 @@ func (s *Service) applySensorPolicy(agentID string, response *SensorSyncResponse
 	s.sensorDisabled = false
 	s.sensorNotFoundLogged = false
 	s.sensorSyncBackoffUntil = time.Time{}
+	if response.SupportsGzip {
+		s.sensorSupportsGzip = true
+	}
 	// Poda órfãos: sensor removido do servidor não pode continuar segurando
 	// marcadores (o cleanupOrphanedMarkers os apagaria de qualquer forma).
 	for key := range s.sensorLastRun {
@@ -693,13 +693,16 @@ func (s *Service) runSensorsLoop(ctx context.Context, onBeat func()) {
 				onBeat()
 			}
 			s.dispatchDueSensors(ctx)
+		case <-s.sensorFlushWake:
+			s.flushSensorSamples(ctx)
 		case <-flushTicker.C:
 			s.flushSensorSamples(ctx)
 		}
 	}
 }
 
-// dispatchDueSensors dispara as coletas devidas respeitando o semáforo.
+// dispatchDueSensors dispara as coletas devidas em ordem de maior atraso
+// (most-overdue-first), separando pools Fast (in-process) e Slow (subprocesso/rede).
 func (s *Service) dispatchDueSensors(ctx context.Context) {
 	if s.isMaintenanceMode() {
 		return
@@ -709,48 +712,85 @@ func (s *Service) dispatchDueSensors(ctx context.Context) {
 		return
 	}
 	now := time.Now()
+	type dueSensor struct {
+		cfg     SensorConfig
+		overdue time.Duration
+	}
+	due := make([]dueSensor, 0, len(sensors))
 	for _, cfg := range sensors {
+		key := sensorRunKey(cfg.Policy.SensorID, "")
+		last := lastRun[key]
+		if !sensorDue(now, last, cfg.Interval, cfg.Jitter) {
+			continue
+		}
+		var overdue time.Duration
+		if last.IsZero() {
+			// Nunca rodou: prioridade máxima.
+			overdue = time.Hour * 24 * 365
+		} else {
+			overdue = now.Sub(sensorNextRun(last, cfg.Interval, cfg.Jitter))
+		}
+		due = append(due, dueSensor{cfg: cfg, overdue: overdue})
+	}
+	sort.SliceStable(due, func(i, j int) bool {
+		return due[i].overdue > due[j].overdue
+	})
+	for _, item := range due {
 		if ctx.Err() != nil {
 			return
 		}
-		key := sensorRunKey(cfg.Policy.SensorID, "")
-		if !sensorDue(now, lastRun[key], cfg.Interval, cfg.Jitter) {
+		cfg := item.cfg
+		fast := isFastSensor(cfg.Policy.SensorType)
+		if !s.acquireSensorSlotFor(fast) {
+			// Pool cheio para este tipo; segue tentando sensores do outro pool.
 			continue
 		}
-		if !s.acquireSensorSlot() {
-			// Semáforo cheio: as coletas em voo terminam e o próximo tick
-			// reagenda (o lastRun só é marcado quando o slot é obtido).
-			return
-		}
 		s.markSensorDispatched(cfg, now)
-		go func(config SensorConfig) {
-			defer s.releaseSensorSlot()
+		go func(config SensorConfig, isFast bool) {
+			defer s.releaseSensorSlotFor(isFast)
 			s.runSensor(ctx, config)
-		}(cfg)
+		}(cfg, fast)
 	}
 }
 
-// acquireSensorSlot tenta pegar uma vaga de coleta sem bloquear.
-func (s *Service) acquireSensorSlot() bool {
-	if s.sensorSem == nil {
+func (s *Service) slotChan(fast bool) chan struct{} {
+	if fast || s.sensorSlowSem == nil {
+		return s.sensorSem
+	}
+	return s.sensorSlowSem
+}
+
+func (s *Service) acquireSensorSlotFor(fast bool) bool {
+	sem := s.slotChan(fast)
+	if sem == nil {
 		return true
 	}
 	select {
-	case s.sensorSem <- struct{}{}:
+	case sem <- struct{}{}:
 		return true
 	default:
 		return false
 	}
 }
 
-func (s *Service) releaseSensorSlot() {
-	if s.sensorSem == nil {
+func (s *Service) releaseSensorSlotFor(fast bool) {
+	sem := s.slotChan(fast)
+	if sem == nil {
 		return
 	}
 	select {
-	case <-s.sensorSem:
+	case <-sem:
 	default:
 	}
+}
+
+// acquireSensorSlot tenta pegar uma vaga de coleta sem bloquear (compatibilidade).
+func (s *Service) acquireSensorSlot() bool {
+	return s.acquireSensorSlotFor(true)
+}
+
+func (s *Service) releaseSensorSlot() {
+	s.releaseSensorSlotFor(true)
 }
 
 // runSensor executa a coleta de UM sensor e enfileira as amostras.
@@ -764,7 +804,7 @@ func (s *Service) runSensor(parent context.Context, cfg SensorConfig) {
 
 	started := time.Now()
 	runID := uuid.NewString()
-	collections := collectSensor(ctx, &cfg)
+	collections := collectSensorWithService(ctx, s, &cfg)
 	finished := time.Now()
 	durationMs := int(finished.Sub(started).Milliseconds())
 
@@ -806,49 +846,62 @@ func (s *Service) runSensor(parent context.Context, cfg SensorConfig) {
 	}
 }
 
-// ── Entrega (buffer + outbox) ──
+// ── Entrega (spool durável unificado em sensor_pending_samples) ──
 
-// enqueueSensorResults adiciona amostras ao buffer de envio, PERSISTINDO-as
-// antes para sobreviver a queda de energia/crash.
-//
-// INVARIANTE CRÍTICA: sensorPending e sensorPendingIDs andam SEMPRE juntos e na
-// mesma ordem, e só são mutados na MESMA seção crítica (sensorMu). Um append que
-// entrasse num slice sem entrar no outro desalinharia os pares e a remoção
-// pós-entrega apagaria a linha ERRADA — trocando perda silenciosa de dado por
-// CORRUPÇÃO silenciosa, que é pior.
-//
-// Por isso a persistência acontece ANTES do lock: o lote de ids só é calculado a
-// partir do que realmente entrou no banco. Falha de persistência é best-effort
-// (não pode derrubar a coleta): a amostra segue só em memória, com id 0, e não
-// será apagada do banco por engano (não há linha para apagar).
+// enqueueSensorResults grava as amostras diretamente no spool durável
+// (sensor_pending_samples). Se o banco estiver indisponível ou a escrita falhar,
+// cai no buffer de fallback em RAM (com teto sensorMemoryFallbackMax e dedup
+// composta sensorId|targetKey|runId).
 func (s *Service) enqueueSensorResults(results []SensorResult) {
 	if s == nil || len(results) == 0 {
 		return
 	}
 
-	// Fora do lock: a persistência pode ser I/O e não deve segurar sensorMu.
-	ids := s.persistPendingSensorSamples(results)
+	if s.db != nil {
+		ids := s.persistPendingSensorSamples(results)
+		if len(ids) == len(results) {
+			// Spool SQLite é a fonte única de verdade.
+			return
+		}
+	}
 
+	// Fallback em RAM (db == nil ou falha transitória no SQLite).
 	s.sensorMu.Lock()
 	defer s.sensorMu.Unlock()
-	s.sensorPending = append(s.sensorPending, results...)
-	if len(ids) == len(results) {
-		s.sensorPendingIDs = append(s.sensorPendingIDs, ids...)
-	} else {
-		// Persistência total/parcialmente falhou. Preenche as posições com 0 para
-		// MANTER O ALINHAMENTO: o id 0 significa "sem linha no banco" e nunca é
-		// enviado a DeletePendingSensorSamples.
-		for range results {
-			s.sensorPendingIDs = append(s.sensorPendingIDs, 0)
+	known := make(map[string]bool, len(s.sensorPending))
+	for _, pending := range s.sensorPending {
+		known[sensorDedupKey(pending)] = true
+	}
+	for _, result := range results {
+		key := sensorDedupKey(result)
+		if result.RunID != "" && known[key] {
+			continue
 		}
+		known[key] = true
+		s.sensorPending = append(s.sensorPending, result)
+		s.sensorPendingIDs = append(s.sensorPendingIDs, 0)
+	}
+	if len(s.sensorPending) > sensorMemoryFallbackMax {
+		drop := len(s.sensorPending) - sensorMemoryFallbackMax
+		s.sensorPending = append([]SensorResult(nil), s.sensorPending[drop:]...)
+		s.sensorPendingIDs = append([]int64(nil), s.sensorPendingIDs[drop:]...)
 	}
 }
 
-// persistPendingSensorSamples grava o lote no buffer durável e devolve os ids das
-// linhas na MESMA ordem de results. Devolve nil (ou um slice de tamanho diferente)
-// quando a persistência falha — o chamador trata isso mantendo o alinhamento.
-//
-// A poda roda junto: o buffer durável não pode crescer sem teto.
+// shouldPrunePendingLocked informa se a poda deve rodar agora (primeira vez,
+// após sensorPruneInterval ou após sensorPruneInsertTrigger inserções).
+func (s *Service) shouldPrunePendingLocked(inserted int, now time.Time) bool {
+	s.sensorInsertsSincePrune += inserted
+	if s.sensorLastPruneAt.IsZero() || now.Sub(s.sensorLastPruneAt) >= sensorPruneInterval || s.sensorInsertsSincePrune >= sensorPruneInsertTrigger {
+		s.sensorLastPruneAt = now
+		s.sensorInsertsSincePrune = 0
+		return true
+	}
+	return false
+}
+
+// persistPendingSensorSamples grava o lote no spool durável e devolve os IDs
+// exatos via LastInsertId (sem full scan nem race condition).
 func (s *Service) persistPendingSensorSamples(results []SensorResult) []int64 {
 	if s == nil || s.db == nil || s.getConfig == nil || len(results) == 0 {
 		return nil
@@ -857,6 +910,7 @@ func (s *Service) persistPendingSensorSamples(results []SensorResult) []int64 {
 	if agentID == "" {
 		return nil
 	}
+	now := time.Now()
 	samples := make([]database.SensorPendingSample, 0, len(results))
 	for _, result := range results {
 		payload, err := json.Marshal(result)
@@ -864,41 +918,34 @@ func (s *Service) persistPendingSensorSamples(results []SensorResult) []int64 {
 			s.logf("sensores: amostra descartada da persistencia (sensor=%q): %v", result.SensorID, err)
 			continue
 		}
+		createdAt := now
+		if ts := strings.TrimSpace(result.FinishedAt); ts != "" {
+			if parsed, parseErr := time.Parse(time.RFC3339Nano, ts); parseErr == nil {
+				createdAt = parsed
+			} else if parsed, parseErr := time.Parse(time.RFC3339, ts); parseErr == nil {
+				createdAt = parsed
+			}
+		}
 		samples = append(samples, database.SensorPendingSample{
 			SensorID:  result.SensorID,
 			Payload:   payload,
-			CreatedAt: time.Now(),
+			CreatedAt: createdAt,
 		})
 	}
 	if len(samples) != len(results) {
-		// Lote incompleto: não persiste parcial, senão o alinhamento com results
-		// seria ambíguo. As amostras seguem em memória e serão reenviadas no
-		// próximo ciclo se o servidor estiver acessível.
 		s.logf("sensores: lote nao persistido por completo (%d de %d serializadas)", len(samples), len(results))
 		return nil
 	}
-	if err := s.db.SavePendingSensorSamples(agentID, samples); err != nil {
+	ids, err := s.db.SavePendingSensorSamples(agentID, samples)
+	if err != nil {
 		s.logf("sensores: falha ao persistir %d amostra(s) pendente(s): %v", len(samples), err)
 		return nil
 	}
-	// Poda após persistir (retenção por idade e por tamanho).
-	s.prunePendingSensorSamples(agentID)
-
-	// Relê o que acabou de entrar para obter os ids reais, restrito ao lote
-	// recém-gravado: o maior id do agente menos o tamanho do lote.
-	stored, err := s.db.ListPendingSensorSamples(agentID, 0)
-	if err != nil {
-		// Sem os ids não é possível apagar com precisão depois. Mantém em memória
-		// (id 0) e deixa a poda por idade recolher as linhas órfãs.
-		s.logf("sensores: falha ao reler ids do buffer persistido: %v", err)
-		return nil
-	}
-	if len(stored) < len(samples) {
-		return nil
-	}
-	ids := make([]int64, 0, len(samples))
-	for _, row := range stored[len(stored)-len(samples):] {
-		ids = append(ids, row.ID)
+	s.sensorMu.Lock()
+	shouldPrune := s.shouldPrunePendingLocked(len(samples), now)
+	s.sensorMu.Unlock()
+	if shouldPrune {
+		s.prunePendingSensorSamples(agentID)
 	}
 	if len(ids) != len(results) {
 		return nil
@@ -919,15 +966,14 @@ func (s *Service) prunePendingSensorSamples(agentID string) {
 		return
 	}
 	if removed > 0 {
+		s.sensorMu.Lock()
+		s.sensorPrunedTotal += removed
+		s.sensorMu.Unlock()
 		s.logf("sensores: poda removeu %d amostra(s) pendente(s) antigas", removed)
 	}
 }
 
-// takeSensorBatch remove até limit amostras do buffer (FIFO) e devolve TAMBÉM os
-// ids das linhas persistidas correspondentes (0 = sem linha).
-//
-// Os dois slices são consumidos na MESMA seção crítica, pelo mesmo tamanho — é
-// isso que garante o alinhamento prometido em enqueueSensorResults.
+// takeSensorBatch remove até limit amostras do buffer em RAM (fallback).
 func (s *Service) takeSensorBatch(limit int) ([]SensorResult, []int64) {
 	if limit <= 0 {
 		limit = sensorResultBatchSize
@@ -954,9 +1000,52 @@ func (s *Service) takeSensorBatch(limit int) ([]SensorResult, []int64) {
 	return batch, ids
 }
 
-// flushSensorSamples entrega o buffer em lotes de até 100. Falha de entrega cai
-// na outbox durável (sendOrQueueCallback) e o lote NÃO é re-tentado em rajada
-// aqui: o next_attempt_at da fila cuida do retry.
+// requeueSensorFallback devolve ao buffer em RAM um lote que falhou quando não
+// há banco disponível (evita perda silenciosa em queda momentânea).
+func (s *Service) requeueSensorFallback(batch []SensorResult, ids []int64) {
+	if len(batch) == 0 {
+		return
+	}
+	s.sensorMu.Lock()
+	defer s.sensorMu.Unlock()
+	if len(ids) != len(batch) {
+		ids = make([]int64, len(batch))
+	}
+	s.sensorPending = append(batch, s.sensorPending...)
+	s.sensorPendingIDs = append(ids, s.sensorPendingIDs...)
+	if len(s.sensorPending) > sensorMemoryFallbackMax {
+		drop := len(s.sensorPending) - sensorMemoryFallbackMax
+		s.sensorPending = append([]SensorResult(nil), s.sensorPending[drop:]...)
+		s.sensorPendingIDs = append([]int64(nil), s.sensorPendingIDs[drop:]...)
+	}
+}
+
+func (s *Service) recordFlushSuccess(now time.Time) {
+	s.sensorMu.Lock()
+	s.sensorFlushFailures = 0
+	s.sensorFlushBackoffUntil = time.Time{}
+	s.sensorLastFlushAt = now
+	s.sensorLastError = ""
+	s.sensorMu.Unlock()
+}
+
+func (s *Service) recordFlushFailure(err error, now time.Time) {
+	s.sensorMu.Lock()
+	s.sensorFlushFailures++
+	backoff := callbackBackoff(s.sensorFlushFailures)
+	s.sensorFlushBackoffUntil = now.Add(backoff)
+	if err != nil {
+		s.sensorLastError = err.Error()
+		if errors.Is(err, errSensorGzipUnsupported) {
+			s.sensorSupportsGzip = false
+		}
+	}
+	s.sensorMu.Unlock()
+}
+
+// flushSensorSamples entrega lotes de até 100 diretamente a partir do spool
+// SQLite (sensor_pending_samples) com backoff exponencial offline, pacing entre
+// lotes e limite por ciclo para não sobrecarregar a API no retorno online.
 func (s *Service) flushSensorSamples(ctx context.Context) {
 	if s == nil || s.client == nil || s.getConfig == nil {
 		return
@@ -970,75 +1059,119 @@ func (s *Service) flushSensorSamples(ctx context.Context) {
 	if agentID == "" {
 		return
 	}
-	for {
+
+	now := time.Now()
+	s.sensorMu.Lock()
+	if !s.sensorFlushBackoffUntil.IsZero() && now.Before(s.sensorFlushBackoffUntil) {
+		s.sensorMu.Unlock()
+		return
+	}
+	allowGzip := s.sensorSupportsGzip
+	s.sensorMu.Unlock()
+
+	batchesSent := 0
+
+	// 1) Drena eventual fallback em RAM (db == nil ou falha prévia de escrita no SQLite).
+	for batchesSent < sensorFlushMaxBatchesPerCycle {
 		batch, ids := s.takeSensorBatch(sensorResultBatchSize)
 		if len(batch) == 0 {
+			break
+		}
+		if err := s.sendSensorBatch(ctx, cfg, agentID, batch, allowGzip); err != nil {
+			if isSensorBatchRejected(err) {
+				s.logf("sensores: lote (RAM) de %d amostra(s) rejeitado pelo servidor, descartado: %v", len(batch), err)
+				s.deletePendingSensorSamples(ids)
+				batchesSent++
+				continue
+			}
+			// Mantém em memória (se não houver linha no banco) para não perder na falha.
+			s.requeueSensorFallback(batch, ids)
+			s.recordFlushFailure(err, time.Now())
+			s.logf("sensores: lote (RAM) de %d amostra(s) retido para retry: %v", len(batch), err)
 			return
 		}
-		correlationID := uuid.NewString()
-		payload := SensorResultBatch{
-			AgentID:       agentID,
-			CorrelationID: correlationID,
-			Samples:       batch,
+		s.deletePendingSensorSamples(ids)
+		s.recordFlushSuccess(time.Now())
+		batchesSent++
+	}
+
+	// 2) Drena spool durável SQLite em ordem FIFO.
+	if s.db == nil {
+		return
+	}
+	for batchesSent < sensorFlushMaxBatchesPerCycle {
+		if ctx.Err() != nil {
+			return
 		}
-		err := s.sendOrQueueCallback(ctx, agentID, correlationID, correlationID, CallbackTypeSensorSamples, payload, correlationID)
+		rows, err := s.db.ListPendingSensorSamples(agentID, sensorResultBatchSize)
 		if err != nil {
-			// Retentável JÁ enfileirado na outbox durável (sendOrQueueCallback
-			// devolve erro mas gravou a entrada): a posse passou para a fila, então
-			// as linhas do buffer podem sair. Rejeição definitiva (poison pill) é
-			// descartada de propósito — retê-la seria reenviar lixo para sempre.
+			s.logf("sensores: falha ao ler spool persistido: %v", err)
+			return
+		}
+		if len(rows) == 0 {
+			return
+		}
+		batch := make([]SensorResult, 0, len(rows))
+		ids := make([]int64, 0, len(rows))
+		corruptIDs := make([]int64, 0)
+		for _, row := range rows {
+			var result SensorResult
+			if unmarshalErr := json.Unmarshal(row.Payload, &result); unmarshalErr != nil {
+				s.logf("sensores: amostra persistida ilegivel (id=%d), descartada: %v", row.ID, unmarshalErr)
+				corruptIDs = append(corruptIDs, row.ID)
+				continue
+			}
+			batch = append(batch, result)
+			ids = append(ids, row.ID)
+		}
+		if len(corruptIDs) > 0 {
+			s.deletePendingSensorSamples(corruptIDs)
+		}
+		if len(batch) == 0 {
+			continue
+		}
+
+		if err := s.sendSensorBatch(ctx, cfg, agentID, batch, allowGzip); err != nil {
 			if isSensorBatchRejected(err) {
 				s.logf("sensores: lote de %d amostra(s) rejeitado pelo servidor, descartado: %v", len(batch), err)
 				s.deletePendingSensorSamples(ids)
+				batchesSent++
 				continue
 			}
-			if !s.sensorBatchHandedOff(agentID, correlationID) {
-				// O lote NÃO chegou à outbox durável (sem banco, ou o próprio
-				// enfileiramento falhou). As linhas PERMANECEM no banco: é o que
-				// garante que a coleta sobreviva ao restart. Apagá-las aqui seria
-				// perder a amostra para sempre.
-				s.logf("sensores: lote de %d amostra(s) nao entregue nem enfileirado: %v", len(batch), err)
-				return
-			}
-			s.deletePendingSensorSamples(ids)
-			s.logf("sensores: lote de %d amostra(s) ficou na outbox para reenvio: %v", len(batch), err)
+			s.recordFlushFailure(err, time.Now())
+			s.logf("sensores: lote de %d amostra(s) mantido no spool offline para reenvio: %v", len(batch), err)
 			return
 		}
-		// Sucesso: a entrega aconteceu, a posse das linhas acabou.
-		s.deletePendingSensorSamples(ids)
-	}
-}
 
-// sensorBatchHandedOff confirma que o lote está REALMENTE sob posse da outbox
-// durável antes de liberar as linhas do buffer.
-//
-// Existe banco não basta: sendOrQueueCallback devolve o MESMO tipo de erro tanto
-// quando enfileirou (posse transferida) quanto quando o próprio enfileiramento
-// falhou (posse NÃO transferida). Apagar as linhas no segundo caso perderia a
-// amostra para sempre. Então confirmamos consultando a fila pela correlationID
-// do lote — que é o commandID usado no enfileiramento.
-func (s *Service) sensorBatchHandedOff(agentID, correlationID string) bool {
-	if s == nil || s.db == nil || strings.TrimSpace(correlationID) == "" {
-		return false
-	}
-	entries, err := s.db.ListDueAutomationCallbacks(agentID, time.Now().Add(24*time.Hour), 200)
-	if err != nil {
-		// Incerteza: assume o pior (não transferiu) e mantém as linhas. Um reenvio
-		// duplicado é preferível a perder a coleta.
-		s.logf("sensores: nao foi possivel confirmar a outbox: %v", err)
-		return false
-	}
-	for _, entry := range entries {
-		if entry.CommandID == correlationID {
-			return true
+		s.deletePendingSensorSamples(ids)
+		s.recordFlushSuccess(time.Now())
+		batchesSent++
+
+		if len(rows) == sensorResultBatchSize && batchesSent < sensorFlushMaxBatchesPerCycle {
+			timer := time.NewTimer(sensorFlushBatchPacing)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
 	}
-	return false
 }
 
-// deletePendingSensorSamples apaga do buffer durável as linhas já entregues
-// (ou sob posse da outbox). Ids 0 são ignorados: significam "amostra que nunca
-// foi persistida" (persistência desligada ou falha best-effort).
+func (s *Service) sendSensorBatch(ctx context.Context, cfg RuntimeConfig, agentID string, batch []SensorResult, allowGzip bool) error {
+	correlationID := uuid.NewString()
+	payload := SensorResultBatch{
+		AgentID:       agentID,
+		CorrelationID: correlationID,
+		Samples:       batch,
+	}
+	_, err := s.client.ReportSensorSamplesWithOptions(ctx, cfg, payload, correlationID, allowGzip)
+	return err
+}
+
+// deletePendingSensorSamples apaga do buffer durável as linhas já entregues.
+// Ids 0 são ignorados: significam "amostra que nunca foi persistida".
 func (s *Service) deletePendingSensorSamples(ids []int64) {
 	if s == nil || s.db == nil || len(ids) == 0 {
 		return
@@ -1053,8 +1186,6 @@ func (s *Service) deletePendingSensorSamples(ids []int64) {
 		return
 	}
 	if err := s.db.DeletePendingSensorSamples(present); err != nil {
-		// Não é fatal: a linha fica e será reenviada/podada. Log para não
-		// esconder um crescimento de disco.
 		s.logf("sensores: falha ao remover %d amostra(s) entregues do buffer persistido: %v", len(present), err)
 	}
 }

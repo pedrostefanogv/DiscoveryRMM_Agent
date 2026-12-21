@@ -92,15 +92,20 @@ type SensorEngineStatus struct {
 	BackoffActive    bool    `json:"backoffActive"`
 	Disabled         bool    `json:"disabled"`
 	PolicyLoaded     bool    `json:"policyLoaded"`
-	// InFlight é quantas coletas estão em voo; MaxConcurrency é o teto do
-	// semáforo (sensorMaxConcurrency).
-	InFlight               int    `json:"inFlight"`
-	MaxConcurrency         int    `json:"maxConcurrency"`
-	PendingSamples         int    `json:"pendingSamples"`
-	ScheduleTickSeconds    int    `json:"scheduleTickSeconds"`
-	FlushIntervalSeconds   int    `json:"flushIntervalSeconds"`
-	DefaultIntervalSeconds int    `json:"defaultIntervalSeconds"`
-	LastError              string `json:"lastError,omitempty"`
+	// InFlight é quantas coletas estão em voo; MaxConcurrency é o teto somado
+	// dos semáforos (Fast + Slow).
+	InFlight               int     `json:"inFlight"`
+	MaxConcurrency         int     `json:"maxConcurrency"`
+	PendingSamples         int     `json:"pendingSamples"`
+	OldestPendingAt        *string `json:"oldestPendingAt,omitempty"`
+	LastFlushAt            *string `json:"lastFlushAt,omitempty"`
+	FlushBackoffUntil      *string `json:"flushBackoffUntil,omitempty"`
+	FlushBackoffActive     bool    `json:"flushBackoffActive"`
+	PrunedSamplesTotal     int64   `json:"prunedSamplesTotal"`
+	ScheduleTickSeconds    int     `json:"scheduleTickSeconds"`
+	FlushIntervalSeconds   int     `json:"flushIntervalSeconds"`
+	DefaultIntervalSeconds int     `json:"defaultIntervalSeconds"`
+	LastError              string  `json:"lastError,omitempty"`
 }
 
 // SensorDebugSnapshot é o retrato completo devolvido à camada App.
@@ -226,15 +231,23 @@ func (s *Service) SensorDebugSnapshot() SensorDebugSnapshot {
 	lastSyncAt := s.sensorLastSyncAt
 	policyLoaded := s.sensorPolicyLoaded
 	pendingSamples := len(s.sensorPending)
+	lastFlushAt := s.sensorLastFlushAt
+	flushBackoffUntil := s.sensorFlushBackoffUntil
+	lastError := s.sensorLastError
+	prunedTotal := s.sensorPrunedTotal
 	s.sensorMu.Unlock()
 
-	// len/cap do semáforo são atômicos por natureza: leitura fora do lock é
-	// segura (o canal não é reatribuído após a construção).
+	// len/cap dos semáforos são atômicos por natureza: leitura fora do lock é
+	// segura (os canais não são reatribuídos após a construção).
 	inFlight := 0
 	maxConcurrency := 0
 	if s.sensorSem != nil {
-		inFlight = len(s.sensorSem)
-		maxConcurrency = cap(s.sensorSem)
+		inFlight += len(s.sensorSem)
+		maxConcurrency += cap(s.sensorSem)
+	}
+	if s.sensorSlowSem != nil {
+		inFlight += len(s.sensorSlowSem)
+		maxConcurrency += cap(s.sensorSlowSem)
 	}
 
 	history := s.sensorHistorySnapshot()
@@ -281,6 +294,16 @@ func (s *Service) SensorDebugSnapshot() SensorDebugSnapshot {
 		agentID = strings.TrimSpace(s.getConfig().AgentID)
 	}
 
+	var oldestPendingAt time.Time
+	if s.db != nil && agentID != "" {
+		if dbCount, err := s.db.CountPendingSensorSamples(agentID); err == nil {
+			pendingSamples += int(dbCount)
+		}
+		if oldest, err := s.db.OldestPendingSensorSampleAt(agentID); err == nil {
+			oldestPendingAt = oldest
+		}
+	}
+
 	snapshot.AgentID = agentID
 	snapshot.Sensors = views
 	snapshot.Engine = SensorEngineStatus{
@@ -294,9 +317,15 @@ func (s *Service) SensorDebugSnapshot() SensorDebugSnapshot {
 		InFlight:               inFlight,
 		MaxConcurrency:         maxConcurrency,
 		PendingSamples:         pendingSamples,
+		OldestPendingAt:        sensorDebugTimePointer(oldestPendingAt),
+		LastFlushAt:            sensorDebugTimePointer(lastFlushAt),
+		FlushBackoffUntil:      sensorDebugTimePointer(flushBackoffUntil),
+		FlushBackoffActive:     !flushBackoffUntil.IsZero() && now.Before(flushBackoffUntil),
+		PrunedSamplesTotal:     prunedTotal,
 		ScheduleTickSeconds:    int(sensorScheduleTick / time.Second),
 		FlushIntervalSeconds:   int(sensorFlushInterval / time.Second),
 		DefaultIntervalSeconds: int(sensorDefaultInterval / time.Second),
+		LastError:              lastError,
 	}
 	return snapshot
 }

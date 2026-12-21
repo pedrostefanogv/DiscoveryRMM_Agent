@@ -16,6 +16,11 @@ import (
 	"fmt"
 )
 
+// collectSensorWithService encaminha para collectSensor em plataformas não-Windows.
+func collectSensorWithService(ctx context.Context, _ *Service, cfg *SensorConfig) []sensorCollection {
+	return collectSensor(ctx, cfg)
+}
+
 // collectSensor devolve erro de "não implementado" em plataformas não-Windows.
 func collectSensor(_ context.Context, cfg *SensorConfig) []sensorCollection {
 	sensorType := "desconhecido"

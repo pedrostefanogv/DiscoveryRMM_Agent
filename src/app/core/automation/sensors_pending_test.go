@@ -1,8 +1,15 @@
 package automation
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,24 +18,25 @@ import (
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Testes do buffer DURÁVEL de amostras de sensores (sensor_pending_samples).
+// Testes do spool DURÁVEL unificado de amostras de sensores (sensor_pending_samples).
 //
-// O cenário que originou a correção é o (a): o usuário desliga o PC, o processo
-// morre com amostras ainda no buffer em RAM (que só era esvaziado a cada 10s), e
-// ao voltar sem internet a coleta precisa continuar e o represado precisa ser
-// enviado. Aqui isso é reproduzido com um Service NOVO sobre o MESMO banco.
-//
-// A entrega é verificada pela outbox durável: sem servidor alcançável, um envio
-// falho-retentável passa a posse do lote para automation_callback_queue (é o
-// mesmo caminho de produção, via flushSensorSamples -> sendOrQueueCallback).
+// Cobre:
+//   - persistência -> restart -> drenagem FIFO online sem duplicar nem poluir outbox
+//   - concorrência (4 goroutines gravando ao mesmo tempo sem race nos IDs)
+//   - multi-alvo compartilhando o mesmo RunID (dedup composta)
+//   - backoff exponencial offline + wakeup ao reconectar
+//   - >250 lotes/amostras represadas drenando em lotes de 100
+//   - retenção por idade (7d) e tamanho (20000)
+//   - fallback em RAM quando o banco falha ou é nil
+//   - compressão gzip quando o servidor anuncia SupportsGzip
 // ─────────────────────────────────────────────────────────────────────────────
 
-const pendingTestAgentID = "agent-pend"
+const pendingTestAgentID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
 func pendingTestService(t *testing.T, db *database.DB) *Service {
 	t.Helper()
 	service := NewService(func() RuntimeConfig {
-		return RuntimeConfig{AgentID: pendingTestAgentID, BaseURL: "http://127.0.0.1:1", Token: "t"}
+		return RuntimeConfig{AgentID: pendingTestAgentID, BaseURL: "http://127.0.0.1:1", Token: "mdz_test"}
 	}, func(string) {})
 	if db != nil {
 		service.SetDB(db)
@@ -37,17 +45,21 @@ func pendingTestService(t *testing.T, db *database.DB) *Service {
 }
 
 func pendingTestSample(sensorID, runID string) SensorResult {
+	return pendingTestSampleTarget(sensorID, "C:", runID)
+}
+
+func pendingTestSampleTarget(sensorID, targetKey, runID string) SensorResult {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	return SensorResult{
 		SensorID:   sensorID,
-		TargetKey:  "C:",
+		TargetKey:  targetKey,
 		RunID:      runID,
-		StartedAt:  time.Now().UTC().Format(time.RFC3339),
-		FinishedAt: time.Now().UTC().Format(time.RFC3339),
+		StartedAt:  now,
+		FinishedAt: now,
 		Measure:    SensorMeasure{FreePercent: sensorFloat(42)},
 	}
 }
 
-// persistedRunIDs devolve os runIds das amostras guardadas no banco.
 func persistedRunIDs(t *testing.T, db *database.DB) []string {
 	t.Helper()
 	rows, err := db.ListPendingSensorSamples(pendingTestAgentID, 0)
@@ -65,7 +77,7 @@ func persistedRunIDs(t *testing.T, db *database.DB) []string {
 	return out
 }
 
-// ── (a) TESTE CENTRAL: persistir -> restart com o MESMO db -> recuperar -> entregar ──
+// ── (a) TESTE CENTRAL: persistir offline -> restart -> manter no spool -> drenar FIFO quando online ──
 func TestSensorPendingSurvivesRestart(t *testing.T) {
 	dir := testutil.TempDir(t)
 	db1, err := database.Open(dir)
@@ -73,8 +85,6 @@ func TestSensorPendingSurvivesRestart(t *testing.T) {
 		t.Fatalf("open db: %v", err)
 	}
 
-	// Processo 1: coleta 3 amostras (enqueue persiste) e MORRE sem flush — é a
-	// janela de até 10s do flushSensorSamples.
 	service1 := pendingTestService(t, db1)
 	service1.enqueueSensorResults([]SensorResult{
 		pendingTestSample("s1", "run-1"),
@@ -88,81 +98,87 @@ func TestSensorPendingSurvivesRestart(t *testing.T) {
 		t.Fatalf("close db1: %v", err)
 	}
 
-	// Processo 2: MESMO diretório (mesmo arquivo sqlite), Service NOVO em memória.
+	// Processo 2: MESMO banco, inicialmente offline.
 	db2, err := database.Open(dir)
 	if err != nil {
 		t.Fatalf("reopen db: %v", err)
 	}
 	t.Cleanup(func() { db2.Close() })
 	service2 := pendingTestService(t, db2)
-
-	// Antes de recuperar, o buffer em RAM do processo novo está VAZIO.
-	service2.sensorMu.Lock()
-	before := len(service2.sensorPending)
-	service2.sensorMu.Unlock()
-	if before != 0 {
-		t.Fatalf("buffer em RAM no boot = %d, want 0", before)
-	}
-
 	service2.restorePendingSensorSamples()
 
-	service2.sensorMu.Lock()
-	restored := make([]SensorResult, len(service2.sensorPending))
-	copy(restored, service2.sensorPending)
-	idsLen := len(service2.sensorPendingIDs)
-	service2.sensorMu.Unlock()
-
-	if len(restored) != 3 {
-		t.Fatalf("recuperadas = %d, want 3", len(restored))
-	}
-	// FIFO: as 3 originais, na ordem em que foram coletadas.
-	for i, want := range []string{"run-1", "run-2", "run-3"} {
-		if restored[i].RunID != want {
-			t.Fatalf("amostra[%d].RunID = %q, want %q", i, restored[i].RunID, want)
-		}
-	}
-	if idsLen != len(restored) {
-		t.Fatalf("sensorPendingIDs=%d desalinhado de sensorPending=%d", idsLen, len(restored))
-	}
-
-	// E são ENTREGUES: sem servidor, o lote vai para a outbox durável.
+	// Offline: flush mantém tudo em sensor_pending_samples e NÃO polui automation_callback_queue.
 	service2.flushSensorSamples(context.Background())
 
 	queued, err := db2.CountPendingAutomationCallbacks(pendingTestAgentID)
 	if err != nil {
 		t.Fatalf("count outbox: %v", err)
 	}
-	if queued != 1 {
-		t.Fatalf("lotes na outbox = %d, want 1", queued)
+	if queued != 0 {
+		t.Fatalf("lotes na automation_callback_queue = %d, want 0 (spool unificado)", queued)
+	}
+	if got := persistedRunIDs(t, db2); len(got) != 3 {
+		t.Fatalf("amostras no spool apos falha offline = %v, want 3", got)
+	}
+	snap := service2.SensorDebugSnapshot()
+	if snap.Engine.PendingSamples != 3 {
+		t.Fatalf("PendingSamples no debug = %d, want 3", snap.Engine.PendingSamples)
+	}
+	if !snap.Engine.FlushBackoffActive {
+		t.Fatal("esperava FlushBackoffActive=true apos falha offline")
 	}
 
-	entries, err := db2.ListDueAutomationCallbacks(pendingTestAgentID, time.Now().Add(time.Hour), 10)
-	if err != nil {
-		t.Fatalf("list outbox: %v", err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("entradas = %d, want 1", len(entries))
-	}
-	var batch SensorResultBatch
-	if err := json.Unmarshal([]byte(entries[0].PayloadJSON), &batch); err != nil {
-		t.Fatalf("payload da outbox: %v", err)
-	}
-	if len(batch.Samples) != 3 {
-		t.Fatalf("amostras no lote = %d, want 3", len(batch.Samples))
-	}
-	for i, want := range []string{"run-1", "run-2", "run-3"} {
-		if batch.Samples[i].RunID != want {
-			t.Fatalf("lote[%d].RunID = %q, want %q", i, batch.Samples[i].RunID, want)
+	// Agora servidor volta online e aceita as amostras.
+	var received []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gz, gzErr := gzip.NewReader(r.Body)
+			if gzErr != nil {
+				t.Errorf("gzip reader: %v", gzErr)
+				http.Error(w, "bad gzip", http.StatusBadRequest)
+				return
+			}
+			defer gz.Close()
+			body = gz
 		}
-	}
+		var batch SensorResultBatch
+		if decErr := json.NewDecoder(body).Decode(&batch); decErr != nil {
+			t.Errorf("decode batch: %v", decErr)
+		}
+		mu.Lock()
+		for _, s := range batch.Samples {
+			received = append(received, s.RunID)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"accepted":3,"rejected":[]}`))
+	}))
+	defer server.Close()
 
-	// A posse passou para a outbox: as linhas do buffer saem (não ficam eternas).
+	service2.getConfig = func() RuntimeConfig {
+		return RuntimeConfig{AgentID: pendingTestAgentID, BaseURL: server.URL, Token: "mdz_test"}
+	}
+	// Simula fim do backoff / wakeup de reconexão.
+	service2.sensorMu.Lock()
+	service2.sensorFlushBackoffUntil = time.Time{}
+	service2.sensorSupportsGzip = true
+	service2.sensorMu.Unlock()
+
+	service2.flushSensorSamples(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 3 || received[0] != "run-1" || received[1] != "run-2" || received[2] != "run-3" {
+		t.Fatalf("recebidas = %v, want [run-1 run-2 run-3] (FIFO)", received)
+	}
 	if got := persistedRunIDs(t, db2); len(got) != 0 {
-		t.Fatalf("buffer persistido apos entrega = %v, want vazio", got)
+		t.Fatalf("spool apos entrega online = %v, want vazio", got)
 	}
 }
 
-// (a2) Recuperar duas vezes NÃO duplica (idempotência por RunID).
+// (a2) restorePendingSensorSamples é idempotente e não duplica em memória.
 func TestSensorPendingRestoreIsIdempotent(t *testing.T) {
 	db, err := database.Open(testutil.TempDir(t))
 	if err != nil {
@@ -175,15 +191,129 @@ func TestSensorPendingRestoreIsIdempotent(t *testing.T) {
 	service.restorePendingSensorSamples()
 	service.restorePendingSensorSamples()
 
+	snap := service.SensorDebugSnapshot()
+	if snap.Engine.PendingSamples != 1 {
+		t.Fatalf("PendingSamples apos 2 restores = %d, want 1", snap.Engine.PendingSamples)
+	}
+}
+
+// (a3) Concorrência: 4 goroutines enfileirando ao mesmo tempo preservam todas as amostras sem race.
+func TestSensorPendingConcurrentEnqueue(t *testing.T) {
+	db, err := database.Open(testutil.TempDir(t))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	service := pendingTestService(t, db)
+	const workers = 4
+	const perWorker = 25
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				service.enqueueSensorResults([]SensorResult{
+					pendingTestSampleTarget("disk", "C:", "w"+string(rune('A'+worker))+"-r"+time.Now().Format("150405.000000000")),
+				})
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	total, err := db.CountPendingSensorSamples(pendingTestAgentID)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if total != workers*perWorker {
+		t.Fatalf("total persistido = %d, want %d", total, workers*perWorker)
+	}
+}
+
+// (a4) Multi-alvo no mesmo RunID (DiskSpace C:, D:, E:) não é descartado pela dedup.
+func TestSensorPendingMultiTargetDedupInFallback(t *testing.T) {
+	service := pendingTestService(t, nil)
+	service.enqueueSensorResults([]SensorResult{
+		pendingTestSampleTarget("disk-1", "C:", "same-run"),
+		pendingTestSampleTarget("disk-1", "D:", "same-run"),
+		pendingTestSampleTarget("disk-1", "E:", "same-run"),
+		pendingTestSampleTarget("disk-1", "C:", "same-run"), // duplicata real
+	})
+
 	service.sensorMu.Lock()
 	n := len(service.sensorPending)
-	idsN := len(service.sensorPendingIDs)
 	service.sensorMu.Unlock()
-	if n != 1 {
-		t.Fatalf("buffer apos 2 recuperacoes = %d, want 1 (RunID dedup)", n)
+	if n != 3 {
+		t.Fatalf("fallback multi-alvo = %d, want 3 (C:, D:, E:)", n)
 	}
-	if idsN != n {
-		t.Fatalf("sensorPendingIDs=%d desalinhado de sensorPending=%d", idsN, n)
+}
+
+// (a5) Drenagem pós-offline com >250 amostras envia em lotes FIFO de 100 e usa gzip.
+func TestSensorPendingDrainsMultipleBatchesWithGzip(t *testing.T) {
+	db, err := database.Open(testutil.TempDir(t))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	var sawGzip atomic.Bool
+	var batchCount atomic.Int32
+	var totalReceived atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			sawGzip.Store(true)
+			gz, gzErr := gzip.NewReader(r.Body)
+			if gzErr != nil {
+				http.Error(w, "bad gzip", http.StatusBadRequest)
+				return
+			}
+			defer gz.Close()
+			body = gz
+		}
+		var batch SensorResultBatch
+		if err := json.NewDecoder(body).Decode(&batch); err != nil {
+			t.Errorf("decode: %v", err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		batchCount.Add(1)
+		totalReceived.Add(int32(len(batch.Samples)))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"accepted":100,"rejected":[]}`))
+	}))
+	defer server.Close()
+
+	service := NewService(func() RuntimeConfig {
+		return RuntimeConfig{AgentID: pendingTestAgentID, BaseURL: server.URL, Token: "mdz_test"}
+	}, func(string) {})
+	service.SetDB(db)
+	service.sensorMu.Lock()
+	service.sensorSupportsGzip = true
+	service.sensorMu.Unlock()
+
+	const total = 250
+	samples := make([]SensorResult, 0, total)
+	for i := 0; i < total; i++ {
+		s := pendingTestSample("s1", "r-"+string(rune('0'+(i%10)))+"-"+strings.Repeat("x", 30))
+		samples = append(samples, s)
+	}
+	service.enqueueSensorResults(samples)
+
+	service.flushSensorSamples(context.Background())
+
+	if totalReceived.Load() != total {
+		t.Fatalf("totalReceived = %d, want %d", totalReceived.Load(), total)
+	}
+	if batchCount.Load() != 3 {
+		t.Fatalf("batchCount = %d, want 3 (100+100+50)", batchCount.Load())
+	}
+	if !sawGzip.Load() {
+		t.Fatal("esperava envio comprimido com Content-Encoding: gzip")
+	}
+	if got := persistedRunIDs(t, db); len(got) != 0 {
+		t.Fatalf("spool apos drenagem = %d linhas, want 0", len(got))
 	}
 }
 
@@ -195,17 +325,15 @@ func TestSensorPendingPruneByAgeOnPersist(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	// Linha antiga (8 dias) inserida direto, simulando coleta muito anterior.
 	old := database.SensorPendingSample{
 		SensorID:  "s1",
 		Payload:   []byte(`{"runId":"antiga"}`),
 		CreatedAt: time.Now().Add(-8 * 24 * time.Hour),
 	}
-	if err := db.SavePendingSensorSamples(pendingTestAgentID, []database.SensorPendingSample{old}); err != nil {
+	if _, err := db.SavePendingSensorSamples(pendingTestAgentID, []database.SensorPendingSample{old}); err != nil {
 		t.Fatalf("save antiga: %v", err)
 	}
 
-	// A poda roda dentro do enqueue (após persistir).
 	service := pendingTestService(t, db)
 	service.enqueueSensorResults([]SensorResult{pendingTestSample("s1", "nova")})
 
@@ -223,20 +351,16 @@ func TestSensorPendingPruneBySizeRetention(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	// O teto real (20000) é caro de semear; a poda por tamanho é exercitada no
-	// pacote database com números pequenos. Aqui garantimos que o enqueue CHAMA a
-	// poda com o teto configurado, semeando acima de um limite reduzido.
 	if sensorPendingMaxSamples != 20000 || sensorPendingRetentionDays != 7 {
 		t.Fatalf("retencao = %d dias / %d amostras, want 7 / 20000", sensorPendingRetentionDays, sensorPendingMaxSamples)
 	}
 
-	// 3 antigas + 1 nova: a poda por tamanho com keepLatest=2 remove a mais antiga.
 	now := time.Now()
 	batch := []database.SensorPendingSample{
 		{SensorID: "s1", Payload: []byte(`{"runId":"r1"}`), CreatedAt: now},
 		{SensorID: "s1", Payload: []byte(`{"runId":"r2"}`), CreatedAt: now},
 	}
-	if err := db.SavePendingSensorSamples(pendingTestAgentID, batch); err != nil {
+	if _, err := db.SavePendingSensorSamples(pendingTestAgentID, batch); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	removed, err := db.PrunePendingSensorSamples(pendingTestAgentID, time.Time{}, 2)
@@ -244,9 +368,9 @@ func TestSensorPendingPruneBySizeRetention(t *testing.T) {
 		t.Fatalf("prune: %v", err)
 	}
 	if removed != 0 {
-		t.Fatalf("removidas = %d, want 0 (nada acima do teto)", removed)
+		t.Fatalf("removidas = %d, want 0", removed)
 	}
-	if err := db.SavePendingSensorSamples(pendingTestAgentID, []database.SensorPendingSample{
+	if _, err := db.SavePendingSensorSamples(pendingTestAgentID, []database.SensorPendingSample{
 		{SensorID: "s1", Payload: []byte(`{"runId":"r3"}`), CreatedAt: now},
 	}); err != nil {
 		t.Fatalf("save 3: %v", err)
@@ -260,165 +384,71 @@ func TestSensorPendingPruneBySizeRetention(t *testing.T) {
 	}
 	got := persistedRunIDs(t, db)
 	if len(got) != 2 || got[0] != "r2" || got[1] != "r3" {
-		t.Fatalf("restantes = %v, want [r2 r3] (mantem as mais recentes)", got)
+		t.Fatalf("restantes = %v, want [r2 r3]", got)
 	}
 }
 
-// ── (d) Falha de persistência NÃO impede coleta nem envio (best-effort) ──
+// ── (d) Falha de persistência cai no fallback em RAM e retém na falha de rede ──
 func TestSensorPendingPersistFailureDoesNotBlockDelivery(t *testing.T) {
 	db, err := database.Open(testutil.TempDir(t))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	// Fecha o banco para forçar falha de persistência em toda operação.
 	if err := db.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 
 	service := pendingTestService(t, db)
-
-	// Não pode entrar em pânico nem perder a amostra de memória.
 	service.enqueueSensorResults([]SensorResult{pendingTestSample("s1", "run-1")})
 
 	service.sensorMu.Lock()
 	n := len(service.sensorPending)
 	idsN := len(service.sensorPendingIDs)
 	service.sensorMu.Unlock()
-	if n != 1 {
-		t.Fatalf("buffer em memoria = %d, want 1 (coleta nao pode ser barrada)", n)
-	}
-	// ALINHAMENTO mantido mesmo com persistência falhando.
-	if idsN != n {
-		t.Fatalf("sensorPendingIDs=%d desalinhado de sensorPending=%d", idsN, n)
+	if n != 1 || idsN != 1 {
+		t.Fatalf("fallback em memoria = %d/%d, want 1/1", n, idsN)
 	}
 
-	// E o envio continua: sem servidor, o lote vai para a outbox.
+	// Sem servidor, o lote é devolvido para RAM (não é perdido).
 	service.flushSensorSamples(context.Background())
-	queued, err := db.CountPendingAutomationCallbacks(pendingTestAgentID)
-	if err != nil {
-		// O banco está fechado: o próprio enfileiramento falha. O que importa é que
-		// nada entrou em pânico e o processo seguiu.
-		t.Logf("outbox indisponivel (banco fechado), esperado: %v", err)
-		return
-	}
-	if queued != 1 {
-		t.Fatalf("lotes na outbox = %d, want 1", queued)
+	service.sensorMu.Lock()
+	nAfter := len(service.sensorPending)
+	idsAfter := len(service.sensorPendingIDs)
+	service.sensorMu.Unlock()
+	if nAfter != 1 || idsAfter != 1 {
+		t.Fatalf("apos falha de envio, fallback = %d/%d, want 1/1", nAfter, idsAfter)
 	}
 }
 
-// ── (e) Amostra entregue com sucesso tem a linha removida ──
-func TestSensorPendingDeliveredRemovesRow(t *testing.T) {
+// ── (e) Lote HTTP 400 (poison pill) é descartado sem travar a fila ──
+func TestSensorPendingDiscardsPoisonPill400(t *testing.T) {
 	db, err := database.Open(testutil.TempDir(t))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
 	t.Cleanup(func() { db.Close() })
 
-	service := pendingTestService(t, db)
-	service.enqueueSensorResults([]SensorResult{pendingTestSample("s1", "run-1")})
-	if got := persistedRunIDs(t, db); len(got) != 1 {
-		t.Fatalf("persistidas = %v, want 1", got)
-	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "invalid batch", http.StatusBadRequest)
+	}))
+	defer server.Close()
 
-	// Entrega bem-sucedida: simula o caminho de sucesso removendo as linhas do
-	// lote consumido (é o que flushSensorSamples faz quando err == nil).
-	batch, ids := service.takeSensorBatch(sensorResultBatchSize)
-	if len(batch) != 1 || len(ids) != 1 {
-		t.Fatalf("lote=%d ids=%d, want 1/1", len(batch), len(ids))
-	}
-	service.deletePendingSensorSamples(ids)
+	service := NewService(func() RuntimeConfig {
+		return RuntimeConfig{AgentID: pendingTestAgentID, BaseURL: server.URL, Token: "mdz_test"}
+	}, func(string) {})
+	service.SetDB(db)
+	service.enqueueSensorResults([]SensorResult{pendingTestSample("s1", "bad-run")})
 
-	if got := persistedRunIDs(t, db); len(got) != 0 {
-		t.Fatalf("linha apos entrega = %v, want removida", got)
-	}
-}
-
-// ── (ALINHAMENTO) lote entregue apaga SOMENTE as suas linhas ──
-func TestSensorPendingBatchDeletesOnlyItsOwnRows(t *testing.T) {
-	db, err := database.Open(testutil.TempDir(t))
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-
-	service := pendingTestService(t, db)
-	// 4 amostras persistidas.
-	service.enqueueSensorResults([]SensorResult{
-		pendingTestSample("s1", "run-1"),
-		pendingTestSample("s1", "run-2"),
-		pendingTestSample("s1", "run-3"),
-		pendingTestSample("s1", "run-4"),
-	})
-
-	// Consome só 2 (o resto fica) e apaga exatamente essas 2.
-	batch, ids := service.takeSensorBatch(2)
-	if len(batch) != 2 || len(ids) != 2 {
-		t.Fatalf("lote=%d ids=%d, want 2/2", len(batch), len(ids))
-	}
-	service.deletePendingSensorSamples(ids)
-
-	got := persistedRunIDs(t, db)
-	if len(got) != 2 || got[0] != "run-3" || got[1] != "run-4" {
-		t.Fatalf("persistidas = %v, want [run-3 run-4] (apagou as linhas erradas?)", got)
-	}
-
-	// O restante continua coerente: consumir tudo apaga o resto.
-	batch2, ids2 := service.takeSensorBatch(sensorResultBatchSize)
-	if len(batch2) != 2 || len(ids2) != 2 {
-		t.Fatalf("lote2=%d ids2=%d, want 2/2", len(batch2), len(ids2))
-	}
-	service.deletePendingSensorSamples(ids2)
-	if got := persistedRunIDs(t, db); len(got) != 0 {
-		t.Fatalf("persistidas apos consumo total = %v, want vazio", got)
-	}
-}
-
-// ── (d2) Lote que NÃO chegou à outbox mantém as linhas (não perde a coleta) ──
-//
-// Este é o caso sutil: sendOrQueueCallback devolve o mesmo tipo de erro quando
-// enfileirou e quando o enfileiramento falhou. Apagar as linhas nos dois casos
-// perderia a amostra para sempre. Aqui o servidor responde com erro retentável,
-// mas o banco está fechado, então o enfileiramento falha.
-func TestSensorPendingKeepsRowsWhenOutboxUnavailable(t *testing.T) {
-	dir := testutil.TempDir(t)
-	db, err := database.Open(dir)
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-
-	service := pendingTestService(t, db)
-	service.enqueueSensorResults([]SensorResult{pendingTestSample("s1", "run-1")})
-
-	// A coleta está persistida; fecha o banco para o enfileiramento falhar.
-	if got := persistedRunIDs(t, db); len(got) != 1 {
-		t.Fatalf("persistidas = %v, want 1", got)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-
-	// flush: a entrega falha (sem servidor) e a confirmação da outbox também
-	// (banco fechado) -> as linhas NÃO podem ser apagadas.
 	service.flushSensorSamples(context.Background())
 
-	// Reabre para conferir que a amostra continua no buffer durável.
-	db2, err := database.Open(dir)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	t.Cleanup(func() { db2.Close() })
-	if got := persistedRunIDs(t, db2); len(got) != 1 || got[0] != "run-1" {
-		t.Fatalf("persistidas = %v, want [run-1] (o lote NAO chegou a outbox, nao pode ser apagado)", got)
+	if got := persistedRunIDs(t, db); len(got) != 0 {
+		t.Fatalf("spool apos 400 = %v, want vazio (poison pill descartado)", got)
 	}
 }
 
-// ── (f) Boot sem banco NÃO panica ──
+// ── (f) Boot sem banco ou serviço nulo NÃO panica ──
 func TestSensorPendingWithoutDatabaseDoesNotPanic(t *testing.T) {
 	service := pendingTestService(t, nil)
-
-	// Ordem importa: flushSensorSamples CONSOME o buffer quando há cliente (o
-	// NewService sempre cria um), então o que se verifica antes dele é o
-	// enfileiramento e a recuperação — nenhum dos dois pode entrar em pânico.
 	service.enqueueSensorResults([]SensorResult{pendingTestSample("s1", "run-1")})
 	service.restorePendingSensorSamples()
 
@@ -426,23 +456,13 @@ func TestSensorPendingWithoutDatabaseDoesNotPanic(t *testing.T) {
 	n, idsN := len(service.sensorPending), len(service.sensorPendingIDs)
 	service.sensorMu.Unlock()
 	if n != 1 || idsN != 1 {
-		t.Fatalf("buffer=%d ids=%d, want 1/1 (sem banco, nada a persistir)", n, idsN)
+		t.Fatalf("buffer=%d ids=%d, want 1/1", n, idsN)
 	}
 
-	// Sem banco não há outbox: o lote é consumido e a entrega falha. O que o teste
-	// garante é ausência de pânico e o alinhamento sobrevivendo ao caminho todo.
 	service.flushSensorSamples(context.Background())
 	service.prunePendingSensorSamples(pendingTestAgentID)
 	service.deletePendingSensorSamples([]int64{1, 2})
 
-	service.sensorMu.Lock()
-	n, idsN = len(service.sensorPending), len(service.sensorPendingIDs)
-	service.sensorMu.Unlock()
-	if n != idsN {
-		t.Fatalf("desalinhado apos flush sem banco: buffer=%d ids=%d", n, idsN)
-	}
-
-	// Serviço nulo também não pode entrar em pânico.
 	var nilService *Service
 	nilService.enqueueSensorResults([]SensorResult{pendingTestSample("s1", "r")})
 	nilService.restorePendingSensorSamples()

@@ -457,7 +457,13 @@ function sensorDebugRenderEngine(snap) {
   // concatenados em PT-BR dentro do JS. Agora os dois números viram itens
   // próprios da grade, e TODO o texto vem de chaves i18n.
   item(translate('debug.sensorsEngineConcurrency'), sensorDebugDash(engine.maxConcurrency));
-  item(translate('debug.sensorsEnginePending'), sensorDebugDash(engine.pendingSamples));
+  item(translate('debug.sensorsEnginePending'), sensorDebugDash(engine.pendingSamples), { alert: Number(engine.pendingSamples) > 0 });
+  item(translate('debug.sensorsEngineOldestPending'), sensorDebugTime(engine.oldestPendingAt));
+  item(translate('debug.sensorsEngineLastFlush'), sensorDebugTime(engine.lastFlushAt));
+  item(translate('debug.sensorsEngineFlushBackoff'), engine.flushBackoffActive
+    ? translate('debug.sensorsEngineBackoffOn') + ' ' + sensorDebugTime(engine.flushBackoffUntil)
+    : translate('debug.sensorsEngineBackoffOff'), { alert: !!engine.flushBackoffActive });
+  item(translate('debug.sensorsEnginePruned'), sensorDebugDash(engine.prunedSamplesTotal));
 
   // Cadência: três itens (cadência / flush / padrão) em vez de uma string
   // concatenada com separadores — os literais PT-BR somem por construção.
@@ -735,6 +741,8 @@ function loadSensorDebugSnapshot() {
         sensorDebugSetStatus(translate('debug.sensorsStatusDisabled'), 'error');
       } else if (snap && snap.engine && snap.engine.backoffActive) {
         sensorDebugSetStatus(translate('debug.sensorsStatusBackoff'), 'error');
+      } else if (snap && snap.engine && snap.engine.flushBackoffActive) {
+        sensorDebugSetStatus(translate('debug.sensorsStatusFlushBackoff'), 'error');
       } else {
         sensorDebugSetStatus(translate('debug.sensorsStatusLoaded', { count: String(count) }), 'success');
       }
@@ -791,10 +799,10 @@ function sensorDebugAutoEnabled() {
 function startSensorDebugPoll() {
   stopSensorDebugPoll();
   if (!sensorDebugAutoEnabled()) return;
-  if (typeof activeTab !== 'undefined' && activeTab !== 'debug') return;
+  if (typeof activeTab !== 'undefined' && activeTab !== 'sensors' && activeTab !== 'debug') return;
   sensorDebugPollId = setInterval(function () {
     if (document.hidden) return;
-    if (typeof activeTab !== 'undefined' && activeTab !== 'debug') {
+    if (typeof activeTab !== 'undefined' && activeTab !== 'sensors' && activeTab !== 'debug') {
       stopSensorDebugPoll();
       return;
     }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"discovery/app/core/tlsutil"
@@ -16,7 +17,8 @@ import (
 )
 
 type Client struct {
-	httpClient *http.Client
+	httpClient         *http.Client
+	sensorGzipRejected atomic.Bool
 }
 
 func NewClient(timeout time.Duration) *Client {

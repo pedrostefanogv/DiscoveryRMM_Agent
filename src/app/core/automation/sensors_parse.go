@@ -169,6 +169,19 @@ func (o sensorOptions) Strings(names ...string) []string {
 	return cleanSensorStringList(converted)
 }
 
+// StringMap devolve uma opção de objeto JSON {"chave":"valor"} (case-insensitive na busca da opção).
+func (o sensorOptions) StringMap(names ...string) map[string]string {
+	raw, ok := o.value(names...)
+	if !ok {
+		return nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err == nil {
+		return m
+	}
+	return nil
+}
+
 // cleanSensorStringList remove itens vazios (espaços) sem reordenar.
 func cleanSensorStringList(items []string) []string {
 	out := make([]string, 0, len(items))

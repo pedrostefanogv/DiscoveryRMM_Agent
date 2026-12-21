@@ -166,6 +166,15 @@ const (
 var (
 	modiphlpapiSensors    = syscall.NewLazyDLL("iphlpapi.dll")
 	procGetIfTableSensors = modiphlpapiSensors.NewProc("GetIfTable")
+	procGetIfTable2       = modiphlpapiSensors.NewProc("GetIfTable2")
+	procFreeMibTable      = modiphlpapiSensors.NewProc("FreeMibTable")
+)
+
+const (
+	// sizeof(MIB_IF_ROW2) e offset de Table[0] em MIB_IF_TABLE2 (netioapi.h, x64/x86).
+	sensorMibIfRow2Size   = 1352
+	sensorMibIfTable2Head = 8
+	ifOperStatusUpV2      = 1
 )
 
 // sensorIfRow é o subconjunto de MIB_IFROW que o coletor usa.
@@ -180,8 +189,9 @@ type sensorIfRow struct {
 
 // sensorInterfaceCounters é o par de contadores (bytes) de UMA interface.
 type sensorInterfaceCounters struct {
-	rx uint64
-	tx uint64
+	rx      uint64
+	tx      uint64
+	is32Bit bool
 }
 
 // decodeSensorUTF16 decodifica o WCHAR[] do MIB_IFROW até o terminador NUL.
@@ -238,9 +248,60 @@ func sensorIfRowEligible(row sensorIfRow) bool {
 	return row.OperStatus == ifOperStatusConnected || row.OperStatus == ifOperStatusOperational
 }
 
-// readInterfaceCounters lê GetIfTable e devolve os contadores das interfaces
-// elegíveis, indexados pelo número da interface (IfIndex).
+// readInterfaceCounters lê contadores de rede preferindo GetIfTable2 (64-bit,
+// sem wrap de 32-bit em links 10Gbps+). Cai para GetIfTable (32-bit com delta
+// modular uint32) se GetIfTable2 não estiver disponível.
 func readInterfaceCounters() map[string]sensorInterfaceCounters {
+	if counters := readInterfaceCountersV2(); len(counters) > 0 {
+		return counters
+	}
+	return readInterfaceCountersV1()
+}
+
+func readInterfaceCountersV2() map[string]sensorInterfaceCounters {
+	if err := procGetIfTable2.Find(); err != nil {
+		return nil
+	}
+	if err := procFreeMibTable.Find(); err != nil {
+		return nil
+	}
+	var table *byte
+	ret, _, _ := procGetIfTable2.Call(uintptr(unsafe.Pointer(&table)))
+	if ret != 0 || table == nil {
+		return nil
+	}
+	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(table)))
+
+	header := unsafe.Slice(table, sensorMibIfTable2Head)
+	numEntries := int(binary.LittleEndian.Uint32(header[0:4]))
+	if numEntries <= 0 || numEntries > 4096 {
+		return nil
+	}
+	totalSize := sensorMibIfTable2Head + numEntries*sensorMibIfRow2Size
+	buffer := unsafe.Slice(table, totalSize)
+
+	counters := make(map[string]sensorInterfaceCounters, 8)
+	for index := 0; index < numEntries; index++ {
+		offset := sensorMibIfTable2Head + index*sensorMibIfRow2Size
+		row := buffer[offset : offset+sensorMibIfRow2Size]
+		ifIndex := binary.LittleEndian.Uint32(row[8:12])
+		ifType := binary.LittleEndian.Uint32(row[1128:1132])
+		operStatus := binary.LittleEndian.Uint32(row[1156:1160])
+		if ifType == ifTypeSoftwareLoopback || ifType == ifTypeTunnel || operStatus != ifOperStatusUpV2 {
+			continue
+		}
+		inOctets := binary.LittleEndian.Uint64(row[1208:1216])
+		outOctets := binary.LittleEndian.Uint64(row[1280:1288])
+		counters[strconv.FormatUint(uint64(ifIndex), 10)] = sensorInterfaceCounters{
+			rx:      inOctets,
+			tx:      outOctets,
+			is32Bit: false,
+		}
+	}
+	return counters
+}
+
+func readInterfaceCountersV1() map[string]sensorInterfaceCounters {
 	var size uint32
 	if ret, _, _ := procGetIfTableSensors.Call(0, uintptr(unsafe.Pointer(&size)), 1); size == 0 {
 		_ = ret
@@ -261,20 +322,34 @@ func readInterfaceCounters() map[string]sensorInterfaceCounters {
 			continue
 		}
 		counters[strconv.FormatUint(uint64(row.Index), 10)] = sensorInterfaceCounters{
-			rx: uint64(row.InOctets),
-			tx: uint64(row.OutOctets),
+			rx:      uint64(row.InOctets),
+			tx:      uint64(row.OutOctets),
+			is32Bit: true,
 		}
 	}
 	return counters
 }
 
 // sensorCounterDeltaBps calcula (bytes/segundo) de um contador acumulado.
-// Contador que regrediu (reset do adaptador) vira 0 em vez de pico negativo.
+// Contador 32-bit usa aritmética modular uint32 para tolerar wrap em janelas
+// curtas; contador 64-bit que regrediu (reset do adaptador) vira 0.
 func sensorCounterDeltaBps(previous, current uint64, seconds float64) float64 {
 	if seconds <= 0 || current < previous {
 		return 0
 	}
 	return float64(current-previous) / seconds
+}
+
+func sensorInterfaceDeltaBps(previous, current sensorInterfaceCounters, seconds float64) (rxBps, txBps float64) {
+	if seconds <= 0 {
+		return 0, 0
+	}
+	if previous.is32Bit && current.is32Bit {
+		return float64(uint32(current.rx)-uint32(previous.rx)) / seconds,
+			float64(uint32(current.tx)-uint32(previous.tx)) / seconds
+	}
+	return sensorCounterDeltaBps(previous.rx, current.rx, seconds),
+		sensorCounterDeltaBps(previous.tx, current.tx, seconds)
 }
 
 // collectBandwidthSample mede rx/tx do host em uma janela curta.
@@ -301,8 +376,9 @@ func collectBandwidthSample(ctx context.Context, cfg *SensorConfig) sensorCollec
 		if !seen {
 			continue // interface que subiu no meio da janela: sem baseline
 		}
-		rx += sensorCounterDeltaBps(previous.rx, current.rx, seconds)
-		tx += sensorCounterDeltaBps(previous.tx, current.tx, seconds)
+		dRx, dTx := sensorInterfaceDeltaBps(previous, current, seconds)
+		rx += dRx
+		tx += dTx
 	}
 	return sensorCollection{Measure: SensorMeasure{
 		RxBps: sensorFloat(sensorRound2(rx)),
@@ -461,6 +537,46 @@ func lastNonEmptyLine(output string) string {
 	return ""
 }
 
+// sensorVolumeLetterToDiskNumber mapeia uma letra de volume ("C") para o
+// número do disco físico via IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS (sub-ms, sem
+// spawn de PowerShell).
+func sensorVolumeLetterToDiskNumber(letter string) (uint32, bool) {
+	const ioctlVolumeGetVolumeDiskExtents = 0x00560000
+	path := fmt.Sprintf(`\\.\%s:`, strings.ToUpper(strings.TrimSpace(letter)))
+	pathPtr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, false
+	}
+	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE)
+	handle, err := windows.CreateFile(pathPtr, 0, share, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		return 0, false
+	}
+	defer windows.CloseHandle(handle)
+
+	// VOLUME_DISK_EXTENTS: DWORD NumberOfDiskExtents (4) + pad (4) + DISK_EXTENT (24) = 32 bytes min.
+	buf := make([]byte, 32+24*8)
+	var returned uint32
+	if err := windows.DeviceIoControl(
+		handle,
+		ioctlVolumeGetVolumeDiskExtents,
+		nil,
+		0,
+		&buf[0],
+		uint32(len(buf)),
+		&returned,
+		nil,
+	); err != nil || returned < 16 {
+		return 0, false
+	}
+	count := binary.LittleEndian.Uint32(buf[0:4])
+	if count == 0 {
+		return 0, false
+	}
+	diskNumber := binary.LittleEndian.Uint32(buf[8:12])
+	return diskNumber, true
+}
+
 // resolveSensorDiskTarget devolve (número do disco físico, targetKey, erro).
 func resolveSensorDiskTarget(ctx context.Context, cfg *SensorConfig) (uint32, string, error) {
 	raw := strings.TrimSpace(cfg.Options.String("disk", "drive", "device", "physicalDrive"))
@@ -475,6 +591,10 @@ func resolveSensorDiskTarget(ctx context.Context, cfg *SensorConfig) (uint32, st
 	}
 	if match := sensorVolumeLetterPattern.FindStringSubmatch(raw); match != nil {
 		letter := strings.ToUpper(match[1])
+		// Caminho nativo (IOCTL) — zero PowerShell.
+		if number, ok := sensorVolumeLetterToDiskNumber(letter); ok {
+			return number, letter + ":", nil
+		}
 		script := fmt.Sprintf(`try { $p = Get-Partition -DriveLetter '%s' -ErrorAction Stop | Select-Object -First 1; if (-not $p) { throw 'particao nao encontrada' }; [int]((Get-Disk -Number $p.DiskNumber -ErrorAction Stop).Number) } catch { throw }`, letter)
 		output, err := runSensorPowerShell(ctx, sensorCommandTimeout(cfg, sensorPowershellTimeout), script)
 		if err != nil {
@@ -616,7 +736,7 @@ foreach ($d in @(Get-PhysicalDisk)) {
 }
 $sm = @()
 try {
-  foreach ($x in @(Get-CimInstance -Namespace 'rootwmi' -ClassName MSStorageDriver_FailurePredictData -ErrorAction Stop)) {
+  foreach ($x in @(Get-CimInstance -Namespace 'root\wmi' -ClassName MSStorageDriver_FailurePredictData -ErrorAction Stop)) {
     $sm += [pscustomobject]@{ instance = "$($x.InstanceName)"; data = [Convert]::ToBase64String($x.VendorSpecific) }
   }
 } catch { }
@@ -905,7 +1025,7 @@ try {
 } catch { }
 if (-not $result) {
   try {
-    $w = Get-CimInstance -Namespace 'rootcimv2securitymicrosoftvolumeencryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$mount'" -ErrorAction Stop | Select-Object -First 1
+    $w = Get-CimInstance -Namespace 'root\cimv2\security\microsoftvolumeencryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$mount'" -ErrorAction Stop | Select-Object -First 1
     if ($w) { $result = [pscustomobject]@{ status = "$($w.ConversionStatus)"; percent = $w.EncryptionPercentage; protection = $w.ProtectionStatus } }
   } catch { }
 }
@@ -959,15 +1079,14 @@ func parseBitLockerOutput(output string) (sensorCollection, error) {
 }
 
 // collectBitLockerSamples consulta o BitLocker do volume alvo (uma amostra).
-func collectBitLockerSamples(cfg *SensorConfig) []sensorCollection {
+func collectBitLockerSamples(ctx context.Context, cfg *SensorConfig) []sensorCollection {
 	letter, err := sensorVolumeLetter(cfg)
 	if err != nil {
 		return []sensorCollection{{Err: err.Error()}}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), sensorPowershellTimeout)
-	defer cancel()
+	timeout := sensorCommandTimeout(cfg, sensorPowershellTimeout)
 	script := fmt.Sprintf(sensorBitLockerScript, letter)
-	output, runErr := runSensorPowerShell(ctx, sensorPowershellTimeout, script)
+	output, runErr := runSensorPowerShell(ctx, timeout, script)
 	collection, parseErr := parseBitLockerOutput(output)
 	if parseErr != nil {
 		if runErr != nil {
@@ -1161,7 +1280,7 @@ try {
 } catch { }
 if (-not $result) {
   try {
-    $p = Get-CimInstance -Namespace 'rootSecurityCenter2' -ClassName AntiVirusProduct -ErrorAction Stop | Select-Object -First 1
+    $p = Get-CimInstance -Namespace 'root\SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction Stop | Select-Object -First 1
     if ($p) { $result = [pscustomobject]@{ productState = [int]$p.productState; source = 'securitycenter2' } }
   } catch { }
 }

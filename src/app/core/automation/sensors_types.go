@@ -49,7 +49,11 @@ const (
 	SensorTypeBitLocker      SensorType = "BitLocker"
 	// SensorTypeADConsistency = F5 (SensorType.ADConsistency = 19 no servidor).
 	// Só se aplica a controlador de domínio; fora dele a coleta volta vazia.
-	SensorTypeADConsistency SensorType = "ADConsistency"
+	SensorTypeADConsistency       SensorType = "ADConsistency"
+	SensorTypeWindowsUpdateStatus SensorType = "WindowsUpdateStatus"
+	SensorTypeScheduledTaskStatus SensorType = "ScheduledTaskStatus"
+	SensorTypeFileAge             SensorType = "FileAge"
+	SensorTypeFolderSize          SensorType = "FolderSize"
 )
 
 // sensorTypeByNumber espelha a ordem do enum SensorType do servidor.
@@ -74,6 +78,10 @@ var sensorTypeByNumber = map[int]SensorType{
 	17: SensorTypeDefenderStatus,
 	18: SensorTypeBitLocker,
 	19: SensorTypeADConsistency,
+	20: SensorTypeWindowsUpdateStatus,
+	21: SensorTypeScheduledTaskStatus,
+	22: SensorTypeFileAge,
+	23: SensorTypeFolderSize,
 }
 
 // UnmarshalJSON aceita o nome ("DiskSpace") e o valor numérico (0).
@@ -159,6 +167,7 @@ type SensorSyncResponse struct {
 	GeneratedAt            string         `json:"generatedAt"`
 	SensorCount            int            `json:"sensorCount"`
 	DefaultIntervalSeconds int            `json:"defaultIntervalSeconds"`
+	SupportsGzip           bool           `json:"supportsGzip,omitempty"`
 	Sensors                []SensorPolicy `json:"sensors"`
 }
 
@@ -252,6 +261,29 @@ type SensorMeasure struct {
 	// Serviço: reinício automático (restartIfStopped)
 	RestartAttempted *bool `json:"restartAttempted,omitempty"`
 	RestartSucceeded *bool `json:"restartSucceeded,omitempty"`
+
+	// HttpProbe: verificação opcional de conteúdo no corpo
+	BodyMatched *bool `json:"bodyMatched,omitempty"`
+
+	// WindowsUpdateStatus
+	PendingUpdatesCount  *int  `json:"pendingUpdatesCount,omitempty"`
+	CriticalUpdatesCount *int  `json:"criticalUpdatesCount,omitempty"`
+	SecurityUpdatesCount *int  `json:"securityUpdatesCount,omitempty"`
+	RebootRequired       *bool `json:"rebootRequired,omitempty"`
+
+	// ScheduledTaskStatus
+	ScheduledTaskState      *string  `json:"scheduledTaskState,omitempty"`
+	ScheduledTaskLastResult *int     `json:"scheduledTaskLastResult,omitempty"`
+	ScheduledTaskLastRunAt  *string  `json:"scheduledTaskLastRunAt,omitempty"`
+	ScheduledTaskMissedRuns *int     `json:"scheduledTaskMissedRuns,omitempty"`
+	ScheduledTaskAgeMinutes *float64 `json:"scheduledTaskAgeMinutes,omitempty"`
+
+	// FileAge / FolderSize
+	FileExists      *bool    `json:"fileExists,omitempty"`
+	FileAgeMinutes  *float64 `json:"fileAgeMinutes,omitempty"`
+	FileSizeBytes   *float64 `json:"fileSizeBytes,omitempty"`
+	FileCount       *int     `json:"fileCount,omitempty"`
+	FolderSizeBytes *float64 `json:"folderSizeBytes,omitempty"`
 
 	// Script
 	ExitCode *int    `json:"exitCode,omitempty"`

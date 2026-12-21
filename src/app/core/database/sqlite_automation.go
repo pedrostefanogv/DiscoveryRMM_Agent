@@ -251,3 +251,22 @@ func (db *DB) CountPendingAutomationCallbacks(agentID string) (int, error) {
 	err := db.conn.QueryRow("SELECT COUNT(1) FROM automation_callback_queue WHERE agent_id = ?", agentID).Scan(&count)
 	return count, err
 }
+
+// PruneOldAutomationCallbacksByType remove callbacks antigos de um tipo
+// específico (ex.: lotes legados sensor_samples com mais de 7 dias) para evitar
+// crescimento infinito da outbox.
+func (db *DB) PruneOldAutomationCallbacksByType(agentID, callbackType string, cutoff time.Time) (int64, error) {
+	agentID = strings.TrimSpace(agentID)
+	callbackType = strings.TrimSpace(callbackType)
+	if db == nil || db.conn == nil || agentID == "" || callbackType == "" || cutoff.IsZero() {
+		return 0, nil
+	}
+	res, err := db.conn.Exec(
+		"DELETE FROM automation_callback_queue WHERE agent_id = ? AND callback_type = ? AND created_at < ?",
+		agentID, callbackType, cutoff.Unix(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

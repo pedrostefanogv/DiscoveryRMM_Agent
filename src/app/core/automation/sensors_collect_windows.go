@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -42,6 +43,19 @@ import (
 	"discovery/app/core/platform"
 	"discovery/app/core/processutil"
 )
+
+// sensorICMPSeq gera um identifier ICMP único por coleta (evita colisão entre
+// pings concorrentes no mesmo processo).
+var sensorICMPSeq atomic.Uint32
+
+// collectSensorWithService coleta UM sensor usando recursos compartilhados do
+// Service (como o CPUSampler persistente para média entre ciclos).
+func collectSensorWithService(ctx context.Context, s *Service, cfg *SensorConfig) []sensorCollection {
+	if cfg != nil && cfg.Policy.SensorType == SensorTypeCpu && s != nil && s.sensorCPUSampler != nil {
+		return []sensorCollection{collectCPUSampleWith(ctx, s.sensorCPUSampler)}
+	}
+	return collectSensor(ctx, cfg)
+}
 
 // collectSensor coleta UM sensor e devolve 0..N amostras (uma por alvo).
 func collectSensor(ctx context.Context, cfg *SensorConfig) []sensorCollection {
@@ -101,12 +115,20 @@ func collectSensor(ctx context.Context, cfg *SensorConfig) []sensorCollection {
 	case SensorTypeDefenderStatus:
 		return []sensorCollection{collectDefenderSample(ctx)}
 	case SensorTypeBitLocker:
-		return collectBitLockerSamples(cfg)
+		return collectBitLockerSamples(ctx, cfg)
 	case SensorTypeADConsistency:
 		// F5: 1 amostra (targetKey vazio) — a consistência é do DC inteiro, não
 		// de um alvo por linha. Em cliente/servidor membro o coletor devolve
 		// coleta vazia SEM erro (não é falha, o sensor não se aplica).
 		return []sensorCollection{CollectADConsistency(ctx, cfg)}
+	case SensorTypeWindowsUpdateStatus:
+		return []sensorCollection{collectWindowsUpdateStatusSample(ctx, cfg)}
+	case SensorTypeScheduledTaskStatus:
+		return []sensorCollection{collectScheduledTaskStatusSample(ctx, cfg)}
+	case SensorTypeFileAge:
+		return []sensorCollection{collectFileAgeSample(cfg)}
+	case SensorTypeFolderSize:
+		return []sensorCollection{collectFolderSizeSample(cfg)}
 	default:
 		return []sensorCollection{{Err: fmt.Sprintf("sensor tipo %q nao suportado pelo agente", cfg.Policy.SensorType)}}
 	}
@@ -187,7 +209,13 @@ func normalizeDriveTarget(raw string) string {
 // ── CPU / memória / uptime ──
 
 func collectCPUSample(ctx context.Context) sensorCollection {
-	sampler := platform.NewCPUSampler()
+	return collectCPUSampleWith(ctx, platform.NewCPUSampler())
+}
+
+func collectCPUSampleWith(ctx context.Context, sampler *platform.CPUSampler) sensorCollection {
+	if sampler == nil {
+		sampler = platform.NewCPUSampler()
+	}
 	used := sampler.Sample()
 	if used < 0 {
 		// Primeira amostra só cria a baseline (delta de GetSystemTimes): espera
@@ -377,10 +405,15 @@ type sensorProcessMemoryCounters struct {
 }
 
 // processWorkingSetBytes lê o working set de um processo (0 quando sem acesso).
+// Tenta PROCESS_VM_READ junto e cai para PROCESS_QUERY_LIMITED_INFORMATION em
+// processos protegidos.
 func processWorkingSetBytes(processID uint32) uint64 {
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_VM_READ, false, processID)
 	if err != nil {
-		return 0
+		handle, err = windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, processID)
+		if err != nil {
+			return 0
+		}
 	}
 	defer windows.CloseHandle(handle)
 	var counters sensorProcessMemoryCounters
@@ -466,7 +499,9 @@ func collectPingSample(ctx context.Context, cfg *SensorConfig) sensorCollection 
 	}
 	defer conn.Close()
 
-	identifier := os.Getpid() & 0xffff
+	// Identifier único por coleta evita colisão quando vários sensores Ping
+	// rodam em paralelo no mesmo processo.
+	identifier := int(((uint32(os.Getpid()) & 0x00ff) << 8) | (sensorICMPSeq.Add(1) & 0x00ff))
 	rtts := make([]time.Duration, 0, count)
 	sent := 0
 	for attempt := 1; attempt <= count; attempt++ {
@@ -500,9 +535,12 @@ func collectPingSample(ctx context.Context, cfg *SensorConfig) sensorCollection 
 
 		buffer := make([]byte, 1500)
 		for {
-			readBytes, _, readErr := conn.ReadFrom(buffer)
+			readBytes, peer, readErr := conn.ReadFrom(buffer)
 			if readErr != nil {
 				break
+			}
+			if ipAddr, ok := peer.(*net.IPAddr); ok && ipAddr.IP != nil && !ipAddr.IP.Equal(address) {
+				continue
 			}
 			reply, parseErr := icmp.ParseMessage(1, buffer[:readBytes])
 			if parseErr != nil {
@@ -674,6 +712,10 @@ func collectTCPPortSample(ctx context.Context, cfg *SensorConfig) sensorCollecti
 
 // ── HTTP probe ──
 
+// sensorHTTPProbeMaxBodyBytes limita a leitura do corpo na sonda HTTP (4 MiB)
+// para evitar travamentos ou uso excessivo de banda/RAM em streams grandes.
+const sensorHTTPProbeMaxBodyBytes = 4 * 1024 * 1024
+
 func collectHTTPProbeSample(ctx context.Context, cfg *SensorConfig) sensorCollection {
 	target := strings.TrimSpace(cfg.Policy.Target)
 	if target == "" {
@@ -687,6 +729,10 @@ func collectHTTPProbeSample(ctx context.Context, cfg *SensorConfig) sensorCollec
 	if method == "" {
 		method = http.MethodGet
 	}
+	insecureSkipVerify := cfg.Options.Bool(false, "insecureSkipVerify", "skipTlsVerify", "ignoreTlsErrors")
+	followRedirects := cfg.Options.Bool(true, "followRedirects")
+	expectedBodyContains := cfg.Options.String("expectedBodyContains", "bodyContains")
+	customHeaders := cfg.Options.StringMap("headers")
 
 	var (
 		dnsStart, dnsDone         time.Time
@@ -708,9 +754,18 @@ func collectHTTPProbeSample(ctx context.Context, cfg *SensorConfig) sensorCollec
 	if timeout <= 0 || timeout > sensorMaxTimeout {
 		timeout = sensorMaxTimeout
 	}
-	transport := &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true}
+	transport := &http.Transport{
+		Proxy:             http.ProxyFromEnvironment,
+		ForceAttemptHTTP2: true,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: insecureSkipVerify}, //nolint:gosec // controlado por opção explícita do sensor
+	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: timeout}
+	if !followRedirects {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
 
 	requestCtx, cancel := context.WithTimeout(httptrace.WithClientTrace(ctx, trace), timeout)
 	defer cancel()
@@ -721,6 +776,11 @@ func collectHTTPProbeSample(ctx context.Context, cfg *SensorConfig) sensorCollec
 		return sensorCollection{Err: fmt.Sprintf("URL invalida para o sensor HTTP: %v", err)}
 	}
 	request.Header.Set("User-Agent", "DiscoveryAgent-Sensor/1.0")
+	for k, v := range customHeaders {
+		if strings.TrimSpace(k) != "" {
+			request.Header.Set(k, v)
+		}
+	}
 
 	response, err := client.Do(request)
 	totalMs := float64(time.Since(started).Microseconds()) / 1000
@@ -732,14 +792,25 @@ func collectHTTPProbeSample(ctx context.Context, cfg *SensorConfig) sensorCollec
 	}
 	defer response.Body.Close()
 
-	written, _ := io.Copy(io.Discard, response.Body)
+	var written int64
+	var bodyMatched *bool
+	limitedReader := io.LimitReader(response.Body, sensorHTTPProbeMaxBodyBytes)
+	if expectedBodyContains != "" {
+		bodyBytes, _ := io.ReadAll(limitedReader)
+		written = int64(len(bodyBytes))
+		matched := strings.Contains(string(bodyBytes), expectedBodyContains)
+		bodyMatched = sensorBool(matched)
+	} else {
+		written, _ = io.Copy(io.Discard, limitedReader)
+	}
 	if written == 0 && response.ContentLength > 0 {
 		written = response.ContentLength
 	}
 
 	measure := SensorMeasure{
-		StatusCode: sensorInt(response.StatusCode),
-		TotalMs:    sensorFloat(math.Round(totalMs*100) / 100),
+		StatusCode:  sensorInt(response.StatusCode),
+		TotalMs:     sensorFloat(math.Round(totalMs*100) / 100),
+		BodyMatched: bodyMatched,
 	}
 	if written > 0 {
 		measure.Bytes = sensorFloat(float64(written))

@@ -2,6 +2,7 @@ package automation
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,9 +26,32 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 const (
-	sensorSyncTimeout    = 45 * time.Second
-	sensorSamplesTimeout = 30 * time.Second
+	sensorSyncTimeout          = 45 * time.Second
+	sensorSamplesTimeout       = 30 * time.Second
+	sensorGzipMinPayloadBytes  = 1024
 )
+
+// errSensorGzipUnsupported indica que o servidor respondeu HTTP 415 para um
+// envio gzip (backend anterior ao suporte de descompressão).
+var errSensorGzipUnsupported = errors.New("servidor nao aceita Content-Encoding: gzip (415)")
+
+func gzipSensorPayload(payload []byte) ([]byte, bool) {
+	if len(payload) < sensorGzipMinPayloadBytes {
+		return payload, false
+	}
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(payload); err != nil {
+		return payload, false
+	}
+	if err := gw.Close(); err != nil {
+		return payload, false
+	}
+	if buf.Len() >= len(payload) {
+		return payload, false
+	}
+	return buf.Bytes(), true
+}
 
 // errSensorSyncNotFound indica que o servidor não expõe o endpoint de sensores
 // (404 — backend anterior ao recurso). Não é falha de rede: o loop de sensores
@@ -114,9 +138,18 @@ func (c *Client) SyncSensors(ctx context.Context, cfg RuntimeConfig, reqBody Sen
 
 // ReportSensorSamples envia um lote de amostras (≤100).
 //
-// 400 vira sensorBatchRejectedError (definitivo); o resto é retentável pela
-// outbox (automation_callback_queue).
+// 400 vira sensorBatchRejectedError (definitivo); o resto é retentável pelo
+// spool durável (sensor_pending_samples).
 func (c *Client) ReportSensorSamples(ctx context.Context, cfg RuntimeConfig, batch SensorResultBatch, correlationID string) (*SensorResultResponse, error) {
+	return c.ReportSensorSamplesWithOptions(ctx, cfg, batch, correlationID, false)
+}
+
+// ReportSensorSamplesWithOptions envia um lote de amostras com compressão gzip
+// opcional quando o servidor anunciou suporte em SensorSyncResponse.SupportsGzip.
+// Se o servidor responder 415 (Unsupported Media Type), reenvia uma vez sem
+// compressão e devolve errSensorGzipUnsupported somente se o fallback também
+// não resolver.
+func (c *Client) ReportSensorSamplesWithOptions(ctx context.Context, cfg RuntimeConfig, batch SensorResultBatch, correlationID string, allowGzip bool) (*SensorResultResponse, error) {
 	baseURL, err := normalizeBaseURL(cfg.BaseURL)
 	if err != nil {
 		return nil, err
@@ -128,50 +161,75 @@ func (c *Client) ReportSensorSamples(ctx context.Context, cfg RuntimeConfig, bat
 		batch.AgentID = cfg.AgentID
 	}
 
-	payload, err := json.Marshal(batch)
+	rawPayload, err := json.Marshal(batch)
 	if err != nil {
 		return nil, fmt.Errorf("falha ao serializar amostras de sensores: %w", err)
 	}
 
+	requestBody := rawPayload
+	compressed := false
+	if allowGzip && !c.sensorGzipRejected.Load() {
+		requestBody, compressed = gzipSensorPayload(rawPayload)
+	}
+
+	result, statusCode, respBody, reqErr := c.postSensorSamples(ctx, cfg, baseURL, requestBody, compressed, correlationID)
+	if compressed && statusCode == http.StatusUnsupportedMediaType {
+		c.sensorGzipRejected.Store(true)
+		result, statusCode, respBody, reqErr = c.postSensorSamples(ctx, cfg, baseURL, rawPayload, false, correlationID)
+		if reqErr == nil {
+			return result, nil
+		}
+		_ = respBody
+		return nil, fmt.Errorf("%w: %v", errSensorGzipUnsupported, reqErr)
+	}
+	return result, reqErr
+}
+
+func (c *Client) postSensorSamples(ctx context.Context, cfg RuntimeConfig, baseURL string, bodyBytes []byte, compressed bool, correlationID string) (*SensorResultResponse, int, []byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, sensorSamplesTimeout)
 	defer cancel()
 
 	endpoint := baseURL + "/api/v1/agent-auth/me/sensors/samples"
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, fmt.Errorf("falha ao criar request de amostras de sensores: %w", err)
+		return nil, 0, nil, fmt.Errorf("falha ao criar request de amostras de sensores: %w", err)
 	}
 	if err := setAutomationHeaders(req, cfg, correlationID); err != nil {
-		return nil, err
+		return nil, 0, nil, err
+	}
+	if compressed {
+		req.Header.Set("Content-Encoding", "gzip")
 	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("falha ao enviar amostras de sensores: %w", err)
+		return nil, 0, nil, fmt.Errorf("falha ao enviar amostras de sensores: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("falha ao ler resposta de amostras de sensores: %w", err)
+		return nil, resp.StatusCode, nil, fmt.Errorf("falha ao ler resposta de amostras de sensores: %w", err)
 	}
 
 	switch {
+	case resp.StatusCode == http.StatusUnsupportedMediaType:
+		return nil, resp.StatusCode, body, fmt.Errorf("amostras de sensores: tipo de midia/encoding nao suportado (415)")
 	case resp.StatusCode == http.StatusBadRequest:
-		return nil, &sensorBatchRejectedError{status: resp.StatusCode, message: strings.TrimSpace(string(body))}
+		return nil, resp.StatusCode, body, &sensorBatchRejectedError{status: resp.StatusCode, message: strings.TrimSpace(string(body))}
 	case resp.StatusCode == http.StatusUnauthorized:
-		return nil, fmt.Errorf("nao autorizado (401): verifique token do agente")
+		return nil, resp.StatusCode, body, fmt.Errorf("nao autorizado (401): verifique token do agente")
 	case resp.StatusCode == http.StatusNotFound:
-		return nil, fmt.Errorf("amostras de sensores: endpoint nao encontrado (404)")
+		return nil, resp.StatusCode, body, fmt.Errorf("amostras de sensores: endpoint nao encontrado (404)")
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		return nil, fmt.Errorf("amostras de sensores retornou status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, resp.StatusCode, body, fmt.Errorf("amostras de sensores retornou status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var result SensorResultResponse
 	if len(bytes.TrimSpace(body)) > 0 {
 		if err := json.Unmarshal(body, &result); err != nil {
-			return nil, fmt.Errorf("falha ao decodificar resposta de amostras de sensores: %w", err)
+			return nil, resp.StatusCode, body, fmt.Errorf("falha ao decodificar resposta de amostras de sensores: %w", err)
 		}
 	}
-	return &result, nil
+	return &result, resp.StatusCode, body, nil
 }

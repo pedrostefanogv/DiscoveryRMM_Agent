@@ -241,6 +241,56 @@ var sensorDebugIPCRequest = func(a *App, method string, payload map[string]any) 
 	return a.ipcRequest(method, payload)
 }
 
+// sensorDebugMutatingIPCRequest envia RPC mutante (exige canal admin + token).
+var sensorDebugMutatingIPCRequest = func(a *App, method string, payload map[string]any) (map[string]any, error) {
+	if a == nil || a.ipcClient == nil || a.ipcClient.pendingRequests == nil {
+		return nil, fmt.Errorf("cliente IPC indisponivel")
+	}
+	ctx, cancel := context.WithTimeout(a.sensorDebugContext(), 30*time.Second)
+	defer cancel()
+	return a.ipcClient.Request(ctx, method, payload)
+}
+
+// ipcRPCSensorsRunNow executa RunSensorsNow no motor do SERVIÇO.
+func (a *App) ipcRPCSensorsRunNow(ctx context.Context, payload map[string]any) map[string]any {
+	svc, err := a.sensorDebugService()
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	var ids []string
+	if rawIDs, ok := payload["ids"].([]any); ok {
+		for _, item := range rawIDs {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					ids = append(ids, trimmed)
+				}
+			}
+		}
+	}
+	forceSync, _ := payload["forceSync"].(bool)
+	known := sensorDebugContainerCount(svc)
+	count, runErr := svc.RunSensorsNow(ctx, ids, forceSync)
+	if runErr != nil {
+		return map[string]any{"ok": false, "error": runErr.Error()}
+	}
+	message := sensorDebugRunMessage(count, len(ids), known)
+	return map[string]any{"ok": true, "data": map[string]any{"scheduled": count, "message": message}}
+}
+
+// ipcRPCSensorsRefreshPolicy sincroniza a policy e reagenda todos os sensores no SERVIÇO.
+func (a *App) ipcRPCSensorsRefreshPolicy(ctx context.Context) map[string]any {
+	svc, err := a.sensorDebugService()
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	count, runErr := svc.RunSensorsNow(ctx, nil, true)
+	if runErr != nil {
+		return map[string]any{"ok": false, "error": runErr.Error()}
+	}
+	message := fmt.Sprintf("policy de sensores sincronizada e coleta agendada para todos os %d sensor(es)", count)
+	return map[string]any{"ok": true, "data": map[string]any{"scheduled": count, "message": message}}
+}
+
 // Rótulos da origem do dado. São constantes para o lado serviço e a UI não
 // divergirem do texto que o teste verifica.
 const (
@@ -310,13 +360,37 @@ func (a *App) sensorDebugCompanionRefusal(acao string) (string, bool) {
 // forceSync=true sincroniza a policy de sensores ANTES de agendar, que é o que
 // o operador quer logo depois de editar um sensor no console.
 func (a *App) RunSensorsNowDebug(idsJSON string) (any, error) {
-	// Em companion o motor que coleta é o do SERVIÇO. Não adianta marcar o
-	// motor local: ele nunca roda (M5). Dizemos isso ao operador em vez de
-	// devolver uma mensagem de sucesso vazia.
-	if msg, recusar := a.sensorDebugCompanionRefusal("a coleta imediata"); recusar {
+	ids, forceSync, err := parseSensorDebugRunPayload(idsJSON)
+	if err != nil {
 		if a != nil {
-			a.Logs.Append("[sensores] debug: run-now recusado em modo companion (o motor roda no servico)")
+			a.Logs.Append(fmt.Sprintf("[sensores] debug: parametro rejeitado: %v", err))
 		}
+		return nil, err
+	}
+	// Em companion o motor que coleta é o do SERVIÇO: tenta rotear via IPC admin;
+	// se o serviço não aceitar/responder, recusa com clareza em vez de fingir sucesso.
+	if a != nil && a.ipcClient != nil {
+		payload := map[string]any{"forceSync": forceSync}
+		if len(ids) > 0 {
+			payload["ids"] = ids
+		}
+		if resp, rpcErr := sensorDebugMutatingIPCRequest(a, "sensors:run_now", payload); rpcErr == nil {
+			data, _ := resp["data"].(map[string]any)
+			scheduled := 0
+			message := ""
+			if data != nil {
+				if n, ok := data["scheduled"].(float64); ok {
+					scheduled = int(n)
+				} else if n, ok := data["scheduled"].(int); ok {
+					scheduled = n
+				}
+				message, _ = data["message"].(string)
+			}
+			a.Logs.Append(fmt.Sprintf("[sensores] debug: run-now roteado ao servico (scheduled=%d)", scheduled))
+			return map[string]any{"scheduled": scheduled, "message": message, "routedToService": true}, nil
+		}
+		msg, _ := a.sensorDebugCompanionRefusal("a coleta imediata")
+		a.Logs.Append("[sensores] debug: run-now nao roteado ao servico (canal admin indisponivel)")
 		return map[string]any{"scheduled": 0, "message": msg, "routedToService": false}, nil
 	}
 	svc, err := a.sensorDebugService()
@@ -324,11 +398,6 @@ func (a *App) RunSensorsNowDebug(idsJSON string) (any, error) {
 		if a != nil {
 			a.Logs.Append(fmt.Sprintf("[sensores] debug: run-now indisponivel: %v", err))
 		}
-		return nil, err
-	}
-	ids, forceSync, err := parseSensorDebugRunPayload(idsJSON)
-	if err != nil {
-		a.Logs.Append(fmt.Sprintf("[sensores] debug: parametro rejeitado: %v", err))
 		return nil, err
 	}
 	a.Logs.Append(fmt.Sprintf("[sensores] debug: run-now recebido: sensores=%d forceSync=%t", len(ids), forceSync))
@@ -352,12 +421,25 @@ func (a *App) RunSensorsNowDebug(idsJSON string) (any, error) {
 // ids=nil agenda todos; forceSync=true garante o sync da policy antes de marcar
 // os sensores como devidos.
 func (a *App) RefreshSensorPolicyDebug() (any, error) {
-	// Mesmo raciocínio do run-now: em companion o sync de policy roda no
-	// serviço. Recusar com clareza é melhor que "sincronizada" sem efeito.
-	if msg, recusar := a.sensorDebugCompanionRefusal("a ressincronizacao de policy"); recusar {
-		if a != nil {
-			a.Logs.Append("[sensores] debug: refresh de policy recusado em modo companion (o motor roda no servico)")
+	// Em companion roteia via IPC admin para o serviço; se indisponível, recusa com clareza.
+	if a != nil && a.ipcClient != nil {
+		if resp, rpcErr := sensorDebugMutatingIPCRequest(a, "sensors:refresh_policy", nil); rpcErr == nil {
+			data, _ := resp["data"].(map[string]any)
+			scheduled := 0
+			message := ""
+			if data != nil {
+				if n, ok := data["scheduled"].(float64); ok {
+					scheduled = int(n)
+				} else if n, ok := data["scheduled"].(int); ok {
+					scheduled = n
+				}
+				message, _ = data["message"].(string)
+			}
+			a.Logs.Append(fmt.Sprintf("[sensores] debug: refresh de policy roteado ao servico (scheduled=%d)", scheduled))
+			return map[string]any{"scheduled": scheduled, "message": message, "routedToService": true}, nil
 		}
+		msg, _ := a.sensorDebugCompanionRefusal("a ressincronizacao de policy")
+		a.Logs.Append("[sensores] debug: refresh de policy nao roteado ao servico (canal admin indisponivel)")
 		return map[string]any{"scheduled": 0, "message": msg, "routedToService": false}, nil
 	}
 	svc, err := a.sensorDebugService()
