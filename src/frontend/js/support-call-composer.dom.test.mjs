@@ -62,4 +62,12 @@ test("CSS do dock limita altura/câmera local e mantém PiP/grid sem tocar no Mi
   assert.match(css, /\.dcall-btn--icon\s*\{[^}]*width:\s*34px/);
   assert.match(css, /\.chat-call-btn\[hidden\]\s*\{[^}]*display:\s*none !important/);
   assert.match(css, /\.dcall-surface--mini-hud \.dcall-videos--pip\s*\{[^}]*height:\s*100%/);
+  // 7-8 câmeras: 4 colunas (760px => ~184px/tile) cabem em 2 linhas dentro de 240px;
+  // acima disso o próprio bloco rola verticalmente, sem cortar a última linha.
+  const gridMany = css.match(/\.dcall-surface--docked \.dcall-videos--grid-many\s*\{([^}]*)\}/);
+  assert.ok(gridMany, "regra grid-many do dock precisa existir");
+  assert.match(gridMany[1], /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+  assert.doesNotMatch(gridMany[1], /repeat\(3/);
+  assert.match(gridMany[1], /width:\s*min\(100%,\s*760px\)/);
+  assert.match(gridMany[1], /overflow-y:\s*auto/);
 });

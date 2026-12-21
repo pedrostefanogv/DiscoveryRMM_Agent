@@ -647,8 +647,12 @@
           btnRestoreWin.hidden = !miniHudMode;
           btnRestoreWin.disabled = busy;
         }
-        btnEnd.hidden = !snapshot.joined;
-        btnEnd.disabled = busy || !snapshot.joined;
+        // Após /start + falha de Join a chamada fica Active/phase available, mas
+        // ainda não há sessão (snapshot.joined=false). O usuário precisa poder
+        // cancelá-la/encerrá-la — controller.endCall usa _call.id sem sessão.
+        var canEndCall = !!(snapshot.joined || (snapshot.phase === "available" && call && call.status === "Active"));
+        btnEnd.hidden = !canEndCall;
+        btnEnd.disabled = busy || !canEndCall;
         setIconButton(btnMute, snapshot.microphoneMuted ? "micOff" : "micOn",
           snapshot.microphoneMuted ? "Reativar microfone" : "Silenciar microfone", !!snapshot.microphoneMuted);
         setIconButton(btnCamera, snapshot.cameraEnabled ? "cameraOn" : "cameraOff",

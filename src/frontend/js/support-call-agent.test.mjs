@@ -728,6 +728,12 @@ test("startCall trata falha do Join: libera mídia, mantém a chamada ativa para
   // A operation foi finalizada no erro: outro startCall não fica preso em busy;
   // ainda há chamada ativa, então a guarda correta é call_in_progress.
   await assert.rejects(h.controller.startCall(), (err) => err.code === "call_in_progress");
+  // Sem sessão (Join falhou) ainda é possível encerrar: endCall usa _call.id.
+  const ended = await h.controller.endCall();
+  assert.equal(ended.phase, "idle");
+  assert.equal(ended.call, null);
+  assert.equal(ended.joined, false);
+  assert.equal(h.bridge.log.filter((x) => x === "End").length, 1, "SupportCallEnd deve ser chamado com o id da chamada available");
   await h.controller.dispose();
 });
 

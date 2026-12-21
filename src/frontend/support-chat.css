@@ -789,8 +789,12 @@ body.dcall-active #supportChatView .chat-panel.support-chat-panel {
   overflow: hidden;
 }
 .dcall-surface--docked .dcall-videos--grid-many {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  width: min(100%, 586px);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  width: min(100%, 760px);
+  /* 7-8 tiles cabem em 2 linhas de ~104px (760px/4). Para ainda mais
+     câmeras, rola dentro do bloco em vez de cortar a última linha. */
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 .dcall-surface--docked .dcall-videos--grid .dcall-video-tile { max-height: 220px; }
 .dcall-surface--docked .dcall-video {

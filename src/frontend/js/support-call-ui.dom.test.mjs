@@ -112,7 +112,7 @@ test("UI wake: toque durante wake em voo agenda um trailing refreshCurrent e com
   }
 });
 
-test("UI DOM: timer imediato 00:00 com aria-live=off, notice não trava e fecha no X, End oculto fora da chamada, foco no Aceitar, autoplay e self-preview", { skip: JSDOM ? false : "jsdom não instalado no workspace" }, async () => {
+test("UI DOM: timer imediato 00:00 com aria-live=off, notice não trava e fecha no X, End disponível em available, foco no Aceitar, autoplay e self-preview", { skip: JSDOM ? false : "jsdom não instalado no workspace" }, async () => {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/" });
   const previous = { window: globalThis.window, document: globalThis.document, agent: globalThis.DiscoverySupportCallAgent, media: globalThis.DiscoverySupportCallMedia };
   globalThis.window = dom.window; globalThis.document = dom.window.document;
@@ -123,12 +123,14 @@ test("UI DOM: timer imediato 00:00 com aria-live=off, notice não trava e fecha 
   let snapshot = { phase: "ringing", call, joined: false, me: null, peers: [], microphoneMuted: false, cameraEnabled: false, error: null };
   const fakeLocalTrack = { kind: "video", readyState: "live" };
   const fakeLocalStream = { getVideoTracks: () => [fakeLocalTrack] };
+  let endCalls = 0;
   const controller = {
     media: { getLocalStream: () => (snapshot.cameraEnabled ? fakeLocalStream : null) },
     snapshot: () => snapshot,
     subscribe(fn) { listeners.push(fn); return () => {}; },
     async start() { return snapshot; },
     toggleMicrophoneMute() { snapshot = { ...snapshot, microphoneMuted: !snapshot.microphoneMuted }; listeners.forEach((fn) => fn(snapshot)); return snapshot; },
+    async endCall() { endCalls += 1; snapshot = { ...snapshot, phase: "idle", call: null, joined: false }; listeners.forEach((fn) => fn(snapshot)); return snapshot; },
     async dispose() {},
   };
   const bridge = { SupportCallCurrent() { return Promise.resolve(snapshot); } };
@@ -137,15 +139,26 @@ test("UI DOM: timer imediato 00:00 com aria-live=off, notice não trava e fecha 
     instance = ui.init({ controller, bridge, eventSource: { on() { return () => {}; } } });
     const doc = dom.window.document;
     const acceptBtn = doc.querySelector('[data-dcall-action="accept"]');
-    assert.equal(doc.activeElement, acceptBtn, "foco deve ir para Aceitar quando o banner de toque abre");
-
-    // Fase available (não joined): botão Encerrar oculto e desabilitado
-    snapshot = { phase: "available", call: { ...call, status: "Active" }, joined: false, me: null, peers: [], microphoneMuted: false, cameraEnabled: false, error: null };
-    listeners.forEach((fn) => fn(snapshot));
     const endBtn = doc.querySelector('[data-dcall-action="end"]');
-    assert.equal(endBtn.hidden, true);
-    assert.equal(endBtn.disabled, true);
+    assert.equal(doc.activeElement, acceptBtn, "foco deve ir para Aceitar quando o banner de toque abre");
+    assert.equal(endBtn.hidden, true, "durante o toque ainda não há chamada ativa para encerrar");
+
+    // Fase available (não joined) após SupportCallStart + falha de Join: a chamada
+    // está Active; o usuário PRECISA poder encerrá-la/cancelá-la mesmo sem sessão.
+    snapshot = { phase: "available", call: { ...call, status: "Active" }, joined: false, me: null, peers: [], microphoneMuted: false, cameraEnabled: false, error: { code: "join_failed", message: "Falha ao entrar na chamada." } };
+    listeners.forEach((fn) => fn(snapshot));
+    assert.equal(endBtn.hidden, false, "chamada Active em available precisa mostrar Encerrar");
+    assert.equal(endBtn.disabled, false);
+    assert.equal(endBtn.getAttribute("aria-label"), "Encerrar chamada");
+    assert.equal(endBtn.getAttribute("title"), "Encerrar chamada");
+    assert.equal(endBtn.getAttribute("data-dcall-icon"), "endCall");
+    assert.ok(endBtn.querySelector("svg"));
     assert.equal(doc.body.classList.contains("dcall-active"), true);
+    endBtn.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(endCalls, 1, "Encerrar em available chama controller.endCall (sem session)");
+    assert.equal(snapshot.call, null);
+    assert.equal(doc.getElementById("dcallBar").hidden, true, "após encerrar a faixa da chamada some");
 
     // Entra na chamada: 00:00 aparece imediatamente em span aria-live=off separado do role=status
     snapshot = { phase: "active", call: { ...call, status: "Active" }, joined: true, me: { participantId: "e", generation: 1 }, peers: [{ connectionState: "connected" }], microphoneMuted: false, cameraEnabled: false, error: { code: "err1", message: "Falha temporária" } };
@@ -383,7 +396,7 @@ test("UI dock PiP e Mini-HUD: acopla no chat sem cobrir composer, ativa PiP e al
   }
 });
 
-test("UI dock câmeras: local sozinha é solo compacto, 1 remoto+local PiP, 2+ remotos grid e câmera off sem placeholder", { skip: JSDOM ? false : "jsdom não instalado no workspace" }, async () => {
+test("UI dock câmeras: local sozinha é solo compacto, 1 remoto+local PiP, 2+ remotos grid, 7-8 tiles sem cortar e câmera off sem placeholder", { skip: JSDOM ? false : "jsdom não instalado no workspace" }, async () => {
   const dom = new JSDOM('<!doctype html><html><body><main id="supportChatView"><div id="scCallDock" hidden></div></main></body></html>', { url: "http://localhost/" });
   const previous = { window: globalThis.window, document: globalThis.document, agent: globalThis.DiscoverySupportCallAgent, media: globalThis.DiscoverySupportCallMedia };
   globalThis.window = dom.window; globalThis.document = dom.window.document;
@@ -442,6 +455,21 @@ test("UI dock câmeras: local sozinha é solo compacto, 1 remoto+local PiP, 2+ r
     instance.handleRemoteStream("h", remote1);
     instance.handleRemoteStream("g", remote2);
     assert.equal(videos.classList.contains("dcall-videos--grid"), true, "câmera local off não impede grid dos remotos");
+
+    // 7-8 câmeras: grid-many com 4 colunas -> 7 e 8 tiles em 2 linhas dentro de 240px.
+    let extraId = 0;
+    function addExtraRemote() {
+      extraId += 1;
+      instance.handleRemoteStream("extra-" + extraId, { getVideoTracks: () => [{ kind: "video", readyState: "live", muted: false, onmute: null, onunmute: null, onended: null }] });
+    }
+    for (let i = 0; i < 5; i++) addExtraRemote();
+    assert.equal(videos.getAttribute("data-visible-count"), "7");
+    assert.equal(videos.classList.contains("dcall-videos--grid-many"), true, "7 tiles usam grid-many de 4 colunas");
+    assert.equal(videos.querySelectorAll(".dcall-video-tile:not([hidden])").length, 7);
+    addExtraRemote();
+    assert.equal(videos.getAttribute("data-visible-count"), "8");
+    assert.equal(videos.classList.contains("dcall-videos--grid-many"), true, "8 tiles usam grid-many de 4 colunas");
+    assert.equal(videos.querySelectorAll(".dcall-video-tile:not([hidden])").length, 8);
 
     // API global usada pelo app-support-chat: subscribe recebe snapshot e startNewCall usa o controller.
     let received = null;
