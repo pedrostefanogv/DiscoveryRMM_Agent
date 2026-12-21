@@ -38,8 +38,8 @@ test("UI: botão Ligar só habilita com capabilities.callAvailable===true e sem 
   state = ui.callButtonState(true, { phase: "idle", call: null, joined: false, capabilities: available });
   assert.equal(state.hidden, false);
   assert.equal(state.disabled, false, "conversa active + capability true + sem chamada = habilitado");
-  assert.equal(state.label, "Iniciar chamada com o suporte");
-  assert.equal(state.title, "Iniciar chamada com o suporte");
+  assert.equal(state.label, "Iniciar chamada de vídeo com o suporte");
+  assert.equal(state.title, "Iniciar chamada de vídeo com o suporte");
 
   for (const [reason, pattern] of [["webrtc_disabled", /WebRTC está desligado/], ["calls_disabled", /chamadas estão desativadas/], ["emergency_disabled", /suspensas/], ["desconhecido", /não estão disponíveis/]]) {
     state = ui.callButtonState(true, { phase: "idle", call: null, joined: false, capabilities: { ...available, callAvailable: false, callUnavailableReason: reason } });

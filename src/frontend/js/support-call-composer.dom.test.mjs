@@ -23,12 +23,20 @@ function assertComposerCallButton(html, selector) {
   assert.ok(callBtn.classList.contains("chat-call-btn"));
   assert.equal(callBtn.hidden, true, "começa escondido até a conversa estar active");
   assert.equal(callBtn.disabled, true, "começa desabilitado até capabilities.callAvailable=true");
-  assert.ok(callBtn.getAttribute("aria-label"), "precisa de aria-label");
-  assert.ok(callBtn.getAttribute("title"), "precisa de title");
+  assert.equal(callBtn.getAttribute("aria-label"), "Iniciar chamada de vídeo com o suporte");
+  assert.equal(callBtn.getAttribute("title"), "Iniciar chamada de vídeo com o suporte");
   const svg = callBtn.querySelector("svg");
-  assert.ok(svg, "ícone de telefone precisa ser SVG inline");
+  assert.ok(svg, "ícone de câmera precisa ser SVG inline");
   assert.equal(svg.getAttribute("aria-hidden"), "true");
-  assert.ok(svg.querySelector("path[d]"), "SVG do telefone precisa de path");
+  assert.ok(svg.querySelector("rect"), "câmera precisa do corpo (rect) em SVG inline");
+  const cameraBody = svg.querySelector("rect");
+  assert.equal(cameraBody.getAttribute("width"), "12");
+  assert.equal(cameraBody.getAttribute("height"), "11");
+  const cameraPath = svg.querySelector("path[d]");
+  assert.ok(cameraPath, "câmera precisa do path da lente/seta");
+  assert.match(cameraPath.getAttribute("d"), /m15 10 6-3v10l-6-3z/);
+  assert.equal(svg.querySelectorAll("path").length, 1, "não deve sobrar o path antigo de telefone");
+  assert.doesNotMatch(cameraPath.getAttribute("d"), /M22 16\.9/, "ícone antigo de telefone não pode permanecer");
   const ids = [...actions.querySelectorAll("button[id]")].map((b) => b.id);
   const callAt = ids.indexOf("scCallBtn");
   assert.ok(callAt > ids.indexOf("scShotBtn"), "Ligar fica ao lado de capturar");
@@ -36,7 +44,7 @@ function assertComposerCallButton(html, selector) {
   dom.window.close();
 }
 
-test("Composer do Agent: botão Ligar com telefone ao lado de anexar/capturar/enviar nas duas superfícies", { skip: JSDOM ? false : "jsdom não instalado no workspace" }, () => {
+test("Composer do Agent: botão Ligar com câmera ao lado de anexar/capturar/enviar nas duas superfícies", { skip: JSDOM ? false : "jsdom não instalado no workspace" }, () => {
   const embedded = readFileSync(path.join(frontendDir, "partials/views/supportChatView.html"), "utf8");
   assertComposerCallButton(embedded, "#scComposer");
   const dedicated = readFileSync(path.join(frontendDir, "chat-window.html"), "utf8");

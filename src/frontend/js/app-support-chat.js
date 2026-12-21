@@ -270,8 +270,8 @@
     var snapshot = callUi && typeof callUi.getSnapshot === "function" ? callUi.getSnapshot() : null;
     var view = callUi && typeof callUi.callButtonState === "function"
       ? callUi.callButtonState(active, snapshot)
-      : { hidden: !active, disabled: true, label: "Iniciar chamada com o suporte",
-          title: active ? "As chamadas não estão disponíveis neste momento." : "Iniciar chamada com o suporte" };
+      : { hidden: !active, disabled: true, label: "Iniciar chamada de vídeo com o suporte",
+          title: active ? "As chamadas não estão disponíveis neste momento." : "Iniciar chamada de vídeo com o suporte" };
     els.call.hidden = !!view.hidden;
     els.call.disabled = !!view.disabled;
     els.call.setAttribute("aria-label", view.label);

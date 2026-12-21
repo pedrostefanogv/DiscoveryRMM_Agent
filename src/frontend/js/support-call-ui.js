@@ -174,7 +174,6 @@
     eyeOff: ICON_OPEN + '<path d="M3 3l18 18"/><path d="M10.6 6.2c.45-.1.92-.2 1.4-.2 6 0 9.5 6 9.5 6a17 17 0 0 1-3.1 3.9"/><path d="M6.7 7.5A16.5 16.5 0 0 0 2.5 12s3.5 6 9.5 6c1.3 0 2.5-.3 3.6-.7"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>' + '</svg>',
     miniHud: ICON_OPEN + '<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12.5" y="11.5" width="6" height="4.5" rx="1"/>' + '</svg>',
     restoreWindow: ICON_OPEN + '<path d="M9 4H4v5M15 20h5v-5M20 9V4h-5M4 15v5h5"/>' + '</svg>',
-    phone: ICON_OPEN + '<path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.4 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2Z"/>' + '</svg>',
     endCall: ICON_OPEN + '<path transform="rotate(135 12 12)" d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.4 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2Z"/>' + '</svg>',
     close: ICON_OPEN + '<path d="m6 6 12 12M18 6 6 18"/>' + '</svg>'
   };
@@ -212,7 +211,7 @@
   // escondido fora de conversa Active; habilitado SÓ com capability.callAvailable
   // true e sem chamada/operação em andamento. Devolve também a dica (title).
   function callButtonState(chatActive, snapshot) {
-    var label = "Iniciar chamada com o suporte";
+    var label = "Iniciar chamada de vídeo com o suporte";
     if (!chatActive) return { hidden: true, disabled: true, label: label, title: label };
     if (!snapshot || typeof snapshot !== "object") {
       return { hidden: false, disabled: true, label: label, title: "Verificando se as chamadas estão disponíveis…" };
