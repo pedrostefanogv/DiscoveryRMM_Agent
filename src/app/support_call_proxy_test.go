@@ -57,6 +57,7 @@ func supportCallProxyIntField(t *testing.T, m map[string]any, key string) int {
 func TestSupportCallProxyTargetAllowlist(t *testing.T) {
 	valid := []struct{ method, path, wantPath string }{
 		{http.MethodGet, "/current", "/current"},
+		{http.MethodPost, "/start", "/start"},
 		{http.MethodPost, "/" + supportCallProxyTestID + "/accept", "/" + supportCallProxyTestID + "/accept"},
 		{http.MethodPost, "/" + supportCallProxyTestID + "/decline", "/" + supportCallProxyTestID + "/decline"},
 		{http.MethodPost, "/" + supportCallProxyTestID + "/join", "/" + supportCallProxyTestID + "/join"},
@@ -72,6 +73,8 @@ func TestSupportCallProxyTargetAllowlist(t *testing.T) {
 	}
 	invalid := []struct{ method, path string }{
 		{http.MethodPost, "/current"},
+		{http.MethodGet, "/start"},
+		{http.MethodPost, "/start/extra"},
 		{http.MethodGet, "/" + supportCallProxyTestID + "/accept"},
 		{http.MethodDelete, "/current"},
 		{http.MethodPut, "/" + supportCallProxyTestID + "/join"},
@@ -135,6 +138,13 @@ func TestIPCRPCSupportCallRequestUsesServiceTokenAndAllowlistedPath(t *testing.T
 		case supportcall.APIPrefix + "/current":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"hasCall":true,"call":{"id":"call-1","status":"Ringing"}}`))
+		case supportcall.APIPrefix + "/start":
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":"call-1","status":"Active"}`))
+				return
+			}
+			fallthrough
 		case supportcall.APIPrefix + "/" + supportCallProxyTestID + "/heartbeat":
 			if r.Method == http.MethodPost {
 				w.WriteHeader(http.StatusOK)
@@ -184,6 +194,16 @@ func TestIPCRPCSupportCallRequestUsesServiceTokenAndAllowlistedPath(t *testing.T
 	}
 	if got.contentType != "application/json" || got.auth != "Bearer mdz_service_only_token" {
 		t.Fatalf("headers do POST errados: %+v", got)
+	}
+
+	// O novo fluxo Agent inicia: POST /start também passa pelo proxy, com token do serviço.
+	resp = a.handleIPCRequest(authCtx, map[string]any{"method": "supportcall:request", "httpMethod": http.MethodPost, "path": "/start"})
+	if ok, _ := resp["ok"].(bool); !ok {
+		t.Fatalf("POST /start via RPC falhou: %+v", resp)
+	}
+	got = <-seen
+	if got.method != http.MethodPost || got.path != supportcall.APIPrefix+"/start" || got.auth != "Bearer mdz_service_only_token" || got.agent != serviceAgentID {
+		t.Fatalf("POST /start do proxy errado: %+v", got)
 	}
 }
 

@@ -108,22 +108,37 @@ type Lease struct {
 	LeaseExpiresAt string `json:"leaseExpiresAt"`
 }
 
+// Capabilities espelha SupportCallCapabilitiesDto. A UI só pode oferecer
+// iniciar/entrar em chamada quando CallAvailable é true; CallUnavailableReason
+// (available, webrtc_disabled, calls_disabled, emergency_disabled) explica a
+// dica quando está indisponível.
+type Capabilities struct {
+	WebRtcEnabled         bool   `json:"webRtcEnabled"`
+	CallsEnabled          bool   `json:"callsEnabled"`
+	EmergencyDisabled     bool   `json:"emergencyDisabled"`
+	CallAvailable         bool   `json:"callAvailable"`
+	CallUnavailableReason string `json:"callUnavailableReason"`
+	WebRtcSource          string `json:"webRtcSource"`
+	CallsSource           string `json:"callsSource"`
+}
+
 // State é o SupportCallStateDto enriquecido com o estado LOCAL da ponte.
 // joined/participantId/generation/lease/signal só existem quando este
 // processo fez join e ainda tem uma conexão de sinalização.
 type State struct {
-	HasCall          bool   `json:"hasCall"`
-	Call             *Call  `json:"call"`
-	Joined           bool   `json:"joined"`
-	ParticipantID    string `json:"participantId,omitempty"`
-	Role             string `json:"role,omitempty"`
-	Generation       int    `json:"generation,omitempty"`
-	CallVersion      int    `json:"callVersion,omitempty"`
-	LeaseExpiresAt   string `json:"leaseExpiresAt,omitempty"`
-	SignalState      string `json:"signalState"`
-	SignalConnected  bool   `json:"signalConnected"`
-	LastErrorCode    string `json:"lastErrorCode,omitempty"`
-	LastErrorMessage string `json:"lastErrorMessage,omitempty"`
+	HasCall          bool          `json:"hasCall"`
+	Call             *Call         `json:"call"`
+	Capabilities     *Capabilities `json:"capabilities,omitempty"`
+	Joined           bool          `json:"joined"`
+	ParticipantID    string        `json:"participantId,omitempty"`
+	Role             string        `json:"role,omitempty"`
+	Generation       int           `json:"generation,omitempty"`
+	CallVersion      int           `json:"callVersion,omitempty"`
+	LeaseExpiresAt   string        `json:"leaseExpiresAt,omitempty"`
+	SignalState      string        `json:"signalState"`
+	SignalConnected  bool          `json:"signalConnected"`
+	LastErrorCode    string        `json:"lastErrorCode,omitempty"`
+	LastErrorMessage string        `json:"lastErrorMessage,omitempty"`
 }
 
 // SignalEvent é o payload do evento Wails supportcall:signal. PayloadJSON é

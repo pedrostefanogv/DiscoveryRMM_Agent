@@ -194,6 +194,7 @@
     this._disposed = false;
     this._phase = "idle";
     this._call = null;
+    this._capabilities = null;
     this._session = null;
     this._error = null;
     this._operation = null;
@@ -264,7 +265,7 @@
     });
     peers.sort(function (a, b) { return participantKey(a.participantId).localeCompare(participantKey(b.participantId)); });
     return {
-      phase: this._phase, call: this._call, joined: !!session,
+      phase: this._phase, call: this._call, capabilities: this._capabilities || null, joined: !!session,
       me: session ? {
         participantId: session.participantId, generation: session.generation, role: session.role,
         leaseExpiresAt: session.leaseExpiresAt, signalConnected: session.signalConnected
@@ -422,6 +423,16 @@
 
   SupportCallAgent.prototype._applyBridgeState = async function (state, fromCurrent) {
     if (this._disposed || !state || typeof state !== "object") return;
+    // Capabilities vêm em TODO SupportCallStateDto/Current, inclusive quando não
+    // há chamada. Atualizar antes do ramo sem-chamada (que retorna cedo) e emitir
+    // quando mudarem; senão o botão Ligar do compositor nunca sairia do disabled.
+    if (Object.prototype.hasOwnProperty.call(state, "capabilities")) {
+      var nextCapabilities = state.capabilities && typeof state.capabilities === "object" ? state.capabilities : null;
+      var capabilitiesChanged = false;
+      try { capabilitiesChanged = JSON.stringify(nextCapabilities) !== JSON.stringify(this._capabilities); } catch (_) { capabilitiesChanged = true; }
+      this._capabilities = nextCapabilities;
+      if (capabilitiesChanged) this._emit();
+    }
     var prevPhase = this._phase;
     var call = state.call && typeof state.call === "object" ? state.call : null;
     if (!state.hasCall || !call) {
@@ -564,6 +575,54 @@
     }
   };
 
+  // Fluxo Agent inicia: o gesto do botão autoriza o microfone antes de POST
+  // /start. O backend devolve a chamada Active (Host Owner fica Invited; o
+  // Agent já é EndUser Active); em seguida fazermos Join como no aceite.
+  SupportCallAgent.prototype.startCall = async function () {
+    if (this._disposed) throw makeError("disposed", "O controlador da chamada já foi encerrado.");
+    if (this._operation) throw makeError("busy", "Já existe uma operação de chamada em andamento.");
+    this._installListeners();
+    if (this._call || this._session) throw makeError("call_in_progress", "Já existe uma chamada em andamento nesta conversa.");
+    if (!this._capabilities || this._capabilities.callAvailable !== true) {
+      var reason = this._capabilities && this._capabilities.callUnavailableReason;
+      var message = reason === "webrtc_disabled"
+        ? "O WebRTC está desligado neste escopo. O chat de texto continua funcionando."
+        : reason === "calls_disabled"
+          ? "As chamadas estão desativadas neste escopo. O chat de texto continua funcionando."
+          : reason === "emergency_disabled"
+            ? "As chamadas foram suspensas temporariamente."
+            : "As chamadas não estão disponíveis neste momento.";
+      throw makeError("call_unavailable", message);
+    }
+    this._operation = "start"; this._error = null; this._pendingSignals = []; this._phase = "joining"; this._emit();
+    try {
+      await this.media.start({ audio: true });
+      var started = await this._bridge("SupportCallStart", []);
+      if (!started || !started.id) throw makeError("invalid_start", "O servidor não devolveu a chamada iniciada.");
+      this._call = started;
+      this._emit();
+      var join = await this._bridge("SupportCallJoin", [started.id]);
+      await this._activateJoin(join);
+      this._phase = "active"; this._error = null;
+      this._finishOperation();
+      this._scheduleNextPoll();
+      this._emit();
+      return this.snapshot();
+    } catch (err) {
+      this._error = normalizeError(err);
+      this._pendingSignals = [];
+      if (this._session) await this._teardownSession("start_failed", true);
+      else { try { await (typeof this.media.release === "function" ? this.media.release() : this.media.stop()); } catch (_) {} }
+      if (this._call && this._call.status === "Active") this._phase = "available";
+      else if (this._call && this._call.status === "Ringing") this._phase = "ringing";
+      else { this._phase = "idle"; this._call = null; }
+      this._finishOperation();
+      this._scheduleNextPoll();
+      this._emit();
+      throw err;
+    }
+  };
+
   SupportCallAgent.prototype.declineCall = async function () {
     if (this._disposed) throw makeError("disposed", "O controlador da chamada já foi encerrado.");
     if (this._operation) throw makeError("busy", "Já existe uma operação de chamada em andamento.");
@@ -660,7 +719,7 @@
   SupportCallAgent.prototype._onSignalEvent = function (event) {
     if (this._disposed || !event || typeof event !== "object") return;
     if (!this._session) {
-      if (this._operation === "accept" || this._operation === "join") this._pendingSignals.push(event);
+      if (this._operation === "accept" || this._operation === "join" || this._operation === "start") this._pendingSignals.push(event);
       return;
     }
     if (event.callId && event.callId !== this._session.callId) return;

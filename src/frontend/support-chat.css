@@ -763,20 +763,51 @@ body.dcall-active #supportChatView .chat-panel.support-chat-panel {
   position: static;
   max-width: none;
   width: 100%;
+  max-height: 240px;
   pointer-events: auto;
   justify-content: center;
 }
-.dcall-surface--docked .dcall-videos:not(.dcall-videos--pip) {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 8px;
+.dcall-surface--docked .dcall-video-tile { border-radius: 14px; }
+.dcall-surface--docked .dcall-videos--solo {
+  display: flex;
+  justify-content: center;
 }
-.dcall-surface--docked .dcall-videos:not(.dcall-videos--pip) .dcall-video-tile {
+.dcall-surface--docked .dcall-videos--solo .dcall-video-tile {
+  flex: 0 1 320px;
+  width: min(320px, 100%);
+  max-width: 320px;
   max-height: 220px;
 }
+.dcall-surface--docked .dcall-videos--grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  justify-content: center;
+  align-content: start;
+  gap: 8px;
+  width: min(100%, 400px);
+  max-height: 240px;
+  overflow: hidden;
+}
+.dcall-surface--docked .dcall-videos--grid-many {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: min(100%, 586px);
+}
+.dcall-surface--docked .dcall-videos--grid .dcall-video-tile { max-height: 220px; }
 .dcall-surface--docked .dcall-video {
   width: 100%;
   max-height: 220px;
+}
+/* No dock a legenda usa gradiente para contraste sobre qualquer câmera. */
+.dcall-surface--docked .dcall-video-label {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  max-width: none;
+  padding: 22px 10px 7px;
+  border-radius: 0;
+  background: linear-gradient(to top, rgba(0, 0, 0, .82), rgba(0, 0, 0, .35) 55%, rgba(0, 0, 0, 0));
+  font-size: 11px;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .85);
 }
 .dcall-ring {
   position: fixed;
@@ -826,6 +857,10 @@ body.dcall-active #supportChatView .chat-panel.support-chat-panel {
 .dcall-dot--on { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 24%, transparent); }
 .dcall-btn {
   min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: 9px;
@@ -841,6 +876,8 @@ body.dcall-active #supportChatView .chat-panel.support-chat-panel {
 .dcall-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .dcall-btn:disabled { opacity: .5; cursor: not-allowed; }
 .dcall-btn[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, var(--surface-2)); }
+.dcall-btn--icon { width: 34px; min-width: 34px; height: 34px; padding: 0; }
+.dcall-btn > svg { width: 18px; height: 18px; flex: 0 0 auto; pointer-events: none; }
 .dcall-btn--primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent, #fff); }
 .dcall-btn--primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
 .dcall-btn--danger { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); background: color-mix(in srgb, var(--danger) 16%, var(--surface-2)); color: var(--danger); }
@@ -1050,6 +1087,12 @@ body.dcall-mini-hud .dcall-layer {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.dcall-surface--mini-hud .dcall-btn--icon {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0 4px;
+}
+.dcall-surface--mini-hud .dcall-btn > svg { width: 16px; height: 16px; }
 body.dcall-mini-hud .dcall-notice {
   bottom: 10px;
   max-width: calc(100vw - 16px);
@@ -1081,17 +1124,29 @@ body.dcall-mini-hud .dcall-notice {
 .dcall-notice-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .dcall-notice-btn { min-height: 30px; padding: 4px 10px; font-size: 11px; }
 .dcall-notice-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
   border: 0;
+  border-radius: 7px;
   background: transparent;
   color: var(--muted);
-  font-size: 18px;
   line-height: 1;
-  padding: 2px 4px;
+  padding: 0;
   cursor: pointer;
   flex-shrink: 0;
 }
 .dcall-notice-close:hover { color: var(--text); }
+.dcall-notice-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .dcall-audio { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+/* Botão Ligar do compositor: visível só em conversa ativa; o app-support-chat
+   controla hidden/disabled/title dinamicamente conforme capabilities. */
+.chat-call-btn[hidden] { display: none !important; }
+.chat-call-btn:disabled { opacity: .45; cursor: not-allowed; }
+
 @media (max-width: 680px) {
   .support-chat-body.dcall-active .support-chat-shell,
   body.dcall-active #supportChatView .chat-panel.support-chat-panel { padding-bottom: 126px; }

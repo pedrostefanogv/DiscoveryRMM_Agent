@@ -62,6 +62,15 @@ func (a *App) SupportCallState() supportcall.State {
 	return a.supportCallService().State()
 }
 
+// SupportCallStart inicia uma chamada pela pessoa atendida (Agent). O backend
+// cria a chamada Active com o Host convidado; o controlador em seguida chama
+// SupportCallJoin, como no aceite. A UI nunca deve chamar Start com chamada ativa.
+func (a *App) SupportCallStart() (supportcall.Call, error) {
+	ctx, cancel := a.supportCallRequestContext()
+	defer cancel()
+	return a.supportCallService().Start(ctx)
+}
+
 // SupportCallAccept aceita o toque. O retorno ainda NÃO tem credenciais NATS:
 // o controlador deve chamar SupportCallJoin em seguida.
 func (a *App) SupportCallAccept(callID string) (supportcall.Call, error) {

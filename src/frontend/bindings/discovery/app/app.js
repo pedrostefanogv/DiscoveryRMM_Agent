@@ -3257,6 +3257,18 @@ export function SupportCallSetActive(active, hasVideo) {
 }
 
 /**
+ * SupportCallStart inicia uma chamada pela pessoa atendida (Agent). O backend
+ * cria a chamada Active com o Host convidado; o controlador em seguida chama
+ * SupportCallJoin, como no aceite. A UI nunca deve chamar Start com chamada ativa.
+ * @returns {$CancellablePromise<supportcall$0.Call>}
+ */
+export function SupportCallStart() {
+    return $Call.ByID(2194314791).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType97($result);
+    }));
+}
+
+/**
  * SupportCallState devolve apenas o último snapshot local, sem HTTP.
  * @returns {$CancellablePromise<supportcall$0.State>}
  */

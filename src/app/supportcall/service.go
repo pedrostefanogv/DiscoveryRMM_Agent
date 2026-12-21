@@ -96,6 +96,7 @@ type Service struct {
 	mu   sync.RWMutex // protege apenas o snapshot/estado
 
 	call            *Call
+	capabilities    *Capabilities
 	joined          bool
 	callID          string
 	participantID   string
@@ -178,6 +179,14 @@ func cloneCall(c *Call) *Call {
 	return &cp
 }
 
+func cloneCapabilities(c *Capabilities) *Capabilities {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
 func errorFields(err error) (string, string) {
 	if err == nil {
 		return "", ""
@@ -195,7 +204,7 @@ func errorFields(err error) (string, string) {
 
 func (s *Service) stateLocked() State {
 	st := State{
-		HasCall: s.call != nil, Call: cloneCall(s.call), Joined: s.joined,
+		HasCall: s.call != nil, Call: cloneCall(s.call), Capabilities: cloneCapabilities(s.capabilities), Joined: s.joined,
 		ParticipantID: s.participantID, Role: s.role, Generation: s.generation,
 		CallVersion: s.callVersion, LeaseExpiresAt: formatTime(s.leaseExpiresAt),
 		SignalState: s.signalState, SignalConnected: s.signalConnected,
@@ -360,8 +369,9 @@ func decodeSupportCallHTTPResponse(status int, raw []byte, out any) error {
 }
 
 type apiCurrent struct {
-	HasCall bool  `json:"hasCall"`
-	Call    *Call `json:"call"`
+	HasCall      bool          `json:"hasCall"`
+	Call         *Call         `json:"call"`
+	Capabilities *Capabilities `json:"capabilities,omitempty"`
 }
 
 // Current consulta a chamada atual e reconcilia o estado local: se ela sumiu,
@@ -379,6 +389,9 @@ func (s *Service) Current(ctx context.Context) (State, error) {
 
 	s.mu.Lock()
 	var drop bool
+	// Capabilities vêm sempre de Current, inclusive quando não há chamada:
+	// é o que permite ao botão Ligar do compositor aparecer/habilitar sozinho.
+	s.capabilities = cloneCapabilities(cur.Capabilities)
 	if cur.HasCall && cur.Call != nil {
 		s.call = cur.Call
 		drop = s.joined && (cur.Call.Status != "Active" || s.callID != cur.Call.ID)
@@ -392,6 +405,28 @@ func (s *Service) Current(ctx context.Context) (State, error) {
 	}
 	s.emitState()
 	return s.State(), nil
+}
+
+// Start inicia a chamada pelo lado da pessoa atendida (o Agent é o EndUser).
+// O backend cria a chamada Active com o Host (Owner) ainda Invited; o
+// controlador deve em seguida chamar Join, exatamente como no aceite.
+// A resposta pode ser uma chamada já aberta (idempotência do /start).
+func (s *Service) Start(ctx context.Context) (Call, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.closed {
+		return Call{}, coded("closed", "A ponte de chamadas já foi encerrada.")
+	}
+	var call Call
+	if err := s.doJSON(ctx, http.MethodPost, "/start", nil, &call); err != nil {
+		return Call{}, err
+	}
+	s.mu.Lock()
+	s.call = &call
+	s.recordErrorLocked(nil)
+	s.mu.Unlock()
+	s.emitState()
+	return call, nil
 }
 
 func (s *Service) Accept(ctx context.Context, callID string) (Call, error) {

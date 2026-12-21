@@ -133,6 +133,82 @@ export class Call {
 }
 
 /**
+ * Capabilities espelha SupportCallCapabilitiesDto. A UI só pode oferecer
+ * iniciar/entrar em chamada quando CallAvailable é true; CallUnavailableReason
+ * (available, webrtc_disabled, calls_disabled, emergency_disabled) explica a
+ * dica quando está indisponível.
+ */
+export class Capabilities {
+    /**
+     * Creates a new Capabilities instance.
+     * @param {Partial<Capabilities>} [$$source = {}] - The source object to create the Capabilities.
+     */
+    constructor($$source = {}) {
+        if (!("webRtcEnabled" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["webRtcEnabled"] = false;
+        }
+        if (!("callsEnabled" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["callsEnabled"] = false;
+        }
+        if (!("emergencyDisabled" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["emergencyDisabled"] = false;
+        }
+        if (!("callAvailable" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["callAvailable"] = false;
+        }
+        if (!("callUnavailableReason" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["callUnavailableReason"] = "";
+        }
+        if (!("webRtcSource" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["webRtcSource"] = "";
+        }
+        if (!("callsSource" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["callsSource"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new Capabilities instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {Capabilities}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new Capabilities(/** @type {Partial<Capabilities>} */($$parsedSource));
+    }
+}
+
+/**
  * IceServer é um servidor ICE entregue pelo join. O credential TURN é
  * efêmero; não deve ser logado.
  */
@@ -523,6 +599,13 @@ export class State {
              */
             this["call"] = null;
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {Capabilities | null | undefined}
+             */
+            this["capabilities"] = undefined;
+        }
         if (!("joined" in $$source)) {
             /**
              * @member
@@ -604,9 +687,13 @@ export class State {
      */
     static createFrom($$source = {}) {
         const $$createField1_0 = $$createType7;
+        const $$createField2_0 = $$createType9;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("call" in $$parsedSource) {
             $$parsedSource["call"] = $$createField1_0($$parsedSource["call"]);
+        }
+        if ("capabilities" in $$parsedSource) {
+            $$parsedSource["capabilities"] = $$createField2_0($$parsedSource["capabilities"]);
         }
         return new State(/** @type {Partial<State>} */($$parsedSource));
     }
@@ -621,3 +708,5 @@ const $$createType4 = $Create.Array($$createType3);
 const $$createType5 = SignalCredentials.createFrom;
 const $$createType6 = Call.createFrom;
 const $$createType7 = $Create.Nullable($$createType6);
+const $$createType8 = Capabilities.createFrom;
+const $$createType9 = $Create.Nullable($$createType8);

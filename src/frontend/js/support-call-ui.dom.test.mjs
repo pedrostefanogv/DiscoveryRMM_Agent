@@ -158,7 +158,11 @@ test("UI DOM: timer imediato 00:00 com aria-live=off, notice não trava e fecha 
     assert.equal(barElapsed.hidden, false);
     assert.match(barElapsed.textContent, /00:00/);
     assert.equal(endBtn.hidden, false);
-    assert.equal(doc.querySelector('[data-dcall-action="mute"]').textContent, "Silenciar mic");
+    const muteBtn = doc.querySelector('[data-dcall-action="mute"]');
+    assert.equal(muteBtn.getAttribute("aria-label"), "Silenciar microfone");
+    assert.equal(muteBtn.getAttribute("title"), "Silenciar microfone");
+    assert.equal(muteBtn.textContent.trim(), "", "botão de mic deve ser icon-only");
+    assert.ok(muteBtn.querySelector("svg"), "botão de mic precisa ter SVG inline");
 
     // Notice exibe erro, fecha no botão X e não reabre no próximo render com o mesmo erro
     const notice = doc.getElementById("dcallNotice");
@@ -270,6 +274,7 @@ test("UI dock PiP e Mini-HUD: acopla no chat sem cobrir composer, ativa PiP e al
     subscribe(fn) { listeners.push(fn); return () => {}; },
     async start() { return snapshot; },
     toggleMicrophoneMute() { muteCalls += 1; snapshot = { ...snapshot, microphoneMuted: !snapshot.microphoneMuted }; listeners.forEach((fn) => fn(snapshot)); return snapshot; },
+    async setCameraEnabled(value) { snapshot = { ...snapshot, cameraEnabled: !!value }; listeners.forEach((fn) => fn(snapshot)); return snapshot; },
     async dispose() {},
   };
   const bridge = {
@@ -299,8 +304,26 @@ test("UI dock PiP e Mini-HUD: acopla no chat sem cobrir composer, ativa PiP e al
     assert.equal(surface.parentNode, dock, "surface deve estar acoplada em #scCallDock");
     assert.equal(doc.body.classList.contains("dcall-active"), false, "não deve reservar padding-bottom quando acoplada");
 
+    // Todos os botões de ação do HUD são ícone inline com nome acessível; os de
+    // aceite/recusa/entrada (não presentes nesta fase) seguem podendo ser texto.
+    for (const action of ["toggle-video", "mute", "camera", "mini-hud", "restore-window", "end"]) {
+      const iconButton = doc.querySelector(`[data-dcall-action="${action}"]`);
+      assert.ok(iconButton, "botão " + action + " deve existir");
+      assert.equal(iconButton.classList.contains("dcall-btn--icon"), true, "botão " + action + " deve ter alvo de ícone");
+      assert.ok(iconButton.querySelector("svg"), "botão " + action + " deve ter SVG inline");
+      assert.equal(iconButton.textContent.trim(), "", "botão " + action + " não deve ter texto visível");
+      assert.ok(iconButton.getAttribute("aria-label"), "botão " + action + " precisa de aria-label");
+      assert.ok(iconButton.getAttribute("title"), "botão " + action + " precisa de title");
+    }
+    assert.equal(doc.querySelector('[data-dcall-action="mute"]').getAttribute("aria-pressed"), "false");
+    assert.equal(doc.querySelector('[data-dcall-action="camera"]').getAttribute("aria-pressed"), "true");
+    assert.equal(doc.querySelector('[data-dcall-action="toggle-video"]').getAttribute("aria-pressed"), "true");
+    assert.equal(doc.querySelector('[data-dcall-action="camera"]').getAttribute("data-dcall-icon"), "cameraOn");
+    assert.ok(doc.querySelector('.dcall-notice-close svg'), "fechar aviso também é botão-ícone");
+
     instance.handleRemoteStream("h", fakeRemoteStream);
     assert.equal(videos.classList.contains("dcall-videos--pip"), true, "1 remoto + local deve ativar modo PiP");
+    assert.equal(videos.classList.contains("dcall-videos--solo"), false);
     assert.equal(hudReports.some((r) => r.active === true && r.hasVideo === true), true);
 
     // Entrar no Mini-HUD move a surface de volta para #dcallLayer e ativa body.dcall-mini-hud
@@ -314,6 +337,14 @@ test("UI dock PiP e Mini-HUD: acopla no chat sem cobrir composer, ativa PiP e al
     doc.querySelector('[data-dcall-action="mute"]').click();
     assert.equal(muteCalls, 1, "mute deve disparar apenas 1 vez dentro do Mini-HUD");
     assert.equal(snapshot.microphoneMuted, true);
+    const mutedMiniBtn = doc.querySelector('[data-dcall-action="mute"]');
+    assert.equal(mutedMiniBtn.getAttribute("aria-pressed"), "true");
+    assert.equal(mutedMiniBtn.getAttribute("aria-label"), "Reativar microfone");
+    assert.equal(mutedMiniBtn.getAttribute("title"), "Reativar microfone");
+    assert.equal(mutedMiniBtn.getAttribute("data-dcall-icon"), "micOff");
+    assert.equal(doc.querySelector('[data-dcall-action="restore-window"]').getAttribute("aria-label"), "Voltar ao chat");
+    assert.equal(doc.querySelector('[data-dcall-action="restore-window"]').getAttribute("data-dcall-icon"), "restoreWindow");
+    assert.equal(doc.querySelector('[data-dcall-action="end"]').getAttribute("aria-label"), "Sair da chamada");
 
     // Recolher/restaurar volta para #scCallDock
     doc.querySelector('[data-dcall-action="restore-window"]').click();
@@ -321,6 +352,20 @@ test("UI dock PiP e Mini-HUD: acopla no chat sem cobrir composer, ativa PiP e al
     assert.equal(hudExitCalls, 1);
     assert.equal(doc.body.classList.contains("dcall-mini-hud"), false);
     assert.equal(surface.parentNode, dock);
+    assert.equal(doc.querySelector('[data-dcall-action="end"]').getAttribute("aria-label"), "Encerrar chamada");
+
+    // Câmera on/off e recolher/mostrar vídeo atualizam ícone, label, title e aria-pressed.
+    doc.querySelector('[data-dcall-action="camera"]').click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(snapshot.cameraEnabled, false);
+    assert.equal(doc.querySelector('[data-dcall-action="camera"]').getAttribute("aria-pressed"), "false");
+    assert.equal(doc.querySelector('[data-dcall-action="camera"]').getAttribute("aria-label"), "Ligar câmera");
+    assert.equal(doc.querySelector('[data-dcall-action="camera"]').getAttribute("data-dcall-icon"), "cameraOff");
+    doc.querySelector('[data-dcall-action="toggle-video"]').click();
+    assert.equal(doc.querySelector('[data-dcall-action="toggle-video"]').getAttribute("aria-pressed"), "false");
+    assert.equal(doc.querySelector('[data-dcall-action="toggle-video"]').getAttribute("aria-label"), "Mostrar vídeo");
+    assert.equal(doc.querySelector('[data-dcall-action="toggle-video"]').getAttribute("data-dcall-icon"), "eyeOn");
+    assert.equal(videos.hidden, true);
 
     // Evento externo supportcall:hud-mode também alterna o modo corretamente.
     assert.equal(typeof hudEventCb, "function");
@@ -330,6 +375,84 @@ test("UI dock PiP e Mini-HUD: acopla no chat sem cobrir composer, ativa PiP e al
     instance.dispose();
     assert.equal(doc.getElementById("dcallSurface"), null, "dispose deve remover surface mesmo se movida");
     assert.equal(doc.body.classList.contains("dcall-mini-hud"), false);
+  } finally {
+    if (instance) instance.dispose();
+    dom.window.close();
+    globalThis.window = previous.window; globalThis.document = previous.document;
+    globalThis.DiscoverySupportCallAgent = previous.agent; globalThis.DiscoverySupportCallMedia = previous.media;
+  }
+});
+
+test("UI dock câmeras: local sozinha é solo compacto, 1 remoto+local PiP, 2+ remotos grid e câmera off sem placeholder", { skip: JSDOM ? false : "jsdom não instalado no workspace" }, async () => {
+  const dom = new JSDOM('<!doctype html><html><body><main id="supportChatView"><div id="scCallDock" hidden></div></main></body></html>', { url: "http://localhost/" });
+  const previous = { window: globalThis.window, document: globalThis.document, agent: globalThis.DiscoverySupportCallAgent, media: globalThis.DiscoverySupportCallMedia };
+  globalThis.window = dom.window; globalThis.document = dom.window.document;
+  globalThis.DiscoverySupportCallAgent = { create() { throw new Error("override"); } };
+  globalThis.DiscoverySupportCallMedia = { create() { throw new Error("override"); } };
+  const listeners = [];
+  const call = { id: "call-1", status: "Active", participants: [{ id: "h", role: "Host", status: "Active", displayName: "Pedro" }, { id: "g", role: "Guest", status: "Active", displayName: "Ana" }] };
+  let snapshot = { phase: "active", call, capabilities: { callAvailable: true, callUnavailableReason: "available" }, joined: true, me: { participantId: "e", generation: 1 }, peers: [{ connectionState: "connected" }], microphoneMuted: false, cameraEnabled: true, error: null };
+  const localTrack = { kind: "video", readyState: "live" };
+  const localStream = { getVideoTracks: () => [localTrack] };
+  let startCalls = 0;
+  const controller = {
+    media: { getLocalStream: () => localStream },
+    snapshot: () => snapshot,
+    subscribe(fn) { listeners.push(fn); return () => {}; },
+    async start() { return snapshot; },
+    async startCall() { startCalls += 1; return snapshot; },
+    async dispose() {},
+  };
+  const bridge = { SupportCallCurrent: async () => snapshot, SupportCallSetActive: async () => {} };
+  let instance = null;
+  try {
+    instance = ui.init({ controller, bridge, eventSource: { on: () => () => {} } });
+    await instance.ready;
+    const doc = dom.window.document;
+    const videos = doc.getElementById("dcallVideos");
+    assert.equal(videos.hidden, false);
+    assert.equal(videos.classList.contains("dcall-videos--solo"), true, "local sozinho usa layout solo compacto");
+    assert.equal(videos.classList.contains("dcall-videos--pip"), false);
+    assert.equal(videos.classList.contains("dcall-videos--grid"), false);
+    assert.equal(videos.getAttribute("data-visible-count"), "1");
+    assert.ok(videos.querySelector('[data-dcall-self="true"]'), "preview local existe");
+    assert.ok(videos.querySelector(".dcall-video-tile--self").classList.contains("dcall-video-tile"));
+
+    const remote1 = { getVideoTracks: () => [{ kind: "video", readyState: "live", muted: false, onmute: null, onunmute: null, onended: null }] };
+    const remote2 = { getVideoTracks: () => [{ kind: "video", readyState: "live", muted: false, onmute: null, onunmute: null, onended: null }] };
+    instance.handleRemoteStream("h", remote1);
+    assert.equal(videos.classList.contains("dcall-videos--pip"), true, "1 remoto + local é PiP");
+    assert.equal(videos.classList.contains("dcall-videos--solo"), false);
+    instance.handleRemoteStream("g", remote2);
+    assert.equal(videos.classList.contains("dcall-videos--grid"), true, "2+ remotos usa grid");
+    assert.equal(videos.classList.contains("dcall-videos--pip"), false);
+    assert.equal(videos.classList.contains("dcall-videos--solo"), false);
+    assert.equal(videos.getAttribute("data-visible-count"), "3");
+
+    instance.handleRemoteStream("h", null);
+    instance.handleRemoteStream("g", null);
+    assert.equal(videos.classList.contains("dcall-videos--solo"), true);
+    // Câmera off: nenhuma tile/placeholder visível; só o vídeo local some e a câmera não preenche espaço.
+    snapshot = { ...snapshot, cameraEnabled: false };
+    listeners.forEach((fn) => fn(snapshot));
+    assert.equal(videos.hidden, true, "sem câmeras nenhum wrapper de vídeo aparece");
+    assert.equal(videos.querySelectorAll(".dcall-video-tile:not([hidden])").length, 0, "sem placeholder quando câmera off");
+    assert.equal(videos.classList.contains("dcall-videos--solo"), false);
+    assert.equal(doc.querySelector('[data-dcall-self="true"]').hidden, true);
+    instance.handleRemoteStream("h", remote1);
+    instance.handleRemoteStream("g", remote2);
+    assert.equal(videos.classList.contains("dcall-videos--grid"), true, "câmera local off não impede grid dos remotos");
+
+    // API global usada pelo app-support-chat: subscribe recebe snapshot e startNewCall usa o controller.
+    let received = null;
+    const unsub = ui.subscribe((next) => { received = next; });
+    listeners.forEach((fn) => fn(snapshot));
+    assert.equal(received, snapshot);
+    assert.deepEqual(ui.getSnapshot().capabilities, snapshot.capabilities);
+    assert.equal(ui.startCall, ui.startNewCall);
+    await ui.startNewCall();
+    assert.equal(startCalls, 1);
+    unsub();
   } finally {
     if (instance) instance.dispose();
     dom.window.close();

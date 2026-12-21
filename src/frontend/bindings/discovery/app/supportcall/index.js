@@ -4,6 +4,7 @@
 
 export {
     Call,
+    Capabilities,
     IceServer,
     Join,
     Lease,

@@ -156,6 +156,7 @@ function makeBridge(events) {
     async SupportCallCurrent() { bridge.log.push("Current"); bridge.eventInstallCountAtCurrent = events.count("supportcall:state"); return bridge.current; },
     async SupportCallAccept(id) { bridge.log.push("Accept"); if (bridge.fail.accept) throw bridge.fail.accept; return callFixture("Active", 3); },
     async SupportCallDecline(id) { bridge.log.push("Decline"); return callFixture("Declined"); },
+    async SupportCallStart() { bridge.log.push("Start"); if (bridge.fail.start) throw bridge.fail.start; return bridge.startResult || callFixture("Active", 3); },
     async SupportCallJoin(id) { bridge.log.push("Join"); if (bridge.fail.join) throw bridge.fail.join; return bridge.join || joinFixture(1); },
     async SupportCallEnd(id) { bridge.log.push("End"); if (bridge.fail.end) throw bridge.fail.end; return callFixture("Ended"); },
     async SupportCallLeave(id) { bridge.log.push("Leave"); return callFixture("Ended"); },
@@ -659,5 +660,87 @@ test("cameraEnabled fica false enquanto camera.state está em requesting", async
   resolveCam(new FakeStream([new FakeTrack("video")]));
   await pending;
   assert.equal(h.controller.snapshot().cameraEnabled, true);
+  await h.controller.dispose();
+});
+
+function capabilityFixture(extra = {}) {
+  return Object.assign({
+    webRtcEnabled: true, callsEnabled: true, emergencyDisabled: false,
+    callAvailable: true, callUnavailableReason: "available", webRtcSource: "Global", callsSource: "Global"
+  }, extra);
+}
+
+test("capabilities são propagadas sem chamada e o startCall pede microfone antes do POST /start e faz Join", async () => {
+  const h = makeHarness();
+  h.bridge.current = stateFixture({ call: null, callVersion: 0, capabilities: capabilityFixture() });
+  await h.controller.start();
+  assert.equal(h.controller.snapshot().phase, "idle");
+  assert.equal(h.controller.snapshot().call, null);
+  assert.deepEqual(h.controller.snapshot().capabilities, capabilityFixture());
+
+  // Estado sem chamada (e sem mudança de fase) ainda atualiza capabilities e emite.
+  const seen = [];
+  const off = h.controller.subscribe((snapshot) => seen.push(snapshot.capabilities && snapshot.capabilities.callAvailable));
+  h.events.emit("supportcall:state", stateFixture({ call: null, callVersion: 0, capabilities: capabilityFixture({ callAvailable: false, callUnavailableReason: "calls_disabled" }) }));
+  await waitFor(() => h.controller.snapshot().capabilities && h.controller.snapshot().capabilities.callAvailable === false, "capabilities no snapshot sem chamada");
+  assert.equal(seen.at(-1), false, "mudança de capabilities precisa emitir para a UI");
+  await assert.rejects(h.controller.startCall(), (err) => err.code === "call_unavailable" && /desativadas/.test(err.message));
+  assert.equal(h.bridge.log.includes("Start"), false, "capability negada não pode chamar o backend");
+  off();
+
+  h.events.emit("supportcall:state", stateFixture({ call: null, callVersion: 0, capabilities: capabilityFixture() }));
+  await waitFor(() => h.controller.snapshot().capabilities && h.controller.snapshot().capabilities.callAvailable === true, "capabilities reabilitadas");
+  const pending = h.controller.startCall();
+  assert.equal(h.controller.snapshot().phase, "joining");
+  let idleResolved = false;
+  const idle = h.controller.whenIdle().then(() => { idleResolved = true; });
+  await assert.rejects(h.controller.startCall(), (err) => err.code === "busy", "startCall concorrente precisa respeitar a operation");
+  const result = await pending;
+  await idle;
+  assert.equal(idleResolved, true, "whenIdle deve resolver ao fim da operação start");
+  assert.equal(result.phase, "active");
+  assert.equal(result.joined, true);
+  assert.equal(result.call.status, "Active");
+  assert.equal(h.bridge.log.filter((x) => x === "Start").length, 1);
+  assert.equal(h.bridge.log.filter((x) => x === "Join").length, 1);
+  assert.ok(h.bridge.log.indexOf("gum:audio") < h.bridge.log.indexOf("Start"), "media.start(audio) antes do POST /start");
+  assert.ok(h.bridge.log.indexOf("Start") < h.bridge.log.indexOf("Join"), "SupportCallStart antes de SupportCallJoin");
+  assert.equal(result.me.role, "EndUser");
+  await h.controller.dispose();
+});
+
+test("startCall trata falha do Join: libera mídia, mantém a chamada ativa para retry e sai da operation", async () => {
+  const h = makeHarness();
+  h.bridge.current = stateFixture({ call: null, callVersion: 0, capabilities: capabilityFixture() });
+  await h.controller.start();
+  const boom = new Error("join falhou"); boom.code = "network_error";
+  h.bridge.startResult = callFixture("Active", 3);
+  h.bridge.fail.join = boom;
+  await assert.rejects(h.controller.startCall(), (err) => err.code === "network_error");
+  const snap = h.controller.snapshot();
+  assert.equal(snap.phase, "available", "chamada criada continua ativa aguardando retry de Join");
+  assert.equal(snap.joined, false);
+  assert.equal(snap.call.id, CALL_ID);
+  assert.equal(snap.error.code, "network_error");
+  assert.equal(h.media.snapshot().state, "idle", "mídia deve ser liberada quando o Join falha");
+  assert.equal(h.bridge.log.filter((x) => x === "Start").length, 1);
+  assert.equal(h.bridge.log.filter((x) => x === "Join").length, 1);
+  // A operation foi finalizada no erro: outro startCall não fica preso em busy;
+  // ainda há chamada ativa, então a guarda correta é call_in_progress.
+  await assert.rejects(h.controller.startCall(), (err) => err.code === "call_in_progress");
+  await h.controller.dispose();
+});
+
+test("startCall não chama /start quando o microfone é recusado", async () => {
+  const h = makeHarness();
+  h.bridge.current = stateFixture({ call: null, callVersion: 0, capabilities: capabilityFixture() });
+  await h.controller.start();
+  h.media._mediaDevices.getUserMedia = async () => { const err = new Error("negado"); err.name = "NotAllowedError"; throw err; };
+  await assert.rejects(h.controller.startCall());
+  const snap = h.controller.snapshot();
+  assert.equal(snap.phase, "idle");
+  assert.equal(snap.call, null);
+  assert.equal(h.bridge.log.includes("Start"), false);
+  assert.equal(snap.error.code, "permission_denied");
   await h.controller.dispose();
 });

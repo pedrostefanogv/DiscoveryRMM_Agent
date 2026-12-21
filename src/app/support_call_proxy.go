@@ -42,12 +42,16 @@ type supportCallProxyTarget struct {
 // chamadas. Nada de URL arbitrária, query, path traversal ou método novo:
 //
 //	GET  /current
+//	POST /start
 //	POST /<callId>/accept|decline|join|heartbeat|leave|end
 //
 // O callId precisa ser um UUID não-nulo. A saída é o caminho canônico seguro.
 func supportCallProxyTargetFor(httpMethod, requestPath string) (supportCallProxyTarget, bool) {
 	if httpMethod == http.MethodGet && requestPath == "/current" {
 		return supportCallProxyTarget{Method: http.MethodGet, Path: "/current"}, true
+	}
+	if httpMethod == http.MethodPost && requestPath == "/start" {
+		return supportCallProxyTarget{Method: http.MethodPost, Path: "/start"}, true
 	}
 	if httpMethod != http.MethodPost || !strings.HasPrefix(requestPath, "/") {
 		return supportCallProxyTarget{}, false

@@ -125,6 +125,7 @@
     els.send = byId("scSendBtn");
     els.attach = byId("scAttachBtn");
     els.shot = byId("scShotBtn");
+    els.call = byId("scCallBtn");
     els.fileInput = byId("scFileInput");
     els.end = byId("scEndBtn");
     // Composer: na aba embutida é o wrapper #scComposer; na janela dedicada
@@ -252,6 +253,46 @@
       (state.status === "none" && state.messages.length > 0);
   }
 
+  function supportCallUiApi() {
+    return window.DiscoverySupportCallUi && typeof window.DiscoverySupportCallUi.startNewCall === "function"
+      ? window.DiscoverySupportCallUi : null;
+  }
+
+  // Botão Ligar do compositor: só existe com conversa ACTIVE; só habilita com
+  // capabilities.callAvailable===true e sem chamada em andamento. O snapshot
+  // vem da UI de chamadas (support-call-ui) e é atualizado por subscribe(),
+  // inclusive quando Current muda capabilities sem existir chamada. A regra
+  // (hidden/disabled/title) fica em callButtonState, testável sem DOM.
+  function renderCallButton() {
+    if (!els.call) return;
+    var active = state.status === "active" && !isConversationOver();
+    var callUi = supportCallUiApi();
+    var snapshot = callUi && typeof callUi.getSnapshot === "function" ? callUi.getSnapshot() : null;
+    var view = callUi && typeof callUi.callButtonState === "function"
+      ? callUi.callButtonState(active, snapshot)
+      : { hidden: !active, disabled: true, label: "Iniciar chamada com o suporte",
+          title: active ? "As chamadas não estão disponíveis neste momento." : "Iniciar chamada com o suporte" };
+    els.call.hidden = !!view.hidden;
+    els.call.disabled = !!view.disabled;
+    els.call.setAttribute("aria-label", view.label);
+    els.call.title = view.title;
+    els.call.setAttribute("aria-disabled", view.disabled ? "true" : "false");
+  }
+
+  function startCallFromComposer() {
+    if (!els.call || els.call.disabled) return;
+    var callUi = supportCallUiApi();
+    if (!callUi) {
+      showBanner("As chamadas não estão disponíveis neste momento.");
+      return;
+    }
+    els.call.disabled = true;
+    Promise.resolve(callUi.startNewCall()).catch(function (err) {
+      var message = err && err.message ? err.message : String(err || "");
+      if (message) showBanner(message);
+    }).then(function () { renderCallButton(); });
+  }
+
   function render() {
     // Conversa terminada vem ANTES do aviso de conexão: o fim é o que está
     // acontecendo, e reconectar não muda mais nada.
@@ -366,6 +407,7 @@
     if (els.input) els.input.disabled = over;
     if (els.attach) els.attach.disabled = !canSend;
     if (els.shot) els.shot.disabled = !canSend || state.capturePending;
+    renderCallButton();
     if (els.end) {
       // Encerrar é o ÚNICO caminho de fechamento, por isso o botão fica sempre
       // acionável — inclusive depois de a conversa já ter terminado (pelo
@@ -2088,6 +2130,7 @@
 
     on(els.commentsToggle, "click", toggleComments);
     on(els.shot, "click", requestScreenshot);
+    on(els.call, "click", startCallFromComposer);
     on(els.attach, "click", function () { if (els.fileInput) els.fileInput.click(); });
     on(els.fileInput, "change", function () {
       attachFiles(els.fileInput.files);
@@ -2569,6 +2612,9 @@
     cacheElements();
     wireEvents();
     wireRealtime();
+    if (window.DiscoverySupportCallUi && typeof window.DiscoverySupportCallUi.subscribe === "function") {
+      window.DiscoverySupportCallUi.subscribe(function () { renderCallButton(); });
+    }
 
     // A janela não tem botão de fechar: o caminho normal de saída é o botão
     // "Encerrar". Um fechamento do SISTEMA (Alt+F4) continua sendo interceptado

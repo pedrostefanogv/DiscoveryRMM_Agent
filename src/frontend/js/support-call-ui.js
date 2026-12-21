@@ -144,23 +144,87 @@
     '      </div>',
     '      <div class="dcall-bar-actions">',
     '        <button type="button" class="dcall-btn dcall-btn--primary" data-dcall-action="join" hidden>Entrar na chamada</button>',
-    '        <button type="button" class="dcall-btn" data-dcall-action="toggle-video" aria-pressed="true" hidden>Recolher vídeo</button>',
-    '        <button type="button" class="dcall-btn" data-dcall-action="mute" aria-pressed="false">Silenciar mic</button>',
-    '        <button type="button" class="dcall-btn" data-dcall-action="camera" aria-pressed="false">Câmera</button>',
-    '        <button type="button" class="dcall-btn" data-dcall-action="mini-hud" title="Minimizar chamada para um HUD flutuante próximo ao relógio" aria-label="Minimizar para Mini-HUD" hidden>Mini-HUD</button>',
-    '        <button type="button" class="dcall-btn" data-dcall-action="restore-window" title="Voltar para a janela do chat" aria-label="Voltar ao chat" hidden>Voltar</button>',
-    '        <button type="button" class="dcall-btn dcall-btn--danger" data-dcall-action="end" hidden>Encerrar</button>',
+    '        <button type="button" class="dcall-btn dcall-btn--icon" data-dcall-action="toggle-video" aria-label="Recolher vídeo" title="Recolher vídeo" aria-pressed="true" hidden></button>',
+    '        <button type="button" class="dcall-btn dcall-btn--icon" data-dcall-action="mute" aria-label="Silenciar microfone" title="Silenciar microfone" aria-pressed="false"></button>',
+    '        <button type="button" class="dcall-btn dcall-btn--icon" data-dcall-action="camera" aria-label="Ligar câmera" title="Ligar câmera" aria-pressed="false"></button>',
+    '        <button type="button" class="dcall-btn dcall-btn--icon" data-dcall-action="mini-hud" aria-label="Minimizar para Mini-HUD" title="Minimizar chamada para um HUD flutuante próximo ao relógio" hidden></button>',
+    '        <button type="button" class="dcall-btn dcall-btn--icon" data-dcall-action="restore-window" aria-label="Voltar ao chat" title="Voltar para a janela do chat" hidden></button>',
+    '        <button type="button" class="dcall-btn dcall-btn--icon dcall-btn--danger" data-dcall-action="end" aria-label="Encerrar chamada" title="Encerrar chamada" hidden></button>',
     '      </div>',
     '    </section>',
     '  </div>',
     '  <div class="dcall-notice" id="dcallNotice" role="alert" hidden>',
     '    <span class="dcall-notice-text" id="dcallNoticeText"></span>',
     '    <div class="dcall-notice-actions" id="dcallNoticeActions" hidden></div>',
-    '    <button type="button" class="dcall-notice-close" data-dcall-action="dismiss-notice" aria-label="Fechar aviso">&times;</button>',
+    '    <button type="button" class="dcall-notice-close" data-dcall-action="dismiss-notice" aria-label="Fechar aviso" title="Fechar aviso"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="m6 6 12 12M18 6 6 18"/></svg></button>',
     '  </div>',
     '  <div class="dcall-audio" id="dcallAudio" aria-hidden="true"></div>',
     '</div>'
   ].join("\n");
+
+  // Ícones inline (stroke currentColor): os botões de ação da barra e do Mini-HUD
+  // são icon-only, com aria-label/title dinâmicos e aria-pressed onde aplicável.
+  var ICON_OPEN = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">';
+  var ICONS = {
+    micOn: ICON_OPEN + '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>' + '</svg>',
+    micOff: ICON_OPEN + '<path d="M9 9v2a3 3 0 0 0 4.6 2.5"/><path d="M15 11.5V6a3 3 0 0 0-5.6-1.5"/><path d="M5.5 11a6.5 6.5 0 0 0 10.1 5.3"/><path d="M18.5 12a6.4 6.4 0 0 1-.4 2.1"/><path d="M12 17.5V21M8.5 21h7"/><path d="m4 4 16 16"/>' + '</svg>',
+    cameraOn: ICON_OPEN + '<rect x="3" y="6.5" width="12" height="11" rx="2"/><path d="m15 10 6-3v10l-6-3z"/>' + '</svg>',
+    cameraOff: ICON_OPEN + '<path d="M15 11.5V8.5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-3l6 3V7l-6 3"/><path d="m4 4 16 16"/>' + '</svg>',
+    eyeOn: ICON_OPEN + '<path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/>' + '</svg>',
+    eyeOff: ICON_OPEN + '<path d="M3 3l18 18"/><path d="M10.6 6.2c.45-.1.92-.2 1.4-.2 6 0 9.5 6 9.5 6a17 17 0 0 1-3.1 3.9"/><path d="M6.7 7.5A16.5 16.5 0 0 0 2.5 12s3.5 6 9.5 6c1.3 0 2.5-.3 3.6-.7"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>' + '</svg>',
+    miniHud: ICON_OPEN + '<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12.5" y="11.5" width="6" height="4.5" rx="1"/>' + '</svg>',
+    restoreWindow: ICON_OPEN + '<path d="M9 4H4v5M15 20h5v-5M20 9V4h-5M4 15v5h5"/>' + '</svg>',
+    phone: ICON_OPEN + '<path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.4 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2Z"/>' + '</svg>',
+    endCall: ICON_OPEN + '<path transform="rotate(135 12 12)" d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.4 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2Z"/>' + '</svg>',
+    close: ICON_OPEN + '<path d="m6 6 12 12M18 6 6 18"/>' + '</svg>'
+  };
+
+  // Listeners externos (app-support-chat): recebem TODO snapshot do controller,
+  // inclusive mudanças de capabilities sem chamada, para habilitar/desabilitar o Ligar.
+  var snapshotListeners = [];
+  function notifySnapshotListeners(snapshot) {
+    for (var i = 0; i < snapshotListeners.length; i++) {
+      try { snapshotListeners[i](snapshot); } catch (_) {}
+    }
+  }
+  function subscribeSnapshots(listener) {
+    if (typeof listener !== "function") return function () {};
+    snapshotListeners.push(listener);
+    return function () {
+      var idx = snapshotListeners.indexOf(listener);
+      if (idx >= 0) snapshotListeners.splice(idx, 1);
+    };
+  }
+  function currentSnapshot() {
+    var inst = globalObject.__discoverySupportCallUi;
+    if (!inst || !inst.controller || typeof inst.controller.snapshot !== "function") return null;
+    try { return inst.controller.snapshot(); } catch (_) { return null; }
+  }
+
+  function describeCallUnavailable(reason) {
+    if (reason === "webrtc_disabled") return "O WebRTC está desligado neste escopo. O chat de texto continua funcionando.";
+    if (reason === "calls_disabled") return "As chamadas estão desativadas neste escopo. O chat de texto continua funcionando.";
+    if (reason === "emergency_disabled") return "As chamadas foram suspensas temporariamente.";
+    return "As chamadas não estão disponíveis neste momento.";
+  }
+
+  // Fonte única do estado do botão Ligar do compositor (app-support-chat):
+  // escondido fora de conversa Active; habilitado SÓ com capability.callAvailable
+  // true e sem chamada/operação em andamento. Devolve também a dica (title).
+  function callButtonState(chatActive, snapshot) {
+    var label = "Iniciar chamada com o suporte";
+    if (!chatActive) return { hidden: true, disabled: true, label: label, title: label };
+    if (!snapshot || typeof snapshot !== "object") {
+      return { hidden: false, disabled: true, label: label, title: "Verificando se as chamadas estão disponíveis…" };
+    }
+    var inProgress = !!(snapshot.call || snapshot.joined || (snapshot.phase && snapshot.phase !== "idle"));
+    var caps = snapshot.capabilities;
+    var available = !!(caps && caps.callAvailable === true);
+    var title = label;
+    if (inProgress) title = "Já existe uma chamada em andamento nesta conversa.";
+    else if (!available) title = describeCallUnavailable(caps && caps.callUnavailableReason);
+    return { hidden: false, disabled: !(available && !inProgress), label: label, title: title };
+  }
 
   function initSupportCallUi(overrides) {
     overrides = overrides || {};
@@ -379,10 +443,12 @@
       videos.hidden = !showVideos;
       videos.classList.toggle("dcall-videos--pip", remoteVisibleCount === 1 && hasLocalVisible);
       videos.classList.toggle("dcall-videos--grid", remoteVisibleCount >= 2);
+      videos.classList.toggle("dcall-videos--grid-many", totalVisible >= 5);
+      videos.classList.toggle("dcall-videos--solo", totalVisible === 1 && !(remoteVisibleCount === 1 && hasLocalVisible));
+      videos.setAttribute("data-visible-count", String(totalVisible));
       if (btnToggleVideo) {
         btnToggleVideo.hidden = !anyVisible || miniHudMode || !lastSnapshot || !lastSnapshot.joined;
-        btnToggleVideo.setAttribute("aria-pressed", videoCollapsed ? "false" : "true");
-        btnToggleVideo.textContent = videoCollapsed ? "Mostrar vídeo" : "Recolher vídeo";
+        setIconButton(btnToggleVideo, videoCollapsed ? "eyeOn" : "eyeOff", videoCollapsed ? "Mostrar vídeo" : "Recolher vídeo", !videoCollapsed);
       }
       if (lastSnapshot) {
         reportHudState(!!lastSnapshot.joined, anyVisible);
@@ -517,11 +583,27 @@
       }
     }
 
+    function setButtonIcon(button, iconName) {
+      if (!button) return;
+      if (button.getAttribute("data-dcall-icon") === iconName) return;
+      button.innerHTML = ICONS[iconName] || "";
+      button.setAttribute("data-dcall-icon", iconName || "");
+    }
+
+    function setIconButton(button, iconName, label, pressed) {
+      if (!button) return;
+      setButtonIcon(button, iconName);
+      button.setAttribute("aria-label", label);
+      button.setAttribute("title", label);
+      if (pressed === true || pressed === false) button.setAttribute("aria-pressed", pressed ? "true" : "false");
+    }
+
     function setBusy(value) { busy = value; layer.classList.toggle("dcall-busy", busy); renderState(lastSnapshot); }
 
     function renderState(snapshot) {
       if (!snapshot) return;
       lastSnapshot = snapshot;
+      notifySnapshotListeners(snapshot);
       var call = snapshot.call;
       var ringing = snapshot.phase === "ringing" && call && call.status === "Ringing";
       var joining = snapshot.phase === "joining";
@@ -567,18 +649,13 @@
         }
         btnEnd.hidden = !snapshot.joined;
         btnEnd.disabled = busy || !snapshot.joined;
-        btnMute.setAttribute("aria-pressed", snapshot.microphoneMuted ? "true" : "false");
-        btnMute.textContent = miniHudMode
-          ? (snapshot.microphoneMuted ? "Ativar" : "Mic")
-          : (snapshot.microphoneMuted ? "Reativar mic" : "Silenciar mic");
-        btnMute.setAttribute("aria-label", snapshot.microphoneMuted ? "Reativar microfone" : "Silenciar microfone");
-        btnCamera.setAttribute("aria-pressed", snapshot.cameraEnabled ? "true" : "false");
-        btnCamera.textContent = miniHudMode
-          ? (snapshot.cameraEnabled ? "Câm. off" : "Câm.")
-          : (snapshot.cameraEnabled ? "Desligar câmera" : "Câmera");
-        btnCamera.setAttribute("aria-label", snapshot.cameraEnabled ? "Desligar câmera" : "Ligar câmera");
-        btnEnd.textContent = miniHudMode ? "Sair" : "Encerrar";
-        btnEnd.setAttribute("aria-label", "Encerrar chamada");
+        setIconButton(btnMute, snapshot.microphoneMuted ? "micOff" : "micOn",
+          snapshot.microphoneMuted ? "Reativar microfone" : "Silenciar microfone", !!snapshot.microphoneMuted);
+        setIconButton(btnCamera, snapshot.cameraEnabled ? "cameraOn" : "cameraOff",
+          snapshot.cameraEnabled ? "Desligar câmera" : "Ligar câmera", !!snapshot.cameraEnabled);
+        setButtonIcon(btnMiniHud, "miniHud");
+        setButtonIcon(btnRestoreWin, "restoreWindow");
+        setIconButton(btnEnd, "endCall", miniHudMode ? "Sair da chamada" : "Encerrar chamada");
       } else {
         updateElapsedText();
       }
@@ -711,6 +788,7 @@
         controller.dispose();
         if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
         if (globalObject.__discoverySupportCallUi === instance) globalObject.__discoverySupportCallUi = null;
+        notifySnapshotListeners(null);
       }
     };
     globalObject.__discoverySupportCallUi = instance;
@@ -855,7 +933,23 @@
     return tracked;
   }
 
-  var api = { init: initSupportCallUi, wakeForIncomingCall: wakeForIncomingCall, formatElapsed: formatElapsed, supportName: supportName, connectionLabel: connectionLabel };
+
+  function startNewCall() {
+    return waitForSupportCallUi().then(function (instance) {
+      if (!instance || !instance.controller || typeof instance.controller.startCall !== "function") {
+        var err = new Error("As chamadas não estão disponíveis neste momento.");
+        err.code = "call_unavailable";
+        throw err;
+      }
+      return Promise.resolve(instance.controller.startCall()).then(function (snapshot) {
+        try { instance.render(); } catch (_) {}
+        return snapshot;
+      });
+    });
+  }
+
+  var api = { init: initSupportCallUi, wakeForIncomingCall: wakeForIncomingCall, formatElapsed: formatElapsed, supportName: supportName, connectionLabel: connectionLabel,
+    startNewCall: startNewCall, startCall: startNewCall, subscribe: subscribeSnapshots, getSnapshot: currentSnapshot, callButtonState: callButtonState };
   if (typeof module === "object" && module.exports) module.exports = api;
   if (typeof window !== "undefined" && typeof document !== "undefined") {
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { scheduleAutoInit(0, 0); }, { once: true });
