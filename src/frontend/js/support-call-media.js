@@ -70,6 +70,16 @@
     };
   }
 
+  function isTransientCameraFailure(err) {
+    if (!err) return false;
+    var name = err.name ? String(err.name) : "";
+    var message = err.message ? String(err.message).toLowerCase() : "";
+    if (name === "NotReadableError" || name === "TrackStartError" || name === "AbortError") return true;
+    return message.indexOf("failed to allocate videosource") >= 0 ||
+      message.indexOf("failed to allocate video source") >= 0 ||
+      message.indexOf("could not start video source") >= 0;
+  }
+
   function normalizedBrowserError(err, kind) {
     var browserName = (err && err.name) ? String(err.name) : "Error";
     var byName = {
@@ -88,6 +98,17 @@
     var known = byName[browserName];
     var code = known ? known[0] : (typeof err.code === "string" && err.code ? err.code : ERROR_CODES.UNKNOWN);
     var message = known ? known[1] : ((err && err.message) || "Falha ao acessar o dispositivo de mídia.");
+    var lowerMessage = String((err && err.message) || "").toLowerCase();
+    if (lowerMessage.indexOf("failed to allocate videosource") >= 0 ||
+        lowerMessage.indexOf("failed to allocate video source") >= 0 ||
+        lowerMessage.indexOf("could not start video source") >= 0) {
+      code = ERROR_CODES.DEVICE_BUSY;
+    }
+    if (code === ERROR_CODES.DEVICE_BUSY) {
+      message = kind === "video"
+        ? "Não foi possível iniciar a câmera. Ela pode estar em uso por outro aplicativo — feche-o e tente novamente."
+        : "Não foi possível iniciar o microfone. Ele pode estar em uso por outro aplicativo — feche-o e tente novamente.";
+    }
     return makeError(code, browserName, message, kind, err);
   }
 
@@ -157,6 +178,8 @@
    * @param {function} [options.MediaStream] Construtor injetável em testes.
    * @param {object} [options.audioConstraints] Extras para o microfone.
    * @param {object} [options.videoConstraints] Extras para a câmera.
+   * @param {number[]} [options.cameraRetryDelays] Backoff das 2 retentativas de câmera (padrão [250, 700] ms).
+   * @param {function} [options.sleep] Injetável em testes; recebe os ms do backoff.
    */
   function SupportCallMedia(options) {
     options = options || {};
@@ -167,6 +190,12 @@
 
     this._audioConstraints = shallowCopy(options.audioConstraints) || {};
     this._videoConstraints = shallowCopy(options.videoConstraints) || {};
+    this._cameraRetryDelays = Array.isArray(options.cameraRetryDelays)
+      ? options.cameraRetryDelays.slice()
+      : [250, 700];
+    this._sleep = typeof options.sleep === "function"
+      ? options.sleep
+      : function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); };
 
     this._desired = { audio: false, video: false };
     this._muted = false;
@@ -404,7 +433,7 @@
 
     var worker = (async function () {
       var startEpoch = self._epoch;
-      for (;;) {
+      acquisition: for (;;) {
         if (self._closed || self._epoch !== startEpoch) return;
         var wanted = self._desired[kind];
         var current = self._tracks[kind];
@@ -443,18 +472,38 @@
 
         var requestedDevice = wantedDevice;
         var stream;
-        try {
-          stream = await self._requestUserMedia(kind, requestedDevice);
-        } catch (err) {
-          if (self._closed || self._epoch !== startEpoch) return;
-          if (!self._desired[kind]) {
-            self._kindState[kind] = "off";
-            self._emit("change", { kind: kind });
-            return;
+        var retryIndex = 0;
+        var retryDelays = kind === "video" ? (self._cameraRetryDelays || []) : [];
+        for (;;) {
+          try {
+            stream = await self._requestUserMedia(kind, requestedDevice);
+            break;
+          } catch (err) {
+            if (self._closed || self._epoch !== startEpoch) return;
+            if (!self._desired[kind]) {
+              self._kindState[kind] = "off";
+              self._emit("change", { kind: kind });
+              return;
+            }
+            var captureError = err && err.code ? err : normalizedBrowserError(err, kind);
+            if (retryIndex < retryDelays.length && isTransientCameraFailure(err)) {
+              // Câmera ocupada/transitória (ex.: NotReadableError / Failed to
+              // allocate videosource): tenta de novo com backoff, ainda como
+              // "requesting" e sem mostrar o erro bruto. Desligar/stop cancela.
+              await self._sleep(retryDelays[retryIndex]);
+              retryIndex += 1;
+              if (self._closed || self._epoch !== startEpoch) return;
+              if (!self._desired[kind]) {
+                self._kindState[kind] = "off";
+                self._emit("change", { kind: kind });
+                return;
+              }
+              if ((self._device[kind] || "") !== requestedDevice) continue acquisition;
+              continue;
+            }
+            self._setKindError(kind, captureError);
+            throw captureError;
           }
-          var captureError = err && err.code ? err : normalizedBrowserError(err, kind);
-          self._setKindError(kind, captureError);
-          throw captureError;
         }
 
         if (self._closed || self._epoch !== startEpoch || !self._desired[kind]) {

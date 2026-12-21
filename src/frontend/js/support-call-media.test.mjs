@@ -53,7 +53,7 @@ function browserError(name) {
   return err;
 }
 
-function createHarness() {
+function createHarness(options) {
   const requests = [];
   const created = [];
   const mediaDevices = {
@@ -73,7 +73,7 @@ function createHarness() {
       ]);
     }
   };
-  const media = create({ mediaDevices, navigator: {}, MediaStream: FakeStream });
+  const media = create(Object.assign({ mediaDevices, navigator: {}, MediaStream: FakeStream }, options || {}));
   return { media, mediaDevices, requests, created };
 }
 
@@ -370,4 +370,86 @@ test("constraints incluem channelCount mono, cap max 640x360 no vídeo e content
   assert.equal(h.requests[1].video.width.max, 640);
   assert.equal(h.requests[1].video.height.max, 360);
   assert.equal(h.media.getVideoTrack().contentHint, "motion");
+});
+
+test("câmera: NotReadableError transitório faz 2 retries com backoff [250,700] e sucesso na 3ª tentativa", async () => {
+  const waits = [];
+  const h = createHarness({ sleep: (ms) => { waits.push(ms); return Promise.resolve(); } });
+  let failures = 2;
+  const original = h.mediaDevices.getUserMedia;
+  h.mediaDevices.getUserMedia = (constraints) => {
+    if (failures > 0) {
+      failures -= 1;
+      h.requests.push(constraints);
+      const err = new Error("Failed to allocate videosource");
+      err.name = "NotReadableError";
+      return Promise.reject(err);
+    }
+    return original(constraints);
+  };
+  const snap = await h.media.setCameraEnabled(true);
+  assert.deepEqual(waits, [250, 700], "deve esperar 250ms e 700ms entre as 3 tentativas");
+  assert.equal(h.requests.length, 3, "1 tentativa + 2 retries");
+  assert.ok(h.media.getVideoTrack());
+  assert.equal(snap.camera.state, "live");
+  assert.equal(snap.camera.error, null);
+});
+
+test("câmera: sucesso normal não aciona o backoff", async () => {
+  const waits = [];
+  const h = createHarness({ sleep: (ms) => { waits.push(ms); return Promise.resolve(); } });
+  const snap = await h.media.setCameraEnabled(true);
+  assert.deepEqual(waits, []);
+  assert.equal(h.requests.length, 1);
+  assert.equal(snap.camera.state, "live");
+});
+
+test("câmera: falha persistente (Failed to allocate videosource) vira device_busy com mensagem humana", async () => {
+  const waits = [];
+  const h = createHarness({ sleep: (ms) => { waits.push(ms); return Promise.resolve(); } });
+  let attempts = 0;
+  h.mediaDevices.getUserMedia = (constraints) => {
+    attempts += 1;
+    h.requests.push(constraints);
+    const err = new Error("Failed to allocate videosource");
+    err.name = "Error";
+    return Promise.reject(err);
+  };
+  await assert.rejects(h.media.setCameraEnabled(true), (err) => {
+    assert.equal(err.code, ERROR_CODES.DEVICE_BUSY);
+    assert.match(err.message, /câmera/i);
+    assert.match(err.message, /em uso por outro aplicativo/i);
+    assert.match(err.message, /tente novamente/i);
+    return true;
+  });
+  assert.deepEqual(waits, [250, 700]);
+  assert.equal(attempts, 3, "falha persistente deve tentar 3 vezes e então mostrar o erro");
+  const snap = h.media.snapshot();
+  assert.equal(snap.camera.state, "error");
+  assert.equal(snap.camera.error.code, ERROR_CODES.DEVICE_BUSY);
+  assert.match(snap.camera.error.message, /câmera/i);
+});
+
+test("câmera: desligar durante o backoff cancela o retry e não pede a câmera de novo", async () => {
+  const waits = [];
+  let releaseSleep = null;
+  const h = createHarness({ sleep: (ms) => { waits.push(ms); return new Promise((resolve) => { releaseSleep = resolve; }); } });
+  let attempts = 0;
+  h.mediaDevices.getUserMedia = () => {
+    attempts += 1;
+    const err = new Error("Failed to allocate videosource");
+    err.name = "NotReadableError";
+    return Promise.reject(err);
+  };
+  const enabling = h.media.setCameraEnabled(true);
+  await flush();
+  assert.equal(attempts, 1);
+  assert.equal(typeof releaseSleep, "function");
+  const disabling = h.media.setCameraEnabled(false);
+  releaseSleep();
+  await Promise.allSettled([enabling, disabling]);
+  assert.deepEqual(waits, [250]);
+  assert.equal(attempts, 1, "não pode pedir a câmera de novo depois que o usuário desligou");
+  assert.equal(h.media.getVideoTrack(), null);
+  assert.equal(h.media.snapshot().camera.state, "off");
 });

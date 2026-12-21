@@ -778,6 +778,46 @@ body.dcall-active #supportChatView .chat-panel.support-chat-panel {
   max-width: 320px;
   max-height: 220px;
 }
+/* No dock, 1 remoto + local são dois tiles lado a lado (não PiP absoluto).
+   O Mini-HUD continua usando as regras globais .dcall-videos--pip abaixo. */
+.dcall-surface--docked .dcall-videos--pip {
+  position: static;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  width: min(100%, 620px);
+  max-width: 620px;
+  max-height: 240px;
+  margin: 0 auto;
+  overflow: hidden;
+}
+.dcall-surface--docked .dcall-videos--pip .dcall-video-tile,
+.dcall-surface--docked .dcall-videos--pip .dcall-video-tile--self {
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  min-width: 0;
+  width: 100%;
+  max-width: none;
+  max-height: 220px;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-elevated);
+  z-index: auto;
+}
+.dcall-surface--docked .dcall-videos--pip .dcall-video,
+.dcall-surface--docked .dcall-videos--pip .dcall-video-tile--self .dcall-video {
+  width: 100%;
+  height: auto;
+  max-height: none;
+  object-fit: cover;
+}
+.dcall-surface--docked .dcall-videos--pip .dcall-video-tile--self .dcall-video-label {
+  display: block;
+}
 .dcall-surface--docked .dcall-videos--grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

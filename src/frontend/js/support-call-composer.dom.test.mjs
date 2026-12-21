@@ -79,3 +79,27 @@ test("CSS do dock limita altura/câmera local e mantém PiP/grid sem tocar no Mi
   assert.match(gridMany[1], /width:\s*min\(100%,\s*760px\)/);
   assert.match(gridMany[1], /overflow-y:\s*auto/);
 });
+
+test("CSS do dock: 1 remoto + local vira grid de 2 colunas sem PiP absoluto, preservando o Mini-HUD", () => {
+  const css = readFileSync(path.join(frontendDir, "support-chat.css"), "utf8");
+  const pair = css.match(/\.dcall-surface--docked \.dcall-videos--pip\s*\{([^}]*)\}/);
+  assert.ok(pair, "o override docked do par remoto+local precisa existir");
+  assert.match(pair[1], /display:\s*grid/);
+  assert.match(pair[1], /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(pair[1], /width:\s*min\(100%,\s*620px\)/);
+  assert.doesNotMatch(pair[1], /position:\s*absolute/);
+  const pairSelf = css.match(/\.dcall-surface--docked \.dcall-videos--pip \.dcall-video-tile--self\s*\{([^}]*)\}/);
+  assert.ok(pairSelf, "self no par do dock precisa de regra própria para anular o absolute global");
+  assert.match(pairSelf[1], /position:\s*relative/);
+  assert.match(pairSelf[1], /right:\s*auto/);
+  assert.match(pairSelf[1], /bottom:\s*auto/);
+  const pairSelVideo = css.match(/\.dcall-surface--docked \.dcall-videos--pip \.dcall-video-tile--self \.dcall-video\s*\{([^}]*)\}/);
+  assert.ok(pairSelVideo, "vídeo self no dock deve ter altura igual ao remoto");
+  assert.match(pairSelVideo[1], /max-height:\s*none/);
+  assert.match(pairSelVideo[1], /object-fit:\s*cover/);
+  assert.match(css, /\.dcall-surface--docked \.dcall-videos--pip \.dcall-video-tile--self \.dcall-video-label\s*\{[^}]*display:\s*block/);
+  // As regras globais de PiP (usadas pelo Mini-HUD) não podem ser alteradas.
+  assert.match(css, /\.dcall-videos--pip \.dcall-video-tile--self\s*\{[^}]*position:\s*absolute/);
+  assert.match(css, /\.dcall-videos--pip \.dcall-video-tile--self \.dcall-video-label\s*\{[^}]*display:\s*none/);
+  assert.match(css, /\.dcall-surface--mini-hud \.dcall-videos--pip\s*\{[^}]*height:\s*100%/);
+});

@@ -436,6 +436,13 @@ test("UI dock câmeras: local sozinha é solo compacto, 1 remoto+local PiP, 2+ r
     instance.handleRemoteStream("h", remote1);
     assert.equal(videos.classList.contains("dcall-videos--pip"), true, "1 remoto + local é PiP");
     assert.equal(videos.classList.contains("dcall-videos--solo"), false);
+    assert.equal(videos.getAttribute("data-visible-count"), "2");
+    const selfTile = videos.querySelector(".dcall-video-tile--self");
+    const remoteTile = videos.querySelector('[data-dcall-peer="h"]').closest(".dcall-video-tile");
+    assert.equal(selfTile.hidden, false, "self visível ao lado do remoto");
+    assert.equal(remoteTile.hidden, false);
+    assert.equal(selfTile.querySelector(".dcall-video-label").textContent, "Você", "self no dock mantém legenda");
+    assert.equal(remoteTile.querySelector(".dcall-video-label").textContent, "Pedro", "remoto no dock mantém legenda");
     instance.handleRemoteStream("g", remote2);
     assert.equal(videos.classList.contains("dcall-videos--grid"), true, "2+ remotos usa grid");
     assert.equal(videos.classList.contains("dcall-videos--pip"), false);
