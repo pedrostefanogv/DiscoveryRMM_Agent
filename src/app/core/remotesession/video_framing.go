@@ -37,8 +37,27 @@ type HvidPacket struct {
 // EncodeHvidPayload empacota um frame H.264/AV1 no envelope binário "HVID".
 func EncodeHvidPayload(codecID uint8, isKeyframe bool, isHardware bool, payload []byte) []byte {
 	out := make([]byte, HvidHeaderLen+len(payload))
-	binary.BigEndian.PutUint32(out[0:4], HvidMagic)
-	out[4] = codecID
+	writeHvidHeader(out, codecID, isKeyframe, isHardware)
+	copy(out[HvidHeaderLen:], payload)
+	return out
+}
+
+// EncodeFramedHvid empacota FrameHeader (12B) + HvidHeader (8B) + payload em
+// uma única alocação e uma única cópia do bitstream (otimização do hot path).
+func EncodeFramedHvid(seq, tsUnixMs uint32, width, height uint16, codecID uint8, isKeyframe, isHardware bool, payload []byte) []byte {
+	out := make([]byte, frameHeaderLen+HvidHeaderLen+len(payload))
+	binary.BigEndian.PutUint32(out[0:4], seq)
+	binary.BigEndian.PutUint32(out[4:8], tsUnixMs)
+	binary.BigEndian.PutUint16(out[8:10], width)
+	binary.BigEndian.PutUint16(out[10:12], height)
+	writeHvidHeader(out[frameHeaderLen:], codecID, isKeyframe, isHardware)
+	copy(out[frameHeaderLen+HvidHeaderLen:], payload)
+	return out
+}
+
+func writeHvidHeader(dst []byte, codecID uint8, isKeyframe, isHardware bool) {
+	binary.BigEndian.PutUint32(dst[0:4], HvidMagic)
+	dst[4] = codecID
 	var flags uint8
 	if isKeyframe {
 		flags |= HvidFlagKeyframe
@@ -46,9 +65,9 @@ func EncodeHvidPayload(codecID uint8, isKeyframe bool, isHardware bool, payload 
 	if isHardware {
 		flags |= HvidFlagHardware
 	}
-	out[5] = flags
-	copy(out[HvidHeaderLen:], payload)
-	return out
+	dst[5] = flags
+	dst[6] = 0
+	dst[7] = 0
 }
 
 // DecodeHvidPayload faz o parse de um envelope "HVID".

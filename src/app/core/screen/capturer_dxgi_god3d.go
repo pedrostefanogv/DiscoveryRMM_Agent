@@ -4,8 +4,8 @@ package screen
 
 import (
 	"fmt"
-	"image"
 	"runtime"
+	"sync"
 	"unsafe"
 
 	"github.com/kirides/go-d3d/d3d11"
@@ -94,10 +94,11 @@ import (
 // capturer não tem como saber QUAIS retângulos foram atualizados.
 
 type dxgiGoD3dCapturer struct {
+	mu           sync.Mutex
+	closed       bool
 	dup          *outputduplication.OutputDuplicator
 	device       *d3d11.ID3D11Device
 	deviceCtx    *d3d11.ID3D11DeviceContext
-	img          *image.RGBA
 	width        int
 	height       int
 	originX      int // origem do output no desktop virtual físico (pixels)
@@ -153,10 +154,36 @@ func NewDXGIGoD3dCapturer(monitorIndex int) (Capturer, error) {
 // D3D11Device retorna o ponteiro nativo (*ID3D11Device) para compartilhamento
 // zero-copy com encoders de vídeo por hardware (Media Foundation / NVENC / AMF / QSV).
 func (c *dxgiGoD3dCapturer) D3D11Device() uintptr {
-	if c == nil || c.device == nil {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.device == nil {
 		return 0
 	}
 	return uintptr(unsafe.Pointer(c.device))
+}
+
+// resolveGoD3dOrigin determina a origem (X, Y) do monitor no desktop virtual.
+// Prioriza monitorIndex quando válido e compatível com (width, height), evitando
+// colisão em setups multi-monitor com resoluções idênticas.
+func resolveGoD3dOrigin(mons []Monitor, monitorIndex, width, height int) (int, int) {
+	if monitorIndex >= 0 && monitorIndex < len(mons) {
+		m := mons[monitorIndex]
+		if m.Width == width && m.Height == height {
+			return m.X, m.Y
+		}
+	}
+	for _, m := range mons {
+		if m.Width == width && m.Height == height {
+			return m.X, m.Y
+		}
+	}
+	if monitorIndex >= 0 && monitorIndex < len(mons) {
+		return mons[monitorIndex].X, mons[monitorIndex].Y
+	}
+	return 0, 0
 }
 
 // NewDXGIGoD3dCapturerMode cria um capturador DXGI usando go-d3d.
@@ -215,21 +242,13 @@ func NewDXGIGoD3dCapturerMode(monitorIndex int, drawCursor bool) (Capturer, erro
 	}
 
 	// Origem do output no desktop virtual FÍSICO. O go-d3d não expõe o
-	// DesktopCoordinates do IDXGIOutput; identificamos o monitor pelo PAR
-	// (largura x altura) reportado pela duplicação — robusto à diferença de
-	// ordenação entre EnumOutputs (DXGI) e EnumDisplayMonitors (GDI). Sem
-	// match (ex.: rotacionado na troca), assume (0,0) — comportamento anterior.
+	// DesktopCoordinates do IDXGIOutput; usamos monitorIndex diretamente quando
+	// válido e compatível com (width, height) (evitando colisão entre monitores
+	// de mesma resolução), com fallback por match de dimensão.
 	originX, originY := 0, 0
 	if mons, merr := GetMonitors(); merr == nil {
-		for _, m := range mons {
-			if m.Width == width && m.Height == height {
-				originX, originY = m.X, m.Y
-				break
-			}
-		}
+		originX, originY = resolveGoD3dOrigin(mons, monitorIndex, width, height)
 	}
-
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
 
 	return &dxgiGoD3dCapturer{
 		dup:          dup,
@@ -237,7 +256,6 @@ func NewDXGIGoD3dCapturerMode(monitorIndex int, drawCursor bool) (Capturer, erro
 		deviceCtx:    deviceCtx,
 		originX:      originX,
 		originY:      originY,
-		img:          img,
 		width:        width,
 		height:       height,
 		monitorIndex: monitorIndex,
@@ -261,6 +279,12 @@ func NewDXGIGoD3dCapturerMode(monitorIndex int, drawCursor bool) (Capturer, erro
 // consumidor) — um delta parcial sobre staging indefinida quebraria o viewer
 // com faixas pretas. Ver o bloco "BUG CORRIGIDO AQUI" no topo do arquivo.
 func (c *dxgiGoD3dCapturer) AcquireNextFrame() (*Frame, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, fmt.Errorf("capturador fechado")
+	}
+
 	// Primeiro frame desta duplicação: o Snapshot() do go-d3d copiaria apenas os
 	// dirty rects para uma staging recém-criada (= lixo/preto no resto). Entrega
 	// o quadro inteiro por GDI e só passa a confiar no delta do DXGI a partir do
@@ -370,6 +394,8 @@ func (c *dxgiGoD3dCapturer) captureFirstFrameGDI() (*Frame, error) {
 // entregue e se ele veio integral (true) ou pelo delta do DXGI (false, só
 // quando o GDI falhou). Diagnóstico/testes — o pipeline não depende disso.
 func (c *dxgiGoD3dCapturer) FirstFrameIntegral() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.firstFrameDone && c.firstFrameViaGDI
 }
 
@@ -377,6 +403,8 @@ func (c *dxgiGoD3dCapturer) FirstFrameIntegral() bool {
 // chamado SEMPRE que a duplicação DXGI for recriada: a staging texture nasce de
 // novo indefinida e o próximo Snapshot voltaria a ser um delta sobre lixo.
 func (c *dxgiGoD3dCapturer) resetDuplicationState() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.firstFrameDone = false
 	c.firstFrameViaGDI = false
 }
@@ -385,6 +413,9 @@ func (c *dxgiGoD3dCapturer) resetDuplicationState() {
 // normalização de canais + cursor. A staging já contém a tela acumulada pelos
 // deltas anteriores, então o delta deste frame é seguro.
 func (c *dxgiGoD3dCapturer) snapshotFrame() (*Frame, error) {
+	if c.dup == nil {
+		return nil, fmt.Errorf("capturador fechado")
+	}
 	// Usa Snapshot() DIRETAMENTE (não GetImage) para evitar o latch de swizzle
 	// do go-d3d: GetImage aplica swizzle.BGRA() (BGRA→RGBA) SOMENTE após o
 	// primeiro frame sem metadata — antes disso retorna bytes crus. Isso fazia
@@ -456,6 +487,8 @@ func (c *dxgiGoD3dCapturer) snapshotFrame() (*Frame, error) {
 
 // Geometry retorna a origem e dimensões do output no desktop virtual físico.
 func (c *dxgiGoD3dCapturer) Geometry() (x, y, w, h int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.originX, c.originY, c.width, c.height
 }
 
@@ -531,6 +564,12 @@ func (c *dxgiGoD3dCapturer) ReleaseFrame() {
 }
 
 func (c *dxgiGoD3dCapturer) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
 	if c.dup != nil {
 		c.dup.Release()
 		c.dup = nil
@@ -566,10 +605,14 @@ func (c *dxgiGoD3dCapturer) Name() string {
 // decidida. O loop de captura usa isso para segurar a PUBLICAÇÃO até o gate
 // (ver session_screen.go) — publicar antes entrega cores invertidas.
 func (c *dxgiGoD3dCapturer) ChannelOrderPending() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return !c.calib.Resolved()
 }
 
 // ChannelOrderName devolve a ordem efetiva atual, para log de diagnóstico.
 func (c *dxgiGoD3dCapturer) ChannelOrderName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.calib.Order().String() + " (" + c.calib.SeedFrom() + ")"
 }

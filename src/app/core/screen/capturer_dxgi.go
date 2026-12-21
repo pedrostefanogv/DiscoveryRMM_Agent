@@ -49,9 +49,17 @@ func comCall(ptr unsafe.Pointer, slot int, args ...uintptr) (r1, r2 uintptr, err
 	// (sem conversão uintptr→Pointer, que o analyzer unsafeptr rejeita).
 	vtable := *(*unsafe.Pointer)(ptr)
 	fn := *(*uintptr)(unsafe.Add(vtable, uintptr(slot)*unsafe.Sizeof(uintptr(0))))
-	all := make([]uintptr, 0, 1+len(args))
-	all = append(all, uintptr(ptr)) // this (conversão no último momento)
-	all = append(all, args...)
+	var stack [16]uintptr
+	var all []uintptr
+	if 1+len(args) <= len(stack) {
+		stack[0] = uintptr(ptr) // this (conversão no último momento)
+		copy(stack[1:], args)
+		all = stack[:1+len(args)]
+	} else {
+		all = make([]uintptr, 1+len(args))
+		all[0] = uintptr(ptr)
+		copy(all[1:], args)
+	}
 	r1, r2, err = syscall.SyscallN(fn, all...)
 	// Mantém ptr vivo até depois da chamada (evita GC durante syscall)
 	runtime.KeepAlive(ptr)
@@ -167,8 +175,11 @@ type d3d11MappedSubresource struct {
 // ── Constantes ──
 
 const (
-	DXGI_ERROR_WAIT_TIMEOUT = 0x887A0027
-	DXGI_ERROR_ACCESS_LOST  = 0x887A0020
+	DXGI_ERROR_WAIT_TIMEOUT   = 0x887A0027
+	DXGI_ERROR_ACCESS_LOST    = 0x887A0020
+	DXGI_ERROR_DEVICE_REMOVED = 0x887A0005
+	DXGI_ERROR_DEVICE_RESET   = 0x887A0007
+	DXGI_ERROR_NOT_FOUND      = 0x887A0002
 	// DXGI_ERROR_MORE_DATA: GetFrameDirtyRects/GetFrameMoveRects devolvem este
 	// HRESULT quando o buffer passado é menor que o necessário, e escrevem em
 	// *pRequiredBufferSize o tamanho REAL. É o protocolo de crescimento da API.
@@ -177,6 +188,7 @@ const (
 	DXGI_FORMAT_B8G8R8A8_UNORM = 87
 	DXGI_FORMAT_R8G8B8A8_UNORM = 28
 
+	D3D_DRIVER_TYPE_UNKNOWN  = 0
 	D3D_DRIVER_TYPE_HARDWARE = 1
 	D3D_DRIVER_TYPE_WARP     = 5
 	D3D11_SDK_VERSION        = 7
@@ -251,6 +263,10 @@ type dxgiCapturer struct {
 	// cursor (LastPresentTime==0) podem ser descartadas e cópias GPU→CPU podem
 	// ser parciais nos dirty rects.
 	firstFrameDelivered bool
+	// gpuFrameValid indica que c.gpuTex já recebeu pelo menos um frame válido
+	// em VRAM (usado para não descartar o 1º frame zero-copy e para re-encodar
+	// em pedidos de keyframe com tela estática).
+	gpuFrameValid bool
 
 	// frameBuf é reutilizado entre frames (otimização de churn de GC: antes
 	// era um make([]byte, w*h*bpp) por frame — ~8 MB SDR / ~16 MB HDR @1080p
@@ -269,6 +285,24 @@ func (c *dxgiCapturer) ForceFullFrame() {
 	c.forceFullCopy.Store(true)
 }
 
+// isDXGIAccessLostHR informa se o HRESULT indica perda de duplicação/device DXGI.
+func isDXGIAccessLostHR(hr uintptr) bool {
+	switch uint32(hr) {
+	case DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET:
+		return true
+	}
+	return false
+}
+
+// selectDXGIStagingFormat devolve o DXGI_FORMAT da textura staging conforme o
+// modo HDR efetivo (após negociação do DuplicateOutput1/fallback).
+func selectDXGIStagingFormat(hdr bool) uint32 {
+	if hdr {
+		return DXGI_FORMAT_R16G16B16A16_FLOAT
+	}
+	return DXGI_FORMAT_B8G8R8A8_UNORM
+}
+
 func NewDXGICapturer(monitorIndex int) (Capturer, error) {
 	runtime.LockOSThread()
 	c := &dxgiCapturer{monitorIndex: monitorIndex}
@@ -280,24 +314,44 @@ func NewDXGICapturer(monitorIndex int) (Capturer, error) {
 	)
 	if hr != 0 {
 		runtime.UnlockOSThread()
-		return nil, fmt.Errorf("CreateDXGIFactory1: HRESULT 0x%X", uint64(hr))
+		return nil, fmt.Errorf("CreateDXGIFactory1: HRESULT 0x%X", uint32(hr))
 	}
 
-	// 2. EnumAdapters1(0, &adapter)
-	hr, _, _ = comCall(c.factory, slotFactoryEnumAdapters1, 0, uintptr(unsafe.Pointer(&c.adapter)))
-	if hr != 0 || c.adapter == nil {
-		comRelease(c.factory)
-		runtime.UnlockOSThread()
-		return nil, fmt.Errorf("EnumAdapters1(0): HRESULT 0x%X", uint64(hr))
+	// 2 & 3. Enumera outputs em todos os adaptadores DXGI (suporte a multi-GPU /
+	// notebooks híbridos iGPU+dGPU) até localizar o índice monitorIndex.
+	curOutIdx := 0
+	for adapterIdx := uint32(0); ; adapterIdx++ {
+		var adapter unsafe.Pointer
+		hr, _, _ = comCall(c.factory, slotFactoryEnumAdapters1, uintptr(adapterIdx), uintptr(unsafe.Pointer(&adapter)))
+		if hr != 0 || adapter == nil {
+			break
+		}
+		found := false
+		for outIdx := uint32(0); ; outIdx++ {
+			var out unsafe.Pointer
+			ohr, _, _ := comCall(adapter, slotAdapterEnumOutputs, uintptr(outIdx), uintptr(unsafe.Pointer(&out)))
+			if ohr != 0 || out == nil {
+				break
+			}
+			if curOutIdx == monitorIndex {
+				c.adapter = adapter
+				c.output = out
+				found = true
+				break
+			}
+			comRelease(out)
+			curOutIdx++
+		}
+		if found {
+			break
+		}
+		comRelease(adapter)
 	}
-
-	// 3. EnumOutputs(monitorIndex, &output)
-	hr, _, _ = comCall(c.adapter, slotAdapterEnumOutputs, uintptr(monitorIndex), uintptr(unsafe.Pointer(&c.output)))
-	if hr != 0 || c.output == nil {
-		comRelease(c.adapter)
+	if c.adapter == nil || c.output == nil {
 		comRelease(c.factory)
+		c.factory = nil
 		runtime.UnlockOSThread()
-		return nil, fmt.Errorf("EnumOutputs(%d): HRESULT 0x%X", monitorIndex, uint64(hr))
+		return nil, fmt.Errorf("EnumOutputs(%d): monitor não encontrado nos adaptadores DXGI (total=%d)", monitorIndex, curOutIdx)
 	}
 
 	// 4. QueryInterface IDXGIOutput1
@@ -307,7 +361,7 @@ func NewDXGICapturer(monitorIndex int) (Capturer, error) {
 		comRelease(c.adapter)
 		comRelease(c.factory)
 		runtime.UnlockOSThread()
-		return nil, fmt.Errorf("QI IDXGIOutput1: HRESULT 0x%X", uint64(hr))
+		return nil, fmt.Errorf("QI IDXGIOutput1: HRESULT 0x%X", uint32(hr))
 	}
 
 	// 5. GetDesc — resolução
@@ -339,12 +393,13 @@ func NewDXGICapturer(monitorIndex int) (Capturer, error) {
 		c.bytesPerPixel = 8
 	}
 
-	// 6. D3D11CreateDevice (com VIDEO_SUPPORT + BGRA_SUPPORT para zero-copy com MF/D3D11 VideoProcessor)
+	// 6. D3D11CreateDevice no MESMO adaptador do output (pAdapter != nil exige
+	// D3D_DRIVER_TYPE_UNKNOWN = 0). Garante compatibilidade em setups multi-GPU.
 	var d3dDevice, d3dContext unsafe.Pointer
 	var fl uint32
 	devFlags := uintptr(D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT)
 	hr, _, _ = procD3D11CreateDevice.Call(
-		uintptr(0), uintptr(D3D_DRIVER_TYPE_HARDWARE),
+		uintptr(c.adapter), uintptr(D3D_DRIVER_TYPE_UNKNOWN),
 		uintptr(0), devFlags, uintptr(0), uintptr(0),
 		uintptr(D3D11_SDK_VERSION),
 		uintptr(unsafe.Pointer(&d3dDevice)),
@@ -353,7 +408,7 @@ func NewDXGICapturer(monitorIndex int) (Capturer, error) {
 	)
 	if hr != 0 {
 		hr, _, _ = procD3D11CreateDevice.Call(
-			uintptr(0), uintptr(D3D_DRIVER_TYPE_HARDWARE),
+			uintptr(c.adapter), uintptr(D3D_DRIVER_TYPE_UNKNOWN),
 			uintptr(0), uintptr(0), uintptr(0), uintptr(0),
 			uintptr(D3D11_SDK_VERSION),
 			uintptr(unsafe.Pointer(&d3dDevice)),
@@ -377,43 +432,17 @@ func NewDXGICapturer(monitorIndex int) (Capturer, error) {
 		comRelease(c.adapter)
 		comRelease(c.factory)
 		runtime.UnlockOSThread()
-		return nil, fmt.Errorf("D3D11CreateDevice: HRESULT 0x%X", uint64(hr))
+		return nil, fmt.Errorf("D3D11CreateDevice: HRESULT 0x%X", uint32(hr))
 	}
 	c.d3dDevice = d3dDevice
 	c.d3dContext = d3dContext
 
-	// 7. CreateTexture2D staging
-	// Formato: BGRA 8-bit (SDR) ou R16G16B16A16_FLOAT (scRGB/HDR).
-	stagingFormat := uint32(DXGI_FORMAT_B8G8R8A8_UNORM)
-	if c.hdr {
-		stagingFormat = DXGI_FORMAT_R16G16B16A16_FLOAT
-	}
-	sd := d3d11Texture2DDesc{
-		Width: uint32(c.width), Height: uint32(c.height),
-		MipLevels: 1, ArraySize: 1,
-		Format:      stagingFormat,
-		SampleCount: 1, SampleQuality: 0,
-		Usage:     D3D11_USAGE_STAGING,
-		BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ, MiscFlags: 0,
-	}
-	hr, _, _ = comCall(c.d3dDevice, slotDevCreateTexture2D, uintptr(unsafe.Pointer(&sd)), 0, uintptr(unsafe.Pointer(&c.stagingTex)))
-	if hr != 0 || c.stagingTex == nil {
-		comRelease(c.d3dContext)
-		comRelease(c.d3dDevice)
-		comRelease(c.output1)
-		comRelease(c.output)
-		comRelease(c.adapter)
-		comRelease(c.factory)
-		runtime.UnlockOSThread()
-		return nil, fmt.Errorf("CreateTexture2D staging: HRESULT 0x%X", uint64(hr))
-	}
-
-	// 8. DuplicateOutput1 via IDXGIOutput5 com formato forçado.
-	// SDR: B8G8R8A8_UNORM (driver converte na origem, evita cores invertidas).
-	// HDR: R16G16B16A16_FLOAT (scRGB) para preservar o range HDR e permitir
-	// tone mapping no pipeline.
+	// 7. DuplicateOutput1 via IDXGIOutput5 com formato forçado ANTES de criar a
+	// textura staging: se DuplicateOutput1 falhar em monitor HDR e cair para o
+	// fallback SDR (c.hdr = false), a staging precisa nascer em B8G8R8A8_UNORM
+	// (e não R16G16B16A16_FLOAT, o que causava CopyResource silencioso → tela preta).
 	var supportedFormats [1]uint32
-	supportedFormats[0] = stagingFormat
+	supportedFormats[0] = selectDXGIStagingFormat(c.hdr)
 	var output5 unsafe.Pointer
 	qiHr, _, _ := comCall(c.output, slotQueryInterface, uintptr(unsafe.Pointer(&IID_IDXGIOutput5)), uintptr(unsafe.Pointer(&output5)))
 	if qiHr == 0 && output5 != nil {
@@ -446,7 +475,6 @@ func NewDXGICapturer(monitorIndex int) (Capturer, error) {
 		}
 	}
 	if hr != 0 || c.duplication == nil {
-		comRelease(c.stagingTex)
 		comRelease(c.d3dContext)
 		comRelease(c.d3dDevice)
 		comRelease(c.output1)
@@ -454,7 +482,30 @@ func NewDXGICapturer(monitorIndex int) (Capturer, error) {
 		comRelease(c.adapter)
 		comRelease(c.factory)
 		runtime.UnlockOSThread()
-		return nil, fmt.Errorf("DuplicateOutput1: HRESULT 0x%X", uint64(hr))
+		return nil, fmt.Errorf("DuplicateOutput1: HRESULT 0x%X", uint32(hr))
+	}
+
+	// 8. CreateTexture2D staging com o formato EFETIVO após negociação HDR/SDR.
+	stagingFormat := selectDXGIStagingFormat(c.hdr)
+	sd := d3d11Texture2DDesc{
+		Width: uint32(c.width), Height: uint32(c.height),
+		MipLevels: 1, ArraySize: 1,
+		Format:      stagingFormat,
+		SampleCount: 1, SampleQuality: 0,
+		Usage:     D3D11_USAGE_STAGING,
+		BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ, MiscFlags: 0,
+	}
+	hr, _, _ = comCall(c.d3dDevice, slotDevCreateTexture2D, uintptr(unsafe.Pointer(&sd)), 0, uintptr(unsafe.Pointer(&c.stagingTex)))
+	if hr != 0 || c.stagingTex == nil {
+		comRelease(c.duplication)
+		comRelease(c.d3dContext)
+		comRelease(c.d3dDevice)
+		comRelease(c.output1)
+		comRelease(c.output)
+		comRelease(c.adapter)
+		comRelease(c.factory)
+		runtime.UnlockOSThread()
+		return nil, fmt.Errorf("CreateTexture2D staging: HRESULT 0x%X", uint32(hr))
 	}
 
 	// 9. Ordem de canais determinística + cache do processo.
@@ -507,14 +558,14 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	if uint64(hr) == DXGI_ERROR_WAIT_TIMEOUT {
+	if uint32(hr) == DXGI_ERROR_WAIT_TIMEOUT {
 		return nil, ErrNoNewFrame
 	}
-	if uint64(hr) == DXGI_ERROR_ACCESS_LOST {
-		return nil, fmt.Errorf("DXGI_ERROR_ACCESS_LOST")
+	if isDXGIAccessLostHR(hr) {
+		return nil, fmt.Errorf("%w: HRESULT 0x%X", ErrDXGIAccessLost, uint32(hr))
 	}
 	if hr != 0 {
-		return nil, fmt.Errorf("AcquireNextFrame: HRESULT 0x%X", uint64(hr))
+		return nil, fmt.Errorf("AcquireNextFrame: HRESULT 0x%X", uint32(hr))
 	}
 	if res == nil {
 		return nil, fmt.Errorf("desktopResource nulo")
@@ -684,19 +735,34 @@ func (c *dxgiCapturer) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.gpuFrameValid = false
 	c.releaseLocked()
 	for _, p := range []unsafe.Pointer{c.duplication, c.gpuTex, c.stagingTex, c.d3dContext, c.d3dDevice, c.output1, c.output, c.adapter, c.factory} {
 		if p != nil {
 			comRelease(p)
 		}
 	}
+	c.duplication = nil
+	c.gpuTex = nil
+	c.stagingTex = nil
+	c.d3dContext = nil
+	c.d3dDevice = nil
+	c.output1 = nil
+	c.output = nil
+	c.adapter = nil
+	c.factory = nil
 	runtime.UnlockOSThread()
 	return nil
 }
 
 // D3D11Device retorna o ponteiro nativo (*ID3D11Device) para compartilhamento zero-copy.
 func (c *dxgiCapturer) D3D11Device() uintptr {
-	if c == nil || c.d3dDevice == nil {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.d3dDevice == nil {
 		return 0
 	}
 	return uintptr(c.d3dDevice)
@@ -749,17 +815,20 @@ func (c *dxgiCapturer) AcquireNextGPUFrame() (uintptr, int, int, int, int, error
 		uintptr(unsafe.Pointer(&fi)),
 		uintptr(unsafe.Pointer(&res)),
 	)
-	if uint64(hr) == DXGI_ERROR_WAIT_TIMEOUT {
+	if uint32(hr) == DXGI_ERROR_WAIT_TIMEOUT {
 		return 0, 0, 0, 0, 0, ErrNoNewFrame
 	}
-	if uint64(hr) == DXGI_ERROR_ACCESS_LOST {
-		return 0, 0, 0, 0, 0, fmt.Errorf("DXGI access lost")
+	if isDXGIAccessLostHR(hr) {
+		return 0, 0, 0, 0, 0, fmt.Errorf("%w: HRESULT 0x%X", ErrDXGIAccessLost, uint32(hr))
 	}
 	if hr != 0 || res == nil {
-		return 0, 0, 0, 0, 0, fmt.Errorf("AcquireNextFrame: HRESULT 0x%X", uint64(hr))
+		return 0, 0, 0, 0, 0, fmt.Errorf("AcquireNextFrame: HRESULT 0x%X", uint32(hr))
 	}
 
-	if fi.LastPresentTime == 0 {
+	// Não descartar o 1º frame zero-copy (nem frames com metadados de pixels sujos)
+	// quando LastPresentTime == 0; só descartamos atualizações puras de cursor
+	// depois que a textura GPU já recebeu ao menos um frame válido.
+	if c.gpuFrameValid && fi.LastPresentTime == 0 && fi.TotalMetadataBufferSize == 0 {
 		comCall(c.duplication, slotDupReleaseFrame)
 		comRelease(res)
 		return 0, 0, 0, 0, 0, ErrNoNewFrame
@@ -770,7 +839,7 @@ func (c *dxgiCapturer) AcquireNextGPUFrame() (uintptr, int, int, int, int, error
 	if hr != 0 || desktopTex == nil {
 		comCall(c.duplication, slotDupReleaseFrame)
 		comRelease(res)
-		return 0, 0, 0, 0, 0, fmt.Errorf("QI ID3D11Texture2D: HRESULT 0x%X", uint64(hr))
+		return 0, 0, 0, 0, 0, fmt.Errorf("QI ID3D11Texture2D: HRESULT 0x%X", uint32(hr))
 	}
 
 	comCall(c.d3dContext, slotCtxCopyResource, uintptr(c.gpuTex), uintptr(desktopTex))
@@ -778,7 +847,29 @@ func (c *dxgiCapturer) AcquireNextGPUFrame() (uintptr, int, int, int, int, error
 	comCall(c.duplication, slotDupReleaseFrame)
 	comRelease(res)
 
+	c.gpuFrameValid = true
+	// Invalida o buffer CPU (frameBuf): se a sessão sair do zero-copy depois
+	// (ex.: SuspendVideo, mudança de escala), o próximo AcquireNextFrame CPU
+	// fará cópia integral em vez de partialCopy sobre um frameBuf desatualizado.
+	c.firstFrameDelivered = false
+	c.forceFullCopy.Store(true)
+
 	return uintptr(c.gpuTex), c.width, c.height, c.originX, c.originY, nil
+}
+
+// LastGPUFrame devolve a última textura GPU válida já copiada em VRAM sem
+// chamar AcquireNextFrame, permitindo atender pedidos de keyframe/IDR em tela
+// estática no caminho zero-copy.
+func (c *dxgiCapturer) LastGPUFrame() (uintptr, int, int, int, int, bool) {
+	if c == nil {
+		return 0, 0, 0, 0, 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || !c.gpuFrameValid || c.gpuTex == nil {
+		return 0, 0, 0, 0, 0, false
+	}
+	return uintptr(c.gpuTex), c.width, c.height, c.originX, c.originY, true
 }
 
 // ReleaseGPUFrame é no-op porque AcquireNextGPUFrame já executa CopyResource + ReleaseFrame.

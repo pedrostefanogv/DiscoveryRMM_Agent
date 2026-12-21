@@ -315,6 +315,7 @@ Var AllowInsecureTls
 Var MinimalMode
 Var GenericMode
 Var UpdateMode
+Var BootstrapStage2
 Var PayloadUrl
 Var PayloadSha256
 Var PayloadFileName
@@ -400,6 +401,7 @@ Function .onInit
    StrCpy $MinimalMode "${BUILD_DEFAULT_MINIMAL}"
    StrCpy $GenericMode "${BUILD_GENERIC_INSTALL}"
    StrCpy $UpdateMode "0"
+   StrCpy $BootstrapStage2 "0"
    StrCpy $PayloadUrl "${BUILD_PAYLOAD_URL}"
    StrCpy $PayloadSha256 "${BUILD_PAYLOAD_SHA256}"
    StrCpy $PayloadFileName "${BUILD_PAYLOAD_FILENAME}"
@@ -560,6 +562,7 @@ Function .onInit
    ${IfNot} ${Errors}
       SetSilent silent
       StrCpy $MinimalMode "1"
+      StrCpy $BootstrapStage2 "1"
    ${EndIf}
    # Verificar modo minimo
    # Short form: /M
@@ -1058,6 +1061,10 @@ Function WriteEnrollmentPending
    ${If} $R0 == ""
       Return
    ${EndIf}
+   ${If} ${FileExists} "$R0\Discovery\enrollment.lock.json"
+      DetailPrint "Enrollment lock presente: ignorando convite pendente"
+      Return
+   ${EndIf}
    CreateDirectory "$R0\Discovery"
    ClearErrors
    FileOpen $0 "$R0\Discovery\enrollment.pending" w
@@ -1100,6 +1107,14 @@ Function SaveAgentConfig
    ; config (sobrevive a update/reparo); so o desinstalador limpa ProgramData.
    ${If} ${FileExists} "$R0\Discovery\enrollment.lock.json"
       DetailPrint "Enrollment lock presente: preservando configuracao existente"
+      Return
+   ${EndIf}
+
+   ; Bootstrapper ja gravou config.json (com deployToken/ACL restrita) em
+   ; ProgramData antes de invocar o stage2 sem /KEY= na linha de comando.
+   ${If} $BootstrapStage2 == "1"
+   ${AndIf} ${FileExists} "$R0\Discovery\config.json"
+      DetailPrint "Bootstrap stage2: preservando config.json ja gravado pelo bootstrapper"
       Return
    ${EndIf}
 
@@ -1212,6 +1227,11 @@ Function SaveAgentConfig
    ${EndIf}
    FileWrite $0 "}$\r$\n"
    FileClose $0
+   nsExec::ExecToLog /OEM '"$SYSDIR\icacls.exe" "$R1" /inheritance:r /grant "*S-1-5-18:F" "*S-1-5-32-544:F" /Q'
+   Pop $R9
+   ${If} $R9 != 0
+      DetailPrint "Aviso: nao foi possivel restringir ACL de $R1 (icacls codigo $R9)"
+   ${EndIf}
    Goto config_done
 
 config_fallback:
@@ -1258,6 +1278,11 @@ config_fallback:
    ${EndIf}
    FileWrite $0 "}$\r$\n"
    FileClose $0
+   nsExec::ExecToLog /OEM '"$SYSDIR\icacls.exe" "$R2" /inheritance:r /grant "*S-1-5-18:F" "*S-1-5-32-544:F" /Q'
+   Pop $R9
+   ${If} $R9 != 0
+      DetailPrint "Aviso: nao foi possivel restringir ACL de $R2 (icacls codigo $R9)"
+   ${EndIf}
 
 config_done:
 
@@ -1362,7 +1387,7 @@ Function DownloadAndRunStage2
       # Dynamic fetch failed — fall back to compile-time hash or skip
       ${If} $PayloadSha256 != ""
          DetailPrint "Validando integridade SHA256 do payload (hash estatico)..."
-         nsExec::ExecToLog /OEM '"$SYSDIR\cmd.exe" /c certutil -hashfile "$R7" SHA256 | findstr /i /c:"$PayloadSha256"'
+         nsExec::ExecToLog /OEM '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$e = $\'$PayloadSha256$\'.Trim(); if ($$e -notmatch $\'^[0-9a-fA-F]{64}$$\') { exit 2 }; $$a = (Get-FileHash -LiteralPath $\'$R7$\' -Algorithm SHA256).Hash; if ($$a -ieq $$e) { exit 0 } else { exit 1 }"'
          Pop $R0
          ${If} $R0 != 0
             MessageBox MB_ICONSTOP "Falha na validacao de integridade do payload (hash mismatch)."
@@ -1376,9 +1401,7 @@ Function DownloadAndRunStage2
       ${EndIf}
    ${Else}
       DetailPrint "Validando integridade SHA256 do payload..."
-      # findstr /g: reads expected hash from downloaded file; certutil output
-      # contains computed hash on its own line — findstr matches it case-insensitively.
-      nsExec::ExecToLog /OEM '"$SYSDIR\cmd.exe" /c certutil -hashfile "$R7" SHA256 | findstr /i /g:"$R8"'
+      nsExec::ExecToLog /OEM '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$raw = ($\'\' + (Get-Content -LiteralPath $\'$R8$\' -Raw)).Trim(); $$e = ($$raw -split $\'\s+$\')[0]; if ($$e -notmatch $\'^[0-9a-fA-F]{64}$$\') { exit 2 }; $$a = (Get-FileHash -LiteralPath $\'$R7$\' -Algorithm SHA256).Hash; if ($$a -ieq $$e) { exit 0 } else { exit 1 }"'
       Pop $R0
       ${If} $R0 != 0
          MessageBox MB_ICONSTOP "Falha na validacao de integridade do payload (hash mismatch)."
@@ -1386,28 +1409,24 @@ Function DownloadAndRunStage2
       ${EndIf}
    ${EndIf}
 
-   # Encaminha o convite /ENROLL= ao instalador de segunda etapa (o parser e o
-   # fluxo de registro rodam no agente, nao no bootstrap).
-   StrCpy $R9 ""
-   ${If} $EnrollCode != ""
-      StrCpy $R9 ' /ENROLL="$EnrollCode"'
-   ${EndIf}
-
+   # /KEY= e /ENROLL= ja foram persistidos em ProgramData (config.json e
+   # enrollment.pending com ACL restrita) — nunca repassar segredos na linha
+   # de comando do stage2.
    DetailPrint "Executando instalador completo de segunda etapa..."
    ${If} $GenericMode == "1"
       ${If} $UpdateMode == "1"
-         nsExec::ExecToLog '"$R7" /S /UPDATE /GENERIC /BOOTSTRAP_STAGE2 /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls$R9'
+         nsExec::ExecToLog '"$R7" /S /UPDATE /GENERIC /BOOTSTRAP_STAGE2 /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls'
          Pop $R0
       ${Else}
-         nsExec::ExecToLog '"$R7" /S /GENERIC /BOOTSTRAP_STAGE2 /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls$R9'
+         nsExec::ExecToLog '"$R7" /S /GENERIC /BOOTSTRAP_STAGE2 /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls'
          Pop $R0
       ${EndIf}
    ${Else}
       ${If} $UpdateMode == "1"
-         nsExec::ExecToLog '"$R7" /S /UPDATE /BOOTSTRAP_STAGE2 /URL="$ServerUrl" /KEY="$ServerKey" /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls$R9'
+         nsExec::ExecToLog '"$R7" /S /UPDATE /BOOTSTRAP_STAGE2 /URL="$ServerUrl" /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls'
          Pop $R0
       ${Else}
-         nsExec::ExecToLog '"$R7" /S /BOOTSTRAP_STAGE2 /URL="$ServerUrl" /KEY="$ServerKey" /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls$R9'
+         nsExec::ExecToLog '"$R7" /S /BOOTSTRAP_STAGE2 /URL="$ServerUrl" /AUTO_PROVISIONING=$AutoProvisioning /ALLOW_INSECURE_TLS=$AllowInsecureTls'
          Pop $R0
       ${EndIf}
    ${EndIf}

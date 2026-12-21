@@ -612,7 +612,7 @@
 /* Técnico em linha na statusbar. */
 .sc-technician-inline {
   font-size: 12px;
-  color: var(--text-muted, inherit);
+  color: var(--muted, inherit);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -702,6 +702,23 @@
 /* ── Chamada de voz/vídeo do suporte (Agent) ────────────────────────────────
    UI mínima: banner de toque e barra flutuante. O HUD arrastável da tela
    remota vive no console, não aqui. */
+:root {
+  --shadow-elevated: 0 12px 32px rgba(0, 0, 0, .16);
+}
+[data-theme="dark"] {
+  --shadow-elevated: 0 14px 42px rgba(0, 0, 0, .48);
+}
+
+/* Reserva espaço inferior quando a barra da chamada está visível para não cobrir o composer. */
+.support-chat-body.dcall-active .support-chat-shell {
+  padding-bottom: 78px;
+  box-sizing: border-box;
+}
+body.dcall-active #supportChatView .chat-panel.support-chat-panel {
+  padding-bottom: 78px;
+  box-sizing: border-box;
+}
+
 .dcall-layer {
   position: fixed;
   inset: 0;
@@ -730,7 +747,7 @@
   border-left: 4px solid var(--accent);
   border-radius: 14px;
   background: var(--surface);
-  box-shadow: 0 14px 42px rgba(0, 0, 0, .38);
+  box-shadow: var(--shadow-elevated);
 }
 .dcall-ring-copy { display: flex; flex-direction: column; gap: 3px; min-width: 210px; flex: 1; }
 .dcall-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--accent); }
@@ -750,12 +767,14 @@
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--surface);
-  box-shadow: 0 14px 42px rgba(0, 0, 0, .38);
+  box-shadow: var(--shadow-elevated);
 }
 .dcall-bar-info { display: flex; align-items: center; gap: 9px; min-width: 190px; flex: 1; }
 .dcall-bar-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .dcall-bar-copy strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 270px; }
-.dcall-status { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dcall-status-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.dcall-status, .dcall-elapsed { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dcall-elapsed { flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .dcall-dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; background: var(--muted); }
 .dcall-dot--on { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 24%, transparent); }
 .dcall-btn {
@@ -781,7 +800,7 @@
 .dcall-videos {
   position: fixed;
   right: 16px;
-  bottom: 86px;
+  bottom: 88px;
   display: flex;
   gap: 8px;
   max-width: calc(100vw - 24px);
@@ -795,16 +814,22 @@
   border-radius: 10px;
   border: 1px solid var(--border);
   background: #000;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, .4);
+  box-shadow: var(--shadow-elevated);
+}
+.dcall-video--self {
+  transform: scaleX(-1);
 }
 .dcall-notice {
   position: fixed;
   left: 50%;
-  bottom: 92px;
+  bottom: 184px;
   transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
   width: max-content;
   max-width: min(560px, calc(100vw - 24px));
-  padding: 10px 14px;
+  padding: 10px 12px 10px 14px;
   border: 1px solid var(--border);
   border-left: 4px solid var(--danger);
   border-radius: 10px;
@@ -812,18 +837,34 @@
   color: var(--text);
   font-size: 12px;
   line-height: 1.4;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, .38);
+  box-shadow: var(--shadow-elevated);
 }
+.dcall-notice-text { flex: 1; min-width: 0; }
+.dcall-notice-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.dcall-notice-btn { min-height: 30px; padding: 4px 10px; font-size: 11px; }
+.dcall-notice-close {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.dcall-notice-close:hover { color: var(--text); }
 .dcall-audio { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 @media (max-width: 680px) {
+  .support-chat-body.dcall-active .support-chat-shell,
+  body.dcall-active #supportChatView .chat-panel.support-chat-panel { padding-bottom: 126px; }
   .dcall-ring { top: 8px; align-items: stretch; }
   .dcall-bar { left: 8px; right: 8px; bottom: 8px; max-width: none; gap: 8px; }
   .dcall-bar-info { min-width: 120px; flex-basis: 100%; }
   .dcall-bar-actions { flex: 1; }
   .dcall-btn { min-height: 42px; flex: 1; }
-  .dcall-videos { right: 8px; bottom: 130px; }
+  .dcall-videos { right: 8px; bottom: 132px; }
   .dcall-video { width: 108px; }
-  .dcall-notice { bottom: 130px; }
+  .dcall-notice { bottom: 204px; }
 }
 @media (prefers-reduced-motion: reduce) { .dcall-layer * { transition: none !important; animation: none !important; } }
 
@@ -840,7 +881,7 @@
 }
 
 .sc-row--own .support-inline-link {
-  color: #ffffff;
+  color: var(--on-accent, #ffffff);
 }
 
 .sc-msg-sending {

@@ -340,3 +340,34 @@ test("lista apenas entradas de microfone e câmera e informa suporte", async () 
   assert.equal(api.isSupported({ navigator: {} }), false);
   assert.equal(api.isSupported({ navigator: { mediaDevices: { getUserMedia() {} } } }), true);
 });
+
+test("release libera tracks e senders, volta para idle e permite iniciar uma 2a chamada", async () => {
+  const h = createHarness();
+  await h.media.start();
+  const audio1 = h.media.getAudioTrack();
+  const sender = new FakeSender();
+  await h.media.attachSender("audio", sender);
+
+  const released = await h.media.release();
+  assert.equal(audio1.stopCalls, 1);
+  assert.equal(sender.calls.at(-1), null);
+  assert.equal(released.state, "idle");
+  assert.equal(h.media.getAudioTrack(), null);
+
+  const started2 = await h.media.start();
+  assert.equal(started2.state, "ready");
+  assert.ok(h.media.getAudioTrack());
+  assert.notEqual(h.media.getAudioTrack(), audio1);
+});
+
+test("constraints incluem channelCount mono, cap max 640x360 no vídeo e contentHint nas tracks", async () => {
+  const h = createHarness();
+  await h.media.start();
+  assert.equal(h.requests[0].audio.channelCount, 1);
+  assert.equal(h.media.getAudioTrack().contentHint, "speech");
+
+  await h.media.setCameraEnabled(true);
+  assert.equal(h.requests[1].video.width.max, 640);
+  assert.equal(h.requests[1].video.height.max, 360);
+  assert.equal(h.media.getVideoTrack().contentHint, "motion");
+});

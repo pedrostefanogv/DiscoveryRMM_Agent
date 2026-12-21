@@ -22,6 +22,7 @@ import (
 var (
 	modCombase              = syscall.NewLazyDLL("combase.dll")
 	procRoInitialize        = modCombase.NewProc("RoInitialize")
+	procRoUninitialize      = modCombase.NewProc("RoUninitialize")
 	procWindowsCreateString = modCombase.NewProc("WindowsCreateString")
 	procWindowsDeleteString = modCombase.NewProc("WindowsDeleteString")
 	procRoGetActivationFact = modCombase.NewProc("RoGetActivationFactory")
@@ -80,9 +81,10 @@ type wgcCapturer struct {
 	session     unsafe.Pointer
 	stagingTex  unsafe.Pointer
 
-	frameBuf []byte
-	mu       sync.Mutex
-	closed   bool
+	frameBuf      []byte
+	mu            sync.Mutex
+	closed        bool
+	roInitialized bool
 }
 
 func makeHString(s string) (uintptr, error) {
@@ -196,17 +198,19 @@ func NewWGCCapturer(monitorIndex int, drawCursor bool) (Capturer, error) {
 
 	runtime.LockOSThread()
 	hr, _, _ := procRoInitialize.Call(wgcRoInitMultithreaded)
-	if hr != 0 && uint64(hr) != wgcRpcEChangedMode && uint64(hr) != 1 { // S_FALSE = 1
+	roInit := hr == 0 || uint32(hr) == 1 // S_OK (0) ou S_FALSE (1)
+	if !roInit && uint32(hr) != wgcRpcEChangedMode {
 		runtime.UnlockOSThread()
-		return nil, fmt.Errorf("RoInitialize: HRESULT 0x%X", uint64(hr))
+		return nil, fmt.Errorf("RoInitialize: HRESULT 0x%X", uint32(hr))
 	}
 
 	c := &wgcCapturer{
-		monitorIndex: monitorIndex,
-		originX:      int(mrect.Left),
-		originY:      int(mrect.Top),
-		width:        int(mrect.Right - mrect.Left),
-		height:       int(mrect.Bottom - mrect.Top),
+		monitorIndex:  monitorIndex,
+		originX:       int(mrect.Left),
+		originY:       int(mrect.Top),
+		width:         int(mrect.Right - mrect.Left),
+		height:        int(mrect.Bottom - mrect.Top),
+		roInitialized: roInit,
 	}
 
 	cleanup := func() {
@@ -219,6 +223,10 @@ func NewWGCCapturer(monitorIndex int, drawCursor bool) (Capturer, error) {
 		comRelease(c.stagingTex)
 		comRelease(c.d3dContext)
 		comRelease(c.d3dDevice)
+		if c.roInitialized {
+			_, _, _ = procRoUninitialize.Call()
+			c.roInitialized = false
+		}
 		runtime.UnlockOSThread()
 	}
 
@@ -384,16 +392,25 @@ func (c *wgcCapturer) AcquireNextFrame() (*Frame, error) {
 	var capFrame unsafe.Pointer
 	deadline := time.Now().Add(200 * time.Millisecond)
 	for {
+		if c.closed || c.framePool == nil {
+			return nil, fmt.Errorf("capturador wgc fechado")
+		}
 		var f unsafe.Pointer
 		hr, _, _ := comCall(c.framePool, wgcSlotPoolTryGetNextFrame, uintptr(unsafe.Pointer(&f)))
-		if hr == 0 && f != nil {
+		if hr != 0 {
+			return nil, fmt.Errorf("TryGetNextFrame(WGC): HRESULT 0x%X", uint32(hr))
+		}
+		if f != nil {
 			capFrame = f
 			break
 		}
 		if time.Now().After(deadline) {
 			return nil, ErrNoNewFrame
 		}
+		// Libera c.mu durante a espera para não bloquear Geometry() (60 Hz) nem Close().
+		c.mu.Unlock()
 		time.Sleep(10 * time.Millisecond)
+		c.mu.Lock()
 	}
 	defer func() {
 		closeWinRTObject(capFrame)
@@ -495,6 +512,10 @@ func (c *wgcCapturer) Close() error {
 	c.stagingTex = nil
 	c.d3dContext = nil
 	c.d3dDevice = nil
+	if c.roInitialized {
+		_, _, _ = procRoUninitialize.Call()
+		c.roInitialized = false
+	}
 	runtime.UnlockOSThread()
 	return nil
 }

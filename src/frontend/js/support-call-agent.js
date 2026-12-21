@@ -28,7 +28,17 @@
   var READY_DUPLICATE_MS = 1500;
   var MAX_REMOTE_PEERS = 3;
   var MAX_BUFFERED_REMOTE_CANDIDATES = 64;
-  var DEFAULT_POLL_MS = 4000;
+  var POLL_RINGING_MS = 4000;
+  var POLL_ACTIVE_MS = 15000;
+  var POLL_IDLE_MS = 20000;
+  var POLL_HIDDEN_MS = 60000;
+  var POLL_MAX_BACKOFF_MS = 60000;
+  var ICE_DISCONNECTED_RESTART_MS = 5500;
+  var ICE_RESTART_COOLDOWN_MS = 4000;
+  var AUDIO_MAX_BITRATE = 40000;
+  var VIDEO_MAX_BITRATE_1V1 = 500000;
+  var VIDEO_MAX_BITRATE_MULTI = 300000;
+  var VIDEO_MAX_FRAMERATE = 15;
 
   function makeError(code, message) {
     var err = new Error(message || "Falha na chamada de suporte.");
@@ -161,17 +171,26 @@
     this._peerConnectionFactory = options.peerConnectionFactory || null;
     this._MediaStream = options.MediaStream || globalObject.MediaStream || null;
     this._now = options.now || function () { return Date.now(); };
-    this._pollMs = options.pollIntervalMs === undefined ? DEFAULT_POLL_MS : options.pollIntervalMs;
+    this._adaptivePoll = options.pollIntervalMs === undefined;
+    this._pollMs = options.pollIntervalMs === undefined ? POLL_RINGING_MS : options.pollIntervalMs;
     this._readyDuplicateMs = options.readyDuplicateWindowMs === undefined ? READY_DUPLICATE_MS : options.readyDuplicateWindowMs;
+    this._iceDisconnectedRestartMs = options.iceDisconnectedRestartMs === undefined ? ICE_DISCONNECTED_RESTART_MS : options.iceDisconnectedRestartMs;
+    this._iceRestartCooldownMs = options.iceRestartCooldownMs === undefined ? ICE_RESTART_COOLDOWN_MS : options.iceRestartCooldownMs;
     this._onRemoteStream = typeof options.onRemoteStream === "function" ? options.onRemoteStream : null;
     this._setInterval = options.setInterval || function (fn, ms) { return globalObject.setInterval(fn, ms); };
     this._clearInterval = options.clearInterval || function (id) { globalObject.clearInterval(id); };
+    this._setTimeout = options.setTimeout || function (fn, ms) { return globalObject.setTimeout(fn, ms); };
+    this._clearTimeout = options.clearTimeout || function (id) { globalObject.clearTimeout(id); };
+    this._document = Object.prototype.hasOwnProperty.call(options, "document") ? options.document : (globalObject.document || null);
 
     this._listeners = [];
     this._listenersInstalled = false;
     this._offs = [];
     this._pollTimer = null;
+    this._pollStarted = false;
     this._pollInFlight = null;
+    this._pollErrorCount = 0;
+    this._visibilityHandler = null;
     this._disposed = false;
     this._phase = "idle";
     this._call = null;
@@ -252,7 +271,7 @@
       } : null,
       peers: peers,
       microphoneMuted: !!(media && media.microphone && media.microphone.muted),
-      cameraEnabled: !!(media && media.camera && (media.camera.state === "live" || media.camera.state === "requesting")),
+      cameraEnabled: !!(media && media.camera && media.camera.state === "live"),
       error: this._error ? { code: this._error.code, message: this._error.message } : null
     };
   };
@@ -262,13 +281,75 @@
     this._emit();
   };
 
+  SupportCallAgent.prototype._nextPollDelayMs = function () {
+    if (this._pollMs <= 0) return 0;
+    var base;
+    if (!this._adaptivePoll) {
+      base = this._pollMs;
+    } else if (this._document && this._document.visibilityState === "hidden") {
+      base = POLL_HIDDEN_MS;
+    } else if (this._phase === "ringing") {
+      base = POLL_RINGING_MS;
+    } else if (this._phase === "active" || this._phase === "joining") {
+      base = POLL_ACTIVE_MS;
+    } else {
+      base = POLL_IDLE_MS;
+    }
+    if (this._pollErrorCount > 0) {
+      return Math.min(POLL_MAX_BACKOFF_MS, base * Math.pow(2, Math.min(this._pollErrorCount, 4)));
+    }
+    return base;
+  };
+
+  SupportCallAgent.prototype._clearPollTimer = function () {
+    if (this._pollTimer) {
+      try { this._clearTimeout(this._pollTimer); } catch (_) {}
+      this._pollTimer = null;
+    }
+  };
+
+  SupportCallAgent.prototype._scheduleNextPoll = function () {
+    this._clearPollTimer();
+    if (this._disposed || !this._pollStarted || this._pollMs <= 0) return;
+    var delay = this._nextPollDelayMs();
+    if (delay <= 0) return;
+    var self = this;
+    this._pollTimer = this._setTimeout(function () {
+      self._pollTimer = null;
+      self._pollOnce();
+    }, delay);
+    if (this._pollTimer && typeof this._pollTimer.unref === "function") this._pollTimer.unref();
+  };
+
+  SupportCallAgent.prototype._installVisibilityListener = function () {
+    if (this._visibilityHandler || !this._document || typeof this._document.addEventListener !== "function") return;
+    var self = this;
+    this._visibilityHandler = function () {
+      if (self._disposed) return;
+      if (self._document && self._document.visibilityState !== "hidden") {
+        self._clearPollTimer();
+        self._pollOnce();
+      } else {
+        self._scheduleNextPoll();
+      }
+    };
+    try { this._document.addEventListener("visibilitychange", this._visibilityHandler); } catch (_) { this._visibilityHandler = null; }
+  };
+
   SupportCallAgent.prototype.start = async function () {
     if (this._disposed) throw makeError("disposed", "O controlador da chamada já foi encerrado.");
     this._installListeners();
-    try { await this.refreshCurrent(true); } catch (_) { /* sem chamada/config no boot é normal */ }
-    if (this._pollMs > 0 && !this._pollTimer && !this._disposed) {
-      var self = this;
-      this._pollTimer = this._setInterval(function () { self._pollOnce(); }, this._pollMs);
+    try {
+      await this.refreshCurrent(true);
+      this._pollErrorCount = 0;
+    } catch (_) {
+      this._pollErrorCount += 1;
+      /* sem chamada/config no boot é normal */
+    }
+    if (!this._disposed && this._pollMs > 0) {
+      this._pollStarted = true;
+      this._installVisibilityListener();
+      this._scheduleNextPoll();
     }
     return this.snapshot();
   };
@@ -276,7 +357,13 @@
   SupportCallAgent.prototype._pollOnce = function () {
     if (this._disposed || this._operation || this._pollInFlight) return;
     var self = this;
-    this._pollInFlight = this.refreshCurrent(true).catch(function () {}).finally(function () { self._pollInFlight = null; });
+    this._pollInFlight = this.refreshCurrent(true).then(
+      function () { self._pollErrorCount = 0; },
+      function () { self._pollErrorCount += 1; }
+    ).finally(function () {
+      self._pollInFlight = null;
+      if (!self._disposed) self._scheduleNextPoll();
+    });
   };
 
   // suppressErrors=true é para o boot/poll silencioso. force=true é para o toque:
@@ -335,37 +422,48 @@
 
   SupportCallAgent.prototype._applyBridgeState = async function (state, fromCurrent) {
     if (this._disposed || !state || typeof state !== "object") return;
+    var prevPhase = this._phase;
     var call = state.call && typeof state.call === "object" ? state.call : null;
     if (!state.hasCall || !call) {
       if (this._session) {
         var previousError = state.lastErrorCode ? { code: state.lastErrorCode, message: state.lastErrorMessage || "A chamada foi encerrada." } : null;
-        this._teardownSession("bridge_no_call", true);
         this._phase = "idle"; this._call = null;
         if (previousError) this._error = previousError;
-        this._emit();
+        await this._teardownSession("bridge_no_call", true);
+        if (this._disposed) return;
       } else if (this._phase === "ringing" || this._phase === "available") {
         this._phase = "idle"; this._call = null; this._emit();
       } else if (this._error) {
         this._error = null; this._emit();
       }
+      if (this._phase !== prevPhase) this._scheduleNextPoll();
       return;
     }
     var prev = this._call;
+    var prevVersion = prev && typeof prev.version === "number" ? prev.version : 0;
+    var nextVersion = typeof state.callVersion === "number" && state.callVersion > 0
+      ? state.callVersion
+      : (call && typeof call.version === "number" ? call.version : 0);
+    var versionChanged = !fromCurrent && prevVersion > 0 && nextVersion > prevVersion;
     if (!prev || call.version >= prev.version) this._call = call;
     call = this._call || call;
 
     if (this._session) {
       if (state.joined === false || !call || call.status !== "Active") {
         var terminal = state.lastErrorCode ? { code: state.lastErrorCode, message: state.lastErrorMessage || "A chamada foi encerrada." } : null;
-        this._teardownSession("bridge_terminal", true);
         this._phase = "idle"; this._call = null;
         if (terminal) this._error = terminal;
-        this._emit();
+        await this._teardownSession("bridge_terminal", true);
+        if (this._disposed) return;
+        if (this._phase !== prevPhase) this._scheduleNextPoll();
         return;
       }
       if (this._session.callId !== call.id) {
-        this._teardownSession("call_changed", true);
-        this._phase = "available"; this._call = call; this._emit(); return;
+        this._phase = "available"; this._call = call;
+        await this._teardownSession("call_changed", true);
+        if (this._disposed) return;
+        if (this._phase !== prevPhase) this._scheduleNextPoll();
+        return;
       }
       // A renovação de credencial incrementa a geração. NÃO recriar a malha:
       // só atualizar lease/geração e continuar usando os mesmos peers.
@@ -377,13 +475,24 @@
       this._session.signalConnected = state.signalConnected !== false;
       this._phase = "active";
       this._emit();
+      if (this._phase !== prevPhase) this._scheduleNextPoll();
       this._scheduleSyncRoster();
+      if (versionChanged && this._pollMs > 0) this._pollOnce();
       return;
     }
 
-    if (call.status === "Ringing") { this._phase = "ringing"; this._error = null; this._emit(); return; }
-    if (call.status === "Active") { this._phase = "available"; this._emit(); return; }
+    if (call.status === "Ringing") {
+      this._phase = "ringing"; this._error = null; this._emit();
+      if (this._phase !== prevPhase) this._scheduleNextPoll();
+      return;
+    }
+    if (call.status === "Active") {
+      this._phase = "available"; this._emit();
+      if (this._phase !== prevPhase) this._scheduleNextPoll();
+      return;
+    }
     this._phase = "idle"; this._call = null; this._emit();
+    if (this._phase !== prevPhase) this._scheduleNextPoll();
   };
 
   SupportCallAgent.prototype._scheduleSyncRoster = function () {
@@ -417,17 +526,19 @@
       await this._activateJoin(join);
       this._phase = "active"; this._error = null;
       this._finishOperation();
+      this._scheduleNextPoll();
       this._emit();
       return this.snapshot();
     } catch (err) {
       this._error = normalizeError(err);
       this._pendingSignals = [];
       if (this._session) await this._teardownSession("accept_failed", true);
-      else { try { await this.media.stop(); } catch (_) { /* melhor esforço */ } }
+      else { try { await (typeof this.media.release === "function" ? this.media.release() : this.media.stop()); } catch (_) { /* melhor esforço */ } }
       if (this._call && this._call.status === "Active") this._phase = "available";
       else if (this._call && this._call.status === "Ringing") this._phase = "ringing";
       else { this._phase = "idle"; this._call = null; }
       this._finishOperation();
+      this._scheduleNextPoll();
       this._emit();
       throw err;
     }
@@ -443,13 +554,13 @@
       await this.media.start({ audio: true });
       var join = await this._bridge("SupportCallJoin", [this._call.id]);
       await this._activateJoin(join);
-      this._phase = "active"; this._finishOperation(); this._emit(); return this.snapshot();
+      this._phase = "active"; this._finishOperation(); this._scheduleNextPoll(); this._emit(); return this.snapshot();
     } catch (err) {
       this._error = normalizeError(err);
       this._pendingSignals = [];
       if (this._session) await this._teardownSession("join_failed", true);
-      else { try { await this.media.stop(); } catch (_) {} }
-      this._phase = "available"; this._finishOperation(); this._emit(); throw err;
+      else { try { await (typeof this.media.release === "function" ? this.media.release() : this.media.stop()); } catch (_) {} }
+      this._phase = "available"; this._finishOperation(); this._scheduleNextPoll(); this._emit(); throw err;
     }
   };
 
@@ -462,10 +573,10 @@
     this._operation = "decline"; this._error = null; this._emit();
     try {
       await this._bridge("SupportCallDecline", [call.id]);
-      this._call = null; this._phase = "idle"; this._finishOperation(); this._emit();
+      this._call = null; this._phase = "idle"; this._finishOperation(); this._scheduleNextPoll(); this._emit();
       return this.snapshot();
     } catch (err) {
-      this._error = normalizeError(err); this._finishOperation(); this._emit(); throw err;
+      this._error = normalizeError(err); this._finishOperation(); this._scheduleNextPoll(); this._emit(); throw err;
     }
   };
 
@@ -480,7 +591,7 @@
     await this._teardownSession("user_finish", true);
     this._call = null; this._phase = "idle";
     if (failure) this._error = normalizeError(failure);
-    this._finishOperation(); this._emit();
+    this._finishOperation(); this._scheduleNextPoll(); this._emit();
     if (failure) throw failure;
     return this.snapshot();
   };
@@ -649,13 +760,43 @@
   };
 
   SupportCallAgent.prototype._peerConnection = function () {
-    var config = { iceServers: (this._session && this._session.iceServers) ? this._session.iceServers.map(function (s) {
-      var r = { urls: s.urls };
-      if (s.username) r.username = s.username; if (s.credential) r.credential = s.credential; return r;
-    }) : [] };
+    var config = {
+      iceServers: (this._session && this._session.iceServers) ? this._session.iceServers.map(function (s) {
+        var r = { urls: s.urls };
+        if (s.username) r.username = s.username; if (s.credential) r.credential = s.credential; return r;
+      }) : [],
+      bundlePolicy: "max-bundle",
+      rtcpMuxPolicy: "require"
+    };
     if (this._peerConnectionFactory) return this._peerConnectionFactory(config);
     if (typeof globalObject.RTCPeerConnection !== "function") throw makeError("webrtc_unavailable", "RTCPeerConnection não está disponível nesta janela.");
     return new globalObject.RTCPeerConnection(config);
+  };
+
+  SupportCallAgent.prototype._applySenderLimits = async function (sender, kind) {
+    if (!sender || typeof sender.getParameters !== "function" || typeof sender.setParameters !== "function") return;
+    try {
+      var params = sender.getParameters() || {};
+      if (!Array.isArray(params.encodings) || !params.encodings.length) params.encodings = [{}];
+      if (kind === "audio") {
+        params.encodings[0].maxBitrate = AUDIO_MAX_BITRATE;
+      } else if (kind === "video") {
+        var peerCount = this._peers ? this._peers.size : 1;
+        params.encodings[0].maxBitrate = peerCount > 1 ? VIDEO_MAX_BITRATE_MULTI : VIDEO_MAX_BITRATE_1V1;
+        params.encodings[0].maxFramerate = VIDEO_MAX_FRAMERATE;
+        params.degradationPreference = "maintain-framerate";
+      }
+      await sender.setParameters(params);
+    } catch (_) { /* best-effort para mocks e WebViews sem setParameters completo */ }
+  };
+
+  SupportCallAgent.prototype._reapplyVideoSenderLimits = function () {
+    var self = this;
+    this._peers.forEach(function (p) {
+      if (!p.disposed && p.videoTransceiver && p.videoTransceiver.sender && p.sendersAttached.video) {
+        self._applySenderLimits(p.videoTransceiver.sender, "video").catch(function () {});
+      }
+    });
   };
 
   SupportCallAgent.prototype._ensurePeer = function (participant, offerer) {
@@ -672,7 +813,8 @@
         pendingAnswerGeneration: null, pendingIceRestart: false, disposed: false,
         remoteStream: null, remoteTracks: new Set(), remoteKinds: new Set(),
         candidateBuffers: new Map(), bufferedCandidateCount: 0, queue: Promise.resolve(),
-        sendersAttached: { audio: false, video: false }
+        sendersAttached: { audio: false, video: false },
+        iceDisconnectTimer: null, lastIceRestartAt: 0
       };
       self._peers.set(key, peer);
       self._bindPeerEvents(peer);
@@ -687,6 +829,7 @@
         self._disposePeer(key);
         throw err;
       }
+      self._reapplyVideoSenderLimits();
       self._emit();
       return peer;
     })();
@@ -698,6 +841,26 @@
     return task;
   };
 
+  SupportCallAgent.prototype._clearPeerIceTimer = function (peer) {
+    if (peer && peer.iceDisconnectTimer) {
+      try { this._clearTimeout(peer.iceDisconnectTimer); } catch (_) {}
+      peer.iceDisconnectTimer = null;
+    }
+  };
+
+  SupportCallAgent.prototype._triggerPeerIceRestart = function (peer) {
+    if (!peer || peer.disposed || this._disposed || !this._session) return;
+    var now = this._now();
+    if (peer.lastIceRestartAt && (now - peer.lastIceRestartAt) < this._iceRestartCooldownMs) return;
+    peer.lastIceRestartAt = now;
+    if (peer.role === "offerer") {
+      var self = this;
+      this._enqueuePeer(peer, function () { return self._negotiate(peer, true); }).catch(function () {});
+    } else if (peer.generation > 0) {
+      this._sendSignal(peer, { kind: "restart-request", generation: peer.generation });
+    }
+  };
+
   SupportCallAgent.prototype._bindPeerEvents = function (peer) {
     var self = this; var pc = peer.pc;
     pc.onicecandidate = function (event) {
@@ -707,7 +870,28 @@
       self._sendSignal(peer, { kind: "candidate", generation: peer.generation, candidate: candidate });
     };
     pc.onconnectionstatechange = function () { if (!peer.disposed && !self._disposed) self._emit(); };
-    pc.oniceconnectionstatechange = function () { if (!peer.disposed && !self._disposed) self._emit(); };
+    pc.oniceconnectionstatechange = function () {
+      if (peer.disposed || self._disposed) return;
+      var iceState = pc.iceConnectionState;
+      if (iceState === "connected" || iceState === "completed" || iceState === "closed") {
+        self._clearPeerIceTimer(peer);
+      } else if (iceState === "disconnected" && self._session) {
+        if (!peer.iceDisconnectTimer) {
+          peer.iceDisconnectTimer = self._setTimeout(function () {
+            peer.iceDisconnectTimer = null;
+            if (peer.disposed || self._disposed || !self._session) return;
+            if (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed") {
+              self._triggerPeerIceRestart(peer);
+            }
+          }, self._iceDisconnectedRestartMs);
+          if (peer.iceDisconnectTimer && typeof peer.iceDisconnectTimer.unref === "function") peer.iceDisconnectTimer.unref();
+        }
+      } else if (iceState === "failed" && self._session) {
+        self._clearPeerIceTimer(peer);
+        self._triggerPeerIceRestart(peer);
+      }
+      self._emit();
+    };
     pc.ontrack = function (event) { self._acceptRemoteTrack(peer, event); };
   };
 
@@ -733,10 +917,12 @@
     if (peer.audioTransceiver && !peer.sendersAttached.audio) {
       await this.media.attachSender("audio", peer.audioTransceiver.sender);
       peer.sendersAttached.audio = true;
+      await this._applySenderLimits(peer.audioTransceiver.sender, "audio");
     }
     if (peer.videoTransceiver && !peer.sendersAttached.video) {
       await this.media.attachSender("video", peer.videoTransceiver.sender);
       peer.sendersAttached.video = true;
+      await this._applySenderLimits(peer.videoTransceiver.sender, "video");
     }
   };
 
@@ -883,6 +1069,7 @@
   SupportCallAgent.prototype._disposePeer = function (key) {
     var peer = this._peers.get(key); if (!peer) return;
     peer.disposed = true;
+    this._clearPeerIceTimer(peer);
     var pc = peer.pc;
     pc.onicecandidate = null; pc.onconnectionstatechange = null; pc.oniceconnectionstatechange = null; pc.ontrack = null;
     this._detachPeerSenders(peer);
@@ -893,6 +1080,7 @@
     this._peers.delete(key);
     if (peer.remoteStream && this._onRemoteStream) { try { this._onRemoteStream(peer.participantId, null); } catch (_) {} }
     peer.remoteStream = null;
+    this._reapplyVideoSenderLimits();
     this._emit();
   };
 
@@ -905,14 +1093,24 @@
     this._session = null;
     this._teardownPeersOnly();
     this._pendingSignals = [];
-    if (stopMedia) { try { await this.media.stop(); } catch (_) {} }
+    if (stopMedia) {
+      try {
+        if (reason === "dispose" || typeof this.media.release !== "function") await this.media.stop();
+        else await this.media.release();
+      } catch (_) {}
+    }
     this._emit();
   };
 
   SupportCallAgent.prototype.dispose = async function () {
     if (this._disposed) return;
     this._disposed = true;
-    if (this._pollTimer) { try { this._clearInterval(this._pollTimer); } catch (_) {} this._pollTimer = null; }
+    this._pollStarted = false;
+    this._clearPollTimer();
+    if (this._visibilityHandler && this._document && typeof this._document.removeEventListener === "function") {
+      try { this._document.removeEventListener("visibilitychange", this._visibilityHandler); } catch (_) {}
+      this._visibilityHandler = null;
+    }
     for (var i = 0; i < this._offs.length; i++) { if (typeof this._offs[i] === "function") { try { this._offs[i](); } catch (_) {} } }
     this._offs = []; this._listenersInstalled = false;
     if (this._mediaOff) { try { this._mediaOff(); } catch (_) {} this._mediaOff = null; }

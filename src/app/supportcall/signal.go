@@ -12,6 +12,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"discovery/app/core/agentconn"
+	"discovery/app/core/tlsutil"
 )
 
 // MaxSignalPayloadBytes limita SDP/candidatos. Uma oferta com duas m-lines
@@ -111,7 +112,11 @@ func signalEndpoints(cfg Config) []signalEndpoint {
 		raw = append(raw, v)
 	}
 	if host := apiHost(cfg.APIServer); host != "" {
-		raw = append(raw, "wss://"+host+"/nats/")
+		wsScheme := "wss://"
+		if strings.EqualFold(strings.TrimSpace(cfg.APIScheme), "http") {
+			wsScheme = "ws://"
+		}
+		raw = append(raw, wsScheme+host+"/nats/")
 	}
 	if v := strings.TrimSpace(cfg.NatsServer); v != "" {
 		raw = append(raw, v)
@@ -162,6 +167,12 @@ func (s *Service) signalOptions(ctx context.Context, join Join, token *signalTok
 	}
 	if ep.ProxyPath != "" {
 		opts = append(opts, nats.ProxyPath(ep.ProxyPath))
+	}
+	lowerURL := strings.ToLower(ep.URL)
+	if strings.HasPrefix(lowerURL, "wss://") || strings.HasPrefix(lowerURL, "tls://") {
+		if tlsCfg := tlsutil.InsecureTLSConfig(); tlsCfg != nil {
+			opts = append(opts, nats.Secure(tlsCfg))
+		}
 	}
 	return opts
 }

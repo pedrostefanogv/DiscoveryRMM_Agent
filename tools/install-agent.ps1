@@ -33,7 +33,10 @@ param(
     [int]$RetryIntervalSec = 10,
     [switch]$VerboseLog,
     [switch]$UseDefaults,
-    [string]$ServerUrl = ''
+    [string]$ServerUrl = '',
+    [switch]$AllowHttp,
+    [string]$ExpectedSha256 = '',
+    [switch]$RequireSigned
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,8 +97,11 @@ function Split-EnrollmentCode {
     }
     if ($srv -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $srv = 'https://' + $srv }
     try { $u = [System.Uri]$srv } catch { Stop-Install 2 ('Enrollment invalido: URL do servidor invalida: ' + $srv) }
-    if ($u.Scheme -ne 'http' -and $u.Scheme -ne 'https') {
-        Stop-Install 2 ('Enrollment invalido: scheme nao suportado: ' + $u.Scheme)
+    if ($u.Scheme -ne 'https' -and (-not ($AllowHttp -and $u.Scheme -eq 'http'))) {
+        Stop-Install 2 ('Enrollment invalido: apenas https:// e aceito (use -AllowHttp para permitir http://): ' + $u.Scheme)
+    }
+    if ($u.UserInfo) {
+        Stop-Install 2 'Enrollment invalido: URL do servidor nao pode conter credenciais (UserInfo)'
     }
     if (-not $u.Host) { Stop-Install 2 'Enrollment invalido: URL sem host' }
     $origin = $u.GetLeftPart([System.UriPartial]::Authority).TrimEnd('/')
@@ -182,7 +188,7 @@ try {
     if ($InstallDir -and $InstallDir -match '[<>|?*"]') { Stop-Install 2 'InstallDir contem caracteres invalidos' }
 
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch { }
 
     $tmpExe = Join-Path $env:TEMP ('discovery-agent-install-' + [Guid]::NewGuid().ToString('N') + '.exe')
@@ -200,8 +206,14 @@ try {
             Stop-Install 2 'Sem -Enrollment: informe -ServerUrl (ou use o script servido pelo servidor)'
         }
         try { $u = [System.Uri]$ServerUrl } catch { Stop-Install 2 ('ServerUrl invalida: ' + $ServerUrl) }
-        if ($u.Scheme -ne 'http' -and $u.Scheme -ne 'https') {
-            Stop-Install 2 ('ServerUrl com scheme invalido: ' + $u.Scheme)
+        if ($u.Scheme -ne 'https' -and (-not ($AllowHttp -and $u.Scheme -eq 'http'))) {
+            Stop-Install 2 ('ServerUrl invalida: apenas https:// e aceito (use -AllowHttp para permitir http://): ' + $u.Scheme)
+        }
+        if ($u.UserInfo) {
+            Stop-Install 2 'ServerUrl invalida: URL nao pode conter credenciais (UserInfo)'
+        }
+        if (-not $u.Host) {
+            Stop-Install 2 'ServerUrl invalida: URL sem host'
         }
         $origin = $u.GetLeftPart([System.UriPartial]::Authority).TrimEnd('/')
         Write-InstallLog ('Baixando instalador zero-touch generico de ' + $origin)
@@ -217,10 +229,34 @@ try {
     } finally { $fs.Close() }
     if ($b1 -ne 0x4D -or $b2 -ne 0x5A) { Stop-Install 1001 'Arquivo baixado nao e um executavel Windows (MZ)' }
 
+    if ($ExpectedSha256) {
+        $expectedHash = $ExpectedSha256.Trim().ToLowerInvariant()
+        if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+            Stop-Install 2 'ExpectedSha256 invalido: esperado 64 caracteres hexadecimais'
+        }
+        $actualHash = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $expectedHash) {
+            Stop-Install 1001 ('Falha na verificacao SHA256 do instalador (esperado ' + $expectedHash + ', obtido ' + $actualHash + ')')
+        }
+        Write-InstallLog ('SHA256 verificado com sucesso: ' + $actualHash)
+    }
+
+    $sig = Get-AuthenticodeSignature -LiteralPath $tmpExe
+    if ($sig.Status -eq 'Valid') {
+        Write-InstallLog ('Assinatura Authenticode valida: ' + $sig.SignerCertificate.Subject)
+    } elseif ($sig.Status -eq 'NotSigned') {
+        if ($RequireSigned) {
+            Stop-Install 1001 'Instalador nao possui assinatura Authenticode (-RequireSigned ativo)'
+        }
+        Write-InstallLog 'Aviso: instalador sem assinatura Authenticode (NotSigned)' 'WARN'
+    } else {
+        Stop-Install 1001 ('Assinatura Authenticode invalida (' + $sig.Status + '): ' + $sig.StatusMessage)
+    }
+
     $installCode = Invoke-InstallerRun -ExePath $tmpExe -ExtraArgs $extra
     Write-InstallLog ('Instalacao concluida (exit code ' + $installCode + ')')
     Write-InstallLog '=== install-agent Discovery RMM: fim ==='
-    exit 0
+    exit $installCode
 }
 catch {
     Write-InstallLog ('ERRO: ' + $_.Exception.Message) 'ERROR'

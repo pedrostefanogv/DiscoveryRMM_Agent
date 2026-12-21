@@ -2,7 +2,6 @@ package remotesession
 
 import (
 	"strings"
-	"sync"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/rtp"
@@ -41,7 +40,6 @@ func msToPlayoutDelayUnits(ms int) uint16 {
 type playoutDelayInterceptor struct {
 	interceptor.NoOp
 	maxDelayUnits uint16
-	mu            sync.Mutex
 }
 
 // BindLocalStream envolve o RTPWriter de streams de vídeo para anexar a extensão

@@ -426,7 +426,11 @@ func buildAnnotationShape(cmd AnnotationCommand, now time.Time) (AnnotationShape
 		text = ""
 	}
 
-	if len(cmd.Points) < 2 {
+	if tool == AnnotationToolNumber {
+		if len(cmd.Points) < 1 {
+			return AnnotationShape{}, errors.New("etiqueta numerada requer ao menos 1 ponto")
+		}
+	} else if len(cmd.Points) < 2 {
 		return AnnotationShape{}, errors.New("anotação requer ao menos 2 pontos")
 	}
 

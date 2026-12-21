@@ -24,7 +24,11 @@ func init() {
 type openH264Encoder struct {
 	mu             sync.Mutex
 	ctx            *C.DiscOpenH264
+	width          int
+	height         int
 	fps            int
+	lastPTS        time.Duration
+	hasLastPTS     bool
 	forceKeyNext   atomic.Bool
 	framesSinceKey int  // frames enviados desde o ultimo IDR
 	encodedOnce    bool // ja houve algum frame codificado?
@@ -57,8 +61,10 @@ func newOpenH264Encoder(cfg Config) (VideoEncoder, error) {
 	}
 
 	return &openH264Encoder{
-		ctx: h,
-		fps: max(1, cfg.FPS),
+		ctx:    h,
+		width:  cfg.Width,
+		height: cfg.Height,
+		fps:    max(1, cfg.FPS),
 	}, nil
 }
 
@@ -74,11 +80,11 @@ func (e *openH264Encoder) ForceKeyframe() {
 func (e *openH264Encoder) gopFrames() int { return max(1, 2*e.fps) }
 
 // beginFrameForceIDR decide se o frame atual deve ser IDR: (a) primeiro frame,
-// (b) pedido explicito do viewer (prioridade, zera o contador) ou (c) contador
-// de frames sem keyframe atingindo o GOP.
+// (b) pedido explicito do viewer (prioridade) ou (c) contador de frames sem
+// keyframe atingindo o GOP. Não zera framesSinceKey antecipadamente — o reset
+// ocorre apenas em finishFrame(true) quando um keyframe é de fato emitido.
 func (e *openH264Encoder) beginFrameForceIDR() int {
 	if e.forceKeyNext.Swap(false) {
-		e.framesSinceKey = 0
 		return 1
 	}
 	if !e.encodedOnce || e.framesSinceKey >= e.gopFrames() {
@@ -116,8 +122,8 @@ func (e *openH264Encoder) EncodeBGRA(bgra []byte, stride int, pts time.Duration)
 	if e.closed || e.ctx == nil {
 		return nil, fmt.Errorf("encoder fechado")
 	}
-	if len(bgra) == 0 {
-		return nil, fmt.Errorf("buffer BGRA vazio")
+	if err := validateBGRABuffer(bgra, stride, e.width, e.height); err != nil {
+		return nil, err
 	}
 
 	// Um unico IDR por sessao e insuficiente: se o decoder perde esse IDR
@@ -141,16 +147,25 @@ func (e *openH264Encoder) EncodeBGRA(bgra []byte, stride int, pts time.Duration)
 		&outKey,
 	)
 	if rc != 0 {
+		if fk != 0 {
+			e.forceKeyNext.Store(true)
+		}
 		return nil, fmt.Errorf("oh264_encode_bgra falhou: %d", int(rc))
 	}
-	e.finishFrame(outKey != 0)
 	if outLen <= 0 || outPtr == nil {
+		if fk != 0 {
+			e.forceKeyNext.Store(true)
+		}
 		return nil, nil
 	}
+	e.finishFrame(outKey != 0)
+	dur := computeFrameDuration(pts, e.lastPTS, e.hasLastPTS, e.fps)
+	e.lastPTS = pts
+	e.hasLastPTS = true
 	data := C.GoBytes(unsafe.Pointer(outPtr), outLen)
 	return &EncodedSample{
 		Data:       data,
-		Duration:   time.Second / time.Duration(e.fps),
+		Duration:   dur,
 		IsKeyframe: outKey != 0,
 	}, nil
 }

@@ -4,10 +4,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"discovery/app/core/platform"
 	"discovery/app/enrollment"
 )
+
+func removeOpenedEnrollmentFile(path string) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return
+	}
+	if _, err := enrollment.RemoveSourceFile(p, nil); err != nil {
+		fmt.Fprintf(os.Stderr, "[enrollment] aviso: falha ao apagar arquivo de provisionamento %s: %v\n", p, err)
+	}
+}
 
 // HandleEnrollmentActivation processa uma superfície de convite passada na
 // linha de comando: /ENROLL=<code>, --enroll=<code>, --enroll-file=<path>,
@@ -19,12 +30,17 @@ import (
 // pendente (texto puro com ACL restrita) e reinicia o serviço DiscoveryAgent.
 // O registro em si é feito pelo serviço no próximo bootstrap (debug.Service).
 // O auxiliar nunca fala com a rede.
+//
+// Sempre que um arquivo de provisionamento (.dagent) é aberto pelo agente,
+// ele é apagado do disco ao concluir a abertura, independentemente de sucesso
+// ou falha na validação, elevação, lock ou registro junto ao servidor.
 func HandleEnrollmentActivation(args []string) (handled bool, exitCode int) {
 	parsed, found, err := enrollment.ParseCLIArgs(args)
 	if !found {
 		return false, 0
 	}
 	if err != nil {
+		removeOpenedEnrollmentFile(parsed.SourceFile)
 		fmt.Fprintf(os.Stderr, "[enrollment] convite invalido: %v\n", err)
 		return true, 1
 	}
@@ -34,9 +50,13 @@ func HandleEnrollmentActivation(args []string) (handled bool, exitCode int) {
 		if parsed.SourceFile != "" {
 			abs, aerr := filepath.Abs(parsed.SourceFile)
 			if aerr != nil {
+				removeOpenedEnrollmentFile(parsed.SourceFile)
 				fmt.Fprintf(os.Stderr, "[enrollment] nao foi possivel resolver o caminho do convite: %v\n", aerr)
 				return true, 1
 			}
+			// Apaga o .dagent mesmo que o UAC seja cancelado ou a elevacao falhe;
+			// se o processo elevado ja o tiver removido, RemoveSourceFile e idempotente.
+			defer removeOpenedEnrollmentFile(abs)
 			elevArgs = []string{"--enroll-file=" + abs}
 		} else {
 			// Nao reenviar o segredo no argv do processo elevado: qualquer usuario
@@ -66,6 +86,20 @@ func HandleEnrollmentActivation(args []string) (handled bool, exitCode int) {
 		return true, code
 	}
 
+	// Processo elevado: o arquivo .dagent ja foi lido e deve ser removido ao sair,
+	// independentemente de lock existente, erro ao gravar pending ou resultado do registro.
+	defer removeOpenedEnrollmentFile(parsed.SourceFile)
+
+	locked, lerr := enrollment.LockExists()
+	if lerr != nil {
+		fmt.Fprintf(os.Stderr, "[enrollment] falha ao verificar vinculo persistente: %v\n", lerr)
+		return true, 1
+	}
+	if locked {
+		fmt.Fprintf(os.Stderr, "[enrollment] %v\n", enrollment.ErrLocked)
+		return true, 1
+	}
+
 	if err := deliverPendingEnrollment(parsed); err != nil {
 		fmt.Fprintf(os.Stderr, "[enrollment] %v\n", err)
 		return true, 1
@@ -79,8 +113,7 @@ func HandleEnrollmentActivation(args []string) (handled bool, exitCode int) {
 }
 
 // deliverPendingEnrollment grava o convite pendente e o caminho do .dagent
-// original (quando houver) para o serviço consumir. O arquivo .dagent NÃO é
-// apagado aqui: a remoção só acontece no serviço, após o sucesso durável.
+// original (quando houver) para o serviço consumir.
 func deliverPendingEnrollment(parsed enrollment.ParsedInvite) error {
 	if err := enrollment.WritePendingInvite(enrollment.DefaultPendingPath(), parsed.Code(), parsed.SourceFile); err != nil {
 		return fmt.Errorf("gravar convite pendente: %w", err)

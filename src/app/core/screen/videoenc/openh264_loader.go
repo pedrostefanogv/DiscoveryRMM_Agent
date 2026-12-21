@@ -9,18 +9,24 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"discovery/app/core/platform"
 )
 
 const (
 	openH264DLLName = "openh264-2.4.1-win64.dll"
 	openH264URL     = "https://ciscobinary.openh264.org/openh264-2.4.1-win64.dll.bz2"
-	// SHA-256 do openh264-2.4.1-win64.dll descomprimido (pode ser sobrescrito via env).
+	// SHA-256 oficial do openh264-2.4.1-win64.dll (Cisco v2.4.1) descomprimido.
+	// A verificação SHA-256 é OBRIGATÓRIA; DISCOVERY_OPENH264_SHA256 serve apenas
+	// como override explícito e nunca desabilita a checagem.
+	openH264DefaultSHA256     = "081b0c081480d177cbfddfbc90b1613640e702f875897b30d8de195cde73dd34"
 	openH264ExpectedSHA256Env = "DISCOVERY_OPENH264_SHA256"
 )
 
@@ -29,14 +35,20 @@ var (
 	openH264Cached string
 )
 
-func openH264CacheDir() string {
-	if pd := os.Getenv("ProgramData"); pd != "" {
-		return filepath.Join(pd, "DiscoveryRMM", "codecs")
+func openH264CacheDir() (string, error) {
+	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
+		return filepath.Join(pd, "DiscoveryRMM", "codecs"), nil
 	}
-	if dir, err := os.UserCacheDir(); err == nil && dir != "" {
-		return filepath.Join(dir, "DiscoveryRMM", "codecs")
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		return filepath.Join(filepath.Dir(exe), "codecs"), nil
 	}
-	return filepath.Join(os.TempDir(), "DiscoveryRMM", "codecs")
+	return "", fmt.Errorf("diretório seguro de codecs indisponível (ProgramData e executável ausentes)")
+}
+
+func hardenCodecsDir(dir string) {
+	if err := platform.HardenDataDirACL(dir); err != nil {
+		log.Printf("videoenc: aviso ao endurecer ACL de %s: %v", dir, err)
+	}
 }
 
 // EnsureOpenH264DLL garante que o binário oficial da Cisco OpenH264 esteja
@@ -50,12 +62,17 @@ func EnsureOpenH264DLL(ctx context.Context) (string, error) {
 		if st, err := os.Stat(openH264Cached); err == nil && st.Size() > 100*1024 {
 			return openH264Cached, nil
 		}
+		openH264Cached = ""
 	}
 
-	dir := openH264CacheDir()
+	dir, err := openH264CacheDir()
+	if err != nil {
+		return "", err
+	}
 	target := filepath.Join(dir, openH264DLLName)
 	if st, err := os.Stat(target); err == nil && st.Size() > 100*1024 {
-		if err := verifyOptionalSHA256(target); err == nil {
+		hardenCodecsDir(dir)
+		if err := verifyOpenH264SHA256(target); err == nil {
 			openH264Cached = target
 			return target, nil
 		}
@@ -65,6 +82,7 @@ func EnsureOpenH264DLL(ctx context.Context) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("criar dir de codecs: %w", err)
 	}
+	hardenCodecsDir(dir)
 
 	dlCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -83,11 +101,11 @@ func EnsureOpenH264DLL(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("download Cisco OpenH264 HTTP %d", resp.StatusCode)
 	}
 
-	tmp := target + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	f, err := os.CreateTemp(dir, "openh264-*.tmp")
 	if err != nil {
 		return "", err
 	}
+	tmp := f.Name()
 
 	bz := bzip2.NewReader(io.LimitReader(resp.Body, 16*1024*1024))
 	written, copyErr := io.Copy(f, io.LimitReader(bz, 32*1024*1024))
@@ -101,7 +119,7 @@ func EnsureOpenH264DLL(ctx context.Context) (string, error) {
 		_ = os.Remove(tmp)
 		return "", err
 	}
-	if err := verifyOptionalSHA256(tmp); err != nil {
+	if err := verifyOpenH264SHA256(tmp); err != nil {
 		_ = os.Remove(tmp)
 		return "", err
 	}
@@ -131,10 +149,10 @@ func verifyPEHeader(path string) error {
 	return nil
 }
 
-func verifyOptionalSHA256(path string) error {
+func verifyOpenH264SHA256(path string) error {
 	expected := strings.TrimSpace(strings.ToLower(os.Getenv(openH264ExpectedSHA256Env)))
 	if expected == "" {
-		return nil
+		expected = openH264DefaultSHA256
 	}
 	f, err := os.Open(path)
 	if err != nil {

@@ -431,3 +431,233 @@ test("parser do envelope replica o console: ready, signal tipado, remetente pelo
   assert.equal(agentApi.senderKeyFromSubject(INBOUND, INBOUND.replace("*", HOST_ID.replace(/-/g, "")).replace(".out", ".in")), null);
   assert.equal(agentApi.senderKeyFromSubject(INBOUND, "outro." + INBOUND), null);
 });
+
+test("segunda chamada funciona apos encerrar a primeira ou apos falha no aceite (reusa SupportCallMedia)", async () => {
+  const h = makeHarness();
+  await h.controller.start();
+  h.bridge.fail.accept = new Error("falha transitoria no accept");
+  await assert.rejects(h.controller.acceptCall(), /falha transitoria/);
+  assert.equal(h.controller.snapshot().phase, "ringing");
+  assert.equal(h.media.snapshot().state, "idle", "falha no aceite nao pode fechar permanentemente a midia");
+
+  h.bridge.fail.accept = null;
+  await h.controller.acceptCall();
+  assert.equal(h.controller.snapshot().phase, "active");
+  await h.controller.endCall();
+  assert.equal(h.controller.snapshot().phase, "idle");
+  assert.equal(h.media.snapshot().state, "idle", "encerrar chamada nao pode fechar permanentemente a midia");
+
+  // Segunda chamada na mesma janela companion
+  h.bridge.current = stateFixture();
+  await h.controller.refreshCurrent();
+  assert.equal(h.controller.snapshot().phase, "ringing");
+  await h.controller.acceptCall();
+  assert.equal(h.controller.snapshot().phase, "active");
+  assert.ok(h.media.getAudioTrack());
+});
+
+test("iceConnectionState failed dispara ICE restart no offerer e restart-request no answerer", async () => {
+  const h = await joinHarness();
+  // Host (offerer remoto, somos answerer)
+  h.events.emit("supportcall:signal", wireFrom(HOST_ID, { type: "signal", to: SELF_ID, signal: { kind: "offer", generation: 1, sdp: "host-offer", iceRestart: false } }));
+  await waitFor(() => isPublishedWire(h.bridge, "signal", "answer"), "answer host");
+  const hostPc = h.pcs[0];
+
+  // Guest (somos offerer)
+  h.events.emit("supportcall:signal", wireFrom(GUEST_ID, { type: "ready", to: "*" }));
+  await waitFor(() => isPublishedWire(h.bridge, "signal", "offer"), "offer guest");
+  const guestPc = h.pcs.find((pc) => pc !== hostPc);
+  h.events.emit("supportcall:signal", wireFrom(GUEST_ID, { type: "signal", to: SELF_ID, signal: { kind: "answer", generation: 1, sdp: "guest-answer" } }));
+  await waitFor(() => guestPc.signalingState === "stable", "guest stable");
+
+  // Answerer sofre falha de ICE -> envia restart-request
+  hostPc.iceConnectionState = "failed";
+  hostPc.oniceconnectionstatechange();
+  const restartReq = await waitFor(() => isPublishedWire(h.bridge, "signal", "restart-request"), "restart-request ao host");
+  assert.equal(restartReq.payload.to, HOST_ID);
+  assert.equal(restartReq.payload.signal.generation, 1);
+
+  // Offerer sofre falha de ICE -> renegocia com iceRestart: true
+  guestPc.iceConnectionState = "failed";
+  guestPc.oniceconnectionstatechange();
+  const restartOffer = await waitFor(
+    () => h.bridge.published.find((item) => item.payload.type === "signal" && item.payload.signal.kind === "offer" && item.payload.signal.iceRestart === true),
+    "offer iceRestart ao guest"
+  );
+  assert.equal(restartOffer.payload.to, GUEST_ID);
+  assert.equal(restartOffer.payload.signal.generation, 2);
+  assert.deepEqual(guestPc.lastOfferOptions, { iceRestart: true });
+});
+
+test("RTCPeerConnection usa max-bundle/rtcpMuxPolicy require e aplica limites de bitrate/framerate nos senders", async () => {
+  const h = await joinHarness();
+  const applied = [];
+  const attachParams = (pc) => {
+    for (const tx of pc.transceivers) {
+      if (!tx.sender.getParameters) {
+        let params = { encodings: [{}] };
+        tx.sender.getParameters = () => structuredClone(params);
+        tx.sender.setParameters = async (next) => { params = structuredClone(next); applied.push({ kind: tx.receiver.track.kind, params }); };
+      }
+    }
+  };
+  // Intercepta addTransceiver no próximo PC para inspecionar setParameters
+  const origFactory = h.controller._peerConnectionFactory;
+  h.controller._peerConnectionFactory = (config) => {
+    const pc = origFactory(config);
+    const origAdd = pc.addTransceiver.bind(pc);
+    pc.addTransceiver = (kind, init) => {
+      const tx = origAdd(kind, init);
+      attachParams(pc);
+      return tx;
+    };
+    return pc;
+  };
+  const hostPc = h.pcs[0];
+  assert.equal(hostPc.config.bundlePolicy, "max-bundle");
+  assert.equal(hostPc.config.rtcpMuxPolicy, "require");
+
+  // Guest (somos offerer, 2 peers ativos na malha -> video bitrate 300_000)
+  h.events.emit("supportcall:signal", wireFrom(GUEST_ID, { type: "ready", to: "*" }));
+  await waitFor(() => isPublishedWire(h.bridge, "signal", "offer"), "offer guest");
+  const audioLimit = applied.find((a) => a.kind === "audio");
+  const videoLimit = applied.find((a) => a.kind === "video");
+  assert.ok(audioLimit, "deve aplicar setParameters no sender de áudio");
+  assert.equal(audioLimit.params.encodings[0].maxBitrate, 40000);
+  assert.ok(videoLimit, "deve aplicar setParameters no sender de vídeo");
+  assert.equal(videoLimit.params.encodings[0].maxBitrate, 300000);
+  assert.equal(videoLimit.params.encodings[0].maxFramerate, 15);
+  assert.equal(videoLimit.params.degradationPreference, "maintain-framerate");
+});
+
+test("polling adaptativo ajusta intervalo por fase/visibilidade, faz backoff e reage a callVersion do heartbeat", async () => {
+  const events = makeEvents();
+  const bridge = makeBridge(events);
+  const mar = makeMedia(bridge.log);
+  const pc = makePCFactory();
+  const scheduled = [];
+  let nextId = 1;
+  const docListeners = new Map();
+  const fakeDoc = {
+    visibilityState: "visible",
+    addEventListener(type, fn) { docListeners.set(type, fn); },
+    removeEventListener(type) { docListeners.delete(type); },
+  };
+  const controller = agentApi.create({
+    bridge, media: mar.media, eventSource: events, peerConnectionFactory: pc.factory,
+    MediaStream: FakeStream, document: fakeDoc,
+    setTimeout(fn, ms) { const id = nextId++; scheduled.push({ id, fn, ms, cleared: false }); return id; },
+    clearTimeout(id) { const item = scheduled.find((x) => x.id === id); if (item) item.cleared = true; },
+  });
+
+  // Boot em ringing -> 4000ms
+  await controller.start();
+  assert.equal(scheduled.at(-1).ms, 4000);
+
+  // Aceita -> active -> 15000ms
+  await controller.acceptCall();
+  bridge.current = stateFixture({ hasCall: true, call: callFixture("Active", 4), joined: true, participantId: SELF_ID, role: "EndUser", generation: 1, callVersion: 4, signalConnected: true });
+  assert.equal(scheduled.at(-1).ms, 15000);
+
+  // Heartbeat incrementa callVersion -> dispara poll imediato
+  const currentBefore = bridge.log.filter((x) => x === "Current").length;
+  events.emit("supportcall:state", stateFixture({ hasCall: true, call: callFixture("Active", 4), joined: true, participantId: SELF_ID, role: "EndUser", generation: 1, callVersion: 4, signalConnected: true }));
+  await flush();
+  assert.equal(bridge.log.filter((x) => x === "Current").length, currentBefore + 1);
+
+  // Oculta janela -> 60000ms
+  fakeDoc.visibilityState = "hidden";
+  docListeners.get("visibilitychange")();
+  assert.equal(scheduled.at(-1).ms, 60000);
+
+  // Volta a ficar visível -> dispara poll imediato
+  const beforeVisible = bridge.log.filter((x) => x === "Current").length;
+  fakeDoc.visibilityState = "visible";
+  docListeners.get("visibilitychange")();
+  await flush();
+  assert.equal(bridge.log.filter((x) => x === "Current").length, beforeVisible + 1);
+
+  // Erro no poll -> backoff exponencial (15000 * 2 = 30000, depois 60000)
+  const origCurrent = bridge.SupportCallCurrent.bind(bridge);
+  bridge.SupportCallCurrent = async () => { throw new Error("offline"); };
+  controller._pollOnce();
+  await flush();
+  assert.equal(scheduled.at(-1).ms, 30000);
+  controller._pollOnce();
+  await flush();
+  assert.equal(scheduled.at(-1).ms, 60000);
+
+  // Sucesso reseta backoff
+  bridge.SupportCallCurrent = origCurrent;
+  controller._pollOnce();
+  await flush();
+  assert.equal(scheduled.at(-1).ms, 15000);
+
+  await controller.dispose();
+});
+
+test("ICE restart dispara após disconnected prolongado, cancela ao reconectar e respeita cooldown", async () => {
+  let now = 10000;
+  const timers = [];
+  let nextId = 1;
+  const events = makeEvents();
+  const bridge = makeBridge(events);
+  const mar = makeMedia(bridge.log);
+  const pc = makePCFactory();
+  const controller = agentApi.create({
+    bridge, media: mar.media, eventSource: events, peerConnectionFactory: pc.factory,
+    MediaStream: FakeStream, pollIntervalMs: 0, now: () => now,
+    iceDisconnectedRestartMs: 5500, iceRestartCooldownMs: 4000,
+    setTimeout(fn, ms) { const entry = { id: nextId++, fn, ms, cleared: false }; timers.push(entry); return entry.id; },
+    clearTimeout(id) { const entry = timers.find((t) => t.id === id); if (entry) entry.cleared = true; },
+  });
+  await controller.start();
+  await controller.acceptCall();
+  events.emit("supportcall:signal", wireFrom(GUEST_ID, { type: "ready", to: "*" }));
+  await waitFor(() => isPublishedWire(bridge, "signal", "offer"), "offer guest");
+  const guestPc = pc.registry.find((p) => p.signalingState === "have-local-offer");
+  events.emit("supportcall:signal", wireFrom(GUEST_ID, { type: "signal", to: SELF_ID, signal: { kind: "answer", generation: 1, sdp: "guest-answer" } }));
+  await waitFor(() => guestPc.signalingState === "stable", "guest stable");
+
+  // Disconnected mas reconecta antes do timer -> timer cancelado, sem ICE restart
+  guestPc.iceConnectionState = "disconnected";
+  guestPc.oniceconnectionstatechange();
+  const firstTimer = timers.at(-1);
+  assert.equal(firstTimer.ms, 5500);
+  guestPc.iceConnectionState = "connected";
+  guestPc.oniceconnectionstatechange();
+  assert.equal(firstTimer.cleared, true);
+
+  // Disconnected prolongado -> dispara ICE restart
+  guestPc.iceConnectionState = "disconnected";
+  guestPc.oniceconnectionstatechange();
+  const secondTimer = timers.at(-1);
+  assert.equal(secondTimer.cleared, false);
+  now += 5500;
+  secondTimer.fn();
+  await waitFor(() => guestPc.offersCreated === 2, "ICE restart após disconnected prolongado");
+  assert.deepEqual(guestPc.lastOfferOptions, { iceRestart: true });
+
+  // Falha imediata dentro do cooldown de 4000ms não dispara outro restart
+  now += 1000;
+  guestPc.iceConnectionState = "failed";
+  guestPc.oniceconnectionstatechange();
+  await flush();
+  assert.equal(guestPc.offersCreated, 2, "cooldown deve suprimir restart imediato duplicado");
+
+  await controller.dispose();
+});
+
+test("cameraEnabled fica false enquanto camera.state está em requesting", async () => {
+  const h = await joinHarness();
+  let resolveCam;
+  h.media._mediaDevices.getUserMedia = () => new Promise((resolve) => { resolveCam = resolve; });
+  const pending = h.controller.setCameraEnabled(true);
+  await flush();
+  assert.equal(h.media.snapshot().camera.state, "requesting");
+  assert.equal(h.controller.snapshot().cameraEnabled, false);
+  resolveCam(new FakeStream([new FakeTrack("video")]));
+  await pending;
+  assert.equal(h.controller.snapshot().cameraEnabled, true);
+  await h.controller.dispose();
+});

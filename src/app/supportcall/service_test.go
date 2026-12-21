@@ -811,3 +811,150 @@ func TestShutdownClosesNATSAndLeavesCurrentCall(t *testing.T) {
 	}
 	env.svc.Shutdown() // idempotente
 }
+
+func TestSignalEndpointsUsesWSForHTTPAPIScheme(t *testing.T) {
+	eps := signalEndpoints(Config{APIScheme: "http", APIServer: "10.0.0.5:8080"})
+	foundWS := false
+	for _, ep := range eps {
+		if strings.HasPrefix(ep.URL, "ws://") {
+			foundWS = true
+		}
+	}
+	if !foundWS {
+		t.Fatalf("esperava endpoint ws:// para APIScheme=http, obteve %+v", eps)
+	}
+}
+
+func TestCredentialRefreshSignalOpenFailureKeepsOldSignalAndSkipsLeave(t *testing.T) {
+	var joins int32
+	var leaves int32
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/join"):
+			n := atomic.AddInt32(&joins, 1)
+			j := joinFixture(testCallID, int(n))
+			j.Signal.ExpiresAtUtc = time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339Nano)
+			jsonResponse(w, 200, j)
+		case strings.HasSuffix(r.URL.Path, "/leave"):
+			atomic.AddInt32(&leaves, 1)
+			jsonResponse(w, 200, callFixture("Active"))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	env := newTestEnv(t, h, -1, nil)
+	env.svc.refreshMargin = -1
+	if _, err := env.svc.Join(context.Background(), testCallID); err != nil {
+		t.Fatal(err)
+	}
+	env.connMu.Lock()
+	oldConn := env.conns[0]
+	env.connMu.Unlock()
+
+	origConnect := env.svc.connectNATS
+	env.svc.connectNATS = func(url string, opts ...nats.Option) (*nats.Conn, error) {
+		return nil, errors.New("falha transitoria no NATS")
+	}
+	defer func() { env.svc.connectNATS = origConnect }()
+
+	if _, err := env.svc.joinInternal(context.Background(), testCallID, true); err == nil {
+		t.Fatal("esperava erro ao falhar openSignal no refresh")
+	}
+	if oldConn.IsClosed() {
+		t.Fatal("conexão NATS antiga não deveria fechar quando openSignal falha no refresh")
+	}
+	if atomic.LoadInt32(&leaves) != 0 {
+		t.Fatalf("não deveria enviar /leave quando refresh falha: leaves=%d", atomic.LoadInt32(&leaves))
+	}
+	st := env.svc.State()
+	if !st.Joined || st.Generation != 1 || !st.SignalConnected {
+		t.Fatalf("estado deveria preservar geração 1 conectada, obteve %+v", st)
+	}
+}
+
+func TestPublishSignalDoesNotBlockDuringSlowHTTP(t *testing.T) {
+	httpStarted := make(chan struct{})
+	releaseHTTP := make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/join"):
+			jsonResponse(w, 200, joinFixture(testCallID, 1))
+		case strings.HasSuffix(r.URL.Path, "/current"):
+			close(httpStarted)
+			<-releaseHTTP
+			jsonResponse(w, 200, apiCurrent{HasCall: true, Call: ptrCall(callFixture("Active"))})
+		case strings.HasSuffix(r.URL.Path, "/leave"):
+			jsonResponse(w, 200, callFixture("Active"))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	env := newTestEnv(t, h, -1, nil)
+	join, err := env.svc.Join(context.Background(), testCallID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other, err := nats.Connect(env.nats.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	gotCh := make(chan string, 1)
+	sub, err := other.Subscribe(join.Signal.OutboundSubject, func(msg *nats.Msg) {
+		select {
+		case gotCh <- string(msg.Data):
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+	if err := other.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	currentDone := make(chan error, 1)
+	go func() {
+		_, err := env.svc.Current(context.Background())
+		currentDone <- err
+	}()
+
+	select {
+	case <-httpStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Current não iniciou a requisição HTTP")
+	}
+
+	payload := `{"v":1,"type":"signal","to":"` + testOtherPID + `","signal":{"kind":"candidate","generation":1}}`
+	pubDone := make(chan error, 1)
+	go func() {
+		pubDone <- env.svc.PublishSignal(testCallID, 1, payload)
+	}()
+
+	select {
+	case err := <-pubDone:
+		if err != nil {
+			t.Fatalf("PublishSignal falhou durante HTTP lento: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(releaseHTTP)
+		t.Fatal("PublishSignal ficou bloqueada enquanto Current segurava opMu")
+	}
+
+	select {
+	case got := <-gotCh:
+		if got != payload {
+			t.Fatalf("payload publicado difere: %s", got)
+		}
+	case <-time.After(1 * time.Second):
+		close(releaseHTTP)
+		t.Fatal("mensagem NATS não chegou enquanto Current ainda estava em voo")
+	}
+
+	close(releaseHTTP)
+	if err := <-currentDone; err != nil {
+		t.Fatalf("Current retornou erro: %v", err)
+	}
+}

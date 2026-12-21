@@ -289,6 +289,26 @@ func ParseCLIArgs(args []string) (parsed ParsedInvite, found bool, err error) {
 				return ParsedInvite{}, true, perr
 			}
 			return ParsedInvite{Invite: inv, Source: "code"}, true, nil
+		case low == "/enroll-file" || low == "--enroll-file" || low == "-enroll-file":
+			if i+1 >= len(args) {
+				return ParsedInvite{}, true, errors.New("flag de enroll-file sem valor")
+			}
+			path := strings.Trim(strings.TrimSpace(args[i+1]), "\"")
+			inv, perr := ParseInviteFile(path)
+			if perr != nil {
+				return ParsedInvite{SourceFile: path}, true, perr
+			}
+			return ParsedInvite{Invite: inv, Source: "file", SourceFile: path}, true, nil
+		case low == "/enroll-uri" || low == "--enroll-uri" || low == "-enroll-uri":
+			if i+1 >= len(args) {
+				return ParsedInvite{}, true, errors.New("flag de enroll-uri sem valor")
+			}
+			uri := strings.Trim(strings.TrimSpace(args[i+1]), "\"")
+			inv, perr := ParseInviteURI(uri)
+			if perr != nil {
+				return ParsedInvite{}, true, perr
+			}
+			return ParsedInvite{Invite: inv, Source: "uri"}, true, nil
 		}
 	}
 	return ParsedInvite{}, false, nil

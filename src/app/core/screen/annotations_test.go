@@ -270,3 +270,21 @@ func TestAnnotationStore_LaserLivePointerAndTrail(t *testing.T) {
 		t.Fatalf("esperava laser nil após desativar")
 	}
 }
+
+func TestAnnotationStore_NumberToolAllowsSinglePoint(t *testing.T) {
+	store := NewAnnotationStore()
+	now := time.Unix(4000, 0)
+
+	changed, err := store.Apply([]byte(`{"op":"add","id":"n1","tool":"number","text":"1","points":[{"x":0.4,"y":0.6}]}`), now)
+	if err != nil || !changed {
+		t.Fatalf("Apply(number 1 ponto) falhou: changed=%v err=%v", changed, err)
+	}
+	shapes, _ := store.Snapshot(now)
+	if len(shapes) != 1 || shapes[0].Tool != AnnotationToolNumber || len(shapes[0].Points) != 1 || shapes[0].Text != "1" {
+		t.Fatalf("shape inesperado: %+v", shapes)
+	}
+
+	if _, err := store.Apply([]byte(`{"op":"add","id":"n2","tool":"number","text":"2","points":[]}`), now); err == nil {
+		t.Fatalf("esperava erro para number sem pontos")
+	}
+}

@@ -60,28 +60,28 @@ func restartAgentServiceForEnrollment() error {
 	defer windows.CloseServiceHandle(h)
 
 	var st windows.SERVICE_STATUS
-	if err := windows.QueryServiceStatus(h, &st); err != nil {
-		return fmt.Errorf("QueryServiceStatus: %w", err)
-	}
-	if st.CurrentState != windows.SERVICE_STOPPED {
-		if st.CurrentState == windows.SERVICE_RUNNING {
+	deadline := time.Now().Add(30 * time.Second)
+	stopSent := false
+	for {
+		if err := windows.QueryServiceStatus(h, &st); err != nil {
+			return fmt.Errorf("QueryServiceStatus: %w", err)
+		}
+		if st.CurrentState == windows.SERVICE_STOPPED {
+			break
+		}
+		if !stopSent && (st.CurrentState == windows.SERVICE_RUNNING || st.CurrentState == windows.SERVICE_PAUSED) {
 			if err := windows.ControlService(h, windows.SERVICE_CONTROL_STOP, &st); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
 				return fmt.Errorf("parar servico: %w", err)
 			}
-		}
-		deadline := time.Now().Add(30 * time.Second)
-		for {
-			if err := windows.QueryServiceStatus(h, &st); err != nil {
-				return fmt.Errorf("QueryServiceStatus: %w", err)
-			}
+			stopSent = true
 			if st.CurrentState == windows.SERVICE_STOPPED {
 				break
 			}
-			if time.Now().After(deadline) {
-				return fmt.Errorf("timeout aguardando o servico parar (estado=%d)", st.CurrentState)
-			}
-			time.Sleep(200 * time.Millisecond)
 		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timeout aguardando o servico parar (estado=%d)", st.CurrentState)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 	if err := windows.StartService(h, 0, nil); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 		return fmt.Errorf("iniciar servico: %w", err)

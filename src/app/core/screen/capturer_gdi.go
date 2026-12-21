@@ -5,6 +5,7 @@ package screen
 import (
 	"fmt"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -81,6 +82,7 @@ type gdiCapturer struct {
 	// (limite ~2000 por processo) — chamar a cada frame esgotaria os slots
 	// em ~1 minuto e crashearia o processo. Re-detecta a cada 5s.
 	lastGeoCheck time.Time
+	mu           sync.Mutex
 	closed       bool
 }
 
@@ -160,6 +162,12 @@ func newGDICapturerRegionIdx(offsetX, offsetY, width, height, monitorIndex int) 
 }
 
 func (c *gdiCapturer) AcquireNextFrame() (*Frame, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, fmt.Errorf("capturador gdi fechado")
+	}
+
 	// ── Padrão MeshAgent (tile.cpp get_desktop_buffer) ──
 	// O DC do desktop é re-adquirido A CADA frame: "We need to do this in
 	// case the current desktop changes". Quando o desktop ativo muda
@@ -290,6 +298,8 @@ func (c *gdiCapturer) ensureDIB(screenDC uintptr) error {
 // (lastGeoCheck), então reflete mudanças de resolução/DPI com atraso máximo
 // de um ciclo — o InputController recebe a origem a cada frame publicado.
 func (c *gdiCapturer) Geometry() (x, y, w, h int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.offsetX, c.offsetY, c.width, c.height
 }
 
@@ -330,11 +340,14 @@ func (c *gdiCapturer) releaseCached() {
 }
 
 func (c *gdiCapturer) Close() error {
+	c.mu.Lock()
 	if c.closed {
+		c.mu.Unlock()
 		return nil
 	}
 	c.closed = true
 	c.releaseCached()
+	c.mu.Unlock()
 	// Despublica este capturer se ele ainda for o ativo (pode ter sido trocado
 	// por outro no meio da sessão).
 	if atualCapturerEh(c) {

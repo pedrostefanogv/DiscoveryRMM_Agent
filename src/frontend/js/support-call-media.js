@@ -199,8 +199,8 @@
     var self = this;
     var constraints = {};
     var base = kind === "audio"
-      ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-      : { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 15, max: 24 } };
+      ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+      : { width: { ideal: 640, max: 640 }, height: { ideal: 360, max: 360 }, frameRate: { ideal: 15, max: 24 } };
     var extra = kind === "audio" ? this._audioConstraints : this._videoConstraints;
     var merged = {};
     var key;
@@ -240,6 +240,7 @@
       stopStream(stream);
       throw makeError(ERROR_CODES.NO_TRACK, "NotFoundError", "O dispositivo não entregou uma track utilizável.", kind);
     }
+    try { chosen.contentHint = kind === "audio" ? "speech" : "motion"; } catch (_) { /* best-effort */ }
     return chosen;
   };
 
@@ -328,11 +329,12 @@
    * Aplica a track nova (ou null) aos senders e só então comita o estado local.
    * Deve ser chamado serializado pelo worker de cada kind.
    */
-  SupportCallMedia.prototype._swapTrack = async function (kind, newTrack) {
+  SupportCallMedia.prototype._swapTrack = async function (kind, newTrack, expectedEpoch) {
     var oldTrack = this._tracks[kind] || null;
     newTrack = newTrack || null;
     if (oldTrack === newTrack) return true;
-    if (this._closed) {
+    var epoch = expectedEpoch !== undefined ? expectedEpoch : this._epoch;
+    if (this._closed || this._epoch !== epoch) {
       stopTrack(newTrack);
       return false;
     }
@@ -358,12 +360,12 @@
       try {
         await this._replaceOnSenders(kind, newTrack);
       } catch (err) {
-        if (!this._closed) this._setKindError(kind, err);
+        if (!this._closed && this._epoch === epoch) this._setKindError(kind, err);
         throw err;
       }
     }
 
-    if (this._closed) {
+    if (this._closed || this._epoch !== epoch) {
       stopTrack(newTrack);
       await Promise.allSettled(senders.map(function (sender) {
         try { return Promise.resolve(sender.replaceTrack(null)); } catch (_) { return Promise.resolve(); }
@@ -401,8 +403,9 @@
     if (this._workers[kind]) return this._workers[kind];
 
     var worker = (async function () {
+      var startEpoch = self._epoch;
       for (;;) {
-        if (self._closed) return;
+        if (self._closed || self._epoch !== startEpoch) return;
         var wanted = self._desired[kind];
         var current = self._tracks[kind];
         var currentLive = isLiveTrack(current);
@@ -416,9 +419,9 @@
           if (currentLive) {
             self._kindState[kind] = "off";
             self._emit("change", { kind: kind });
-            await self._swapTrack(kind, null);
+            await self._swapTrack(kind, null, startEpoch);
           }
-          if (!self._closed) {
+          if (!self._closed && self._epoch === startEpoch) {
             self._kindState[kind] = "off";
             self._trackRequestedDevice[kind] = "";
             self._trackDeviceId[kind] = "";
@@ -443,7 +446,7 @@
         try {
           stream = await self._requestUserMedia(kind, requestedDevice);
         } catch (err) {
-          if (self._closed) return;
+          if (self._closed || self._epoch !== startEpoch) return;
           if (!self._desired[kind]) {
             self._kindState[kind] = "off";
             self._emit("change", { kind: kind });
@@ -454,9 +457,9 @@
           throw captureError;
         }
 
-        if (self._closed || !self._desired[kind]) {
+        if (self._closed || self._epoch !== startEpoch || !self._desired[kind]) {
           stopStream(stream);
-          if (self._closed) return;
+          if (self._closed || self._epoch !== startEpoch) return;
           continue;
         }
 
@@ -465,21 +468,21 @@
           newTrack = self._takeTrack(kind, stream);
         } catch (trackError) {
           stopStream(stream);
-          if (!self._closed) self._setKindError(kind, trackError);
+          if (!self._closed && self._epoch === startEpoch) self._setKindError(kind, trackError);
           throw trackError;
         }
 
         var swapped = false;
         try {
-          swapped = await self._swapTrack(kind, newTrack);
+          swapped = await self._swapTrack(kind, newTrack, startEpoch);
         } catch (swapError) {
           stopTrack(newTrack);
-          if (self._closed) return;
+          if (self._closed || self._epoch !== startEpoch) return;
           throw swapError;
         }
         if (!swapped) {
           stopTrack(newTrack);
-          if (self._closed) return;
+          if (self._closed || self._epoch !== startEpoch) return;
           continue;
         }
 
@@ -590,6 +593,7 @@
     if (this._senders[kind].indexOf(sender) < 0) this._senders[kind].push(sender);
 
     var self = this;
+    var epoch = this._epoch;
     var track = isLiveTrack(this._tracks[kind]) ? this._tracks[kind] : null;
     var called;
     try { called = sender.replaceTrack(track); }
@@ -598,7 +602,7 @@
       return Promise.reject(makeError(ERROR_CODES.SENDER_REJECTED, "SenderReplaceError", "Não foi possível anexar a track ao envio.", kind, err));
     }
     return Promise.resolve(called).then(function () {
-      if (self._closed) {
+      if (self._closed || self._epoch !== epoch) {
         self.detachSender(kind, sender);
         try { return sender.replaceTrack(null); } catch (_) { return null; }
       }
@@ -705,18 +709,17 @@
   };
 
   /**
-   * Encerra tudo. É idempotente e síncrono na parada das tracks (o indicador de
-   * câmera/microfone apaga imediatamente); a Promise aguarda o replaceTrack(null)
-   * best-effort dos senders. getUserMedia que resolver depois encontra epoch
-   * diferente e tem a stream parada sem nunca ser exposta.
+   * Libera tracks e senders da chamada atual sem fechar permanentemente a
+   * instância (volta ao estado idle para permitir uma nova chamada na mesma
+   * janela companion).
    */
-  SupportCallMedia.prototype.stop = function () {
-    if (this._closed) return Promise.resolve(this.snapshot());
-    this._closed = true;
+  SupportCallMedia.prototype._releaseInternal = function (permanent) {
     this._epoch++;
     this._desired.audio = false;
     this._desired.video = false;
     this._muted = false;
+    this._workers.audio = null;
+    this._workers.video = null;
 
     var audio = this._tracks.audio;
     var video = this._tracks.video;
@@ -744,8 +747,25 @@
       catch (_) { cleanup.push(Promise.resolve()); }
     }
     var self = this;
-    this._emit("closed", null);
+    this._emit(permanent ? "closed" : "released", null);
     return Promise.allSettled(cleanup).then(function () { return self.snapshot(); });
+  };
+
+  SupportCallMedia.prototype.release = function () {
+    if (this._closed) return Promise.resolve(this.snapshot());
+    return this._releaseInternal(false);
+  };
+
+  /**
+   * Encerra tudo. É idempotente e síncrono na parada das tracks (o indicador de
+   * câmera/microfone apaga imediatamente); a Promise aguarda o replaceTrack(null)
+   * best-effort dos senders. getUserMedia que resolver depois encontra epoch
+   * diferente e tem a stream parada sem nunca ser exposta.
+   */
+  SupportCallMedia.prototype.stop = function () {
+    if (this._closed) return Promise.resolve(this.snapshot());
+    this._closed = true;
+    return this._releaseInternal(true);
   };
 
   SupportCallMedia.prototype.close = function () { return this.stop(); };

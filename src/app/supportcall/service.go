@@ -92,8 +92,8 @@ type Service struct {
 	refreshRetry    time.Duration
 	refreshMinDelay time.Duration
 
-	opMu sync.Mutex // serializa Current/Join/Heartbeat/Leave/End/Publish
-	mu   sync.Mutex // protege apenas o snapshot/estado
+	opMu sync.Mutex   // serializa Current/Join/Heartbeat/Leave/End
+	mu   sync.RWMutex // protege apenas o snapshot/estado
 
 	call            *Call
 	joined          bool
@@ -235,8 +235,8 @@ func parseLeaseTime(raw string) time.Time {
 
 // State devolve o snapshot local sem tocar na rede.
 func (s *Service) State() State {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.stateLocked()
 }
 
@@ -488,6 +488,10 @@ func validateJoinResult(callID string, join Join) error {
 // ponto em que esses segredos saem do serviço, e eles nunca são logados. O
 // JWT vira auth_token da conexão; o seed não é usado pela ponte.
 func (s *Service) Join(ctx context.Context, callID string) (Join, error) {
+	return s.joinInternal(ctx, callID, false)
+}
+
+func (s *Service) joinInternal(ctx context.Context, callID string, isRefresh bool) (Join, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if s.closed {
@@ -504,16 +508,65 @@ func (s *Service) Join(ctx context.Context, callID string) (Join, error) {
 		return Join{}, err
 	}
 
-	// A API já incrementou a geração e invalidou a credencial NATS anterior.
-	// Fechar a conexão antiga aqui também impede que mensagens atrasadas da
-	// geração antiga cheguem ao WebView como se fossem da nova.
-	s.detachSignal(nil)
 	token := &signalToken{
 		CallID: join.CallID, ParticipantID: join.ParticipantID, Generation: join.Generation,
 		OutboundSubject: join.Signal.OutboundSubject, InboundSubject: join.Signal.InboundSubject,
 		InboundPrefix: signalInboundPrefix(join.Signal.InboundSubject),
 	}
 	lease := parseLeaseTime(join.LeaseExpiresAt)
+
+	if isRefresh {
+		// Renovação proativa: abre a nova conexão NATS ANTES de derrubar a
+		// anterior. Se falhar transitoriamente, mantém a sinalização atual
+		// viva e não envia /leave, permitindo retry no credentialRefreshLoop.
+		sess, err := s.openSignal(ctx, join, token)
+		if err != nil {
+			return Join{}, err
+		}
+		s.mu.Lock()
+		if s.closed || !s.joined || s.callID != callID {
+			s.mu.Unlock()
+			sess.close()
+			return Join{}, coded("not_joined", "Este agent não está inscrito na chamada.")
+		}
+		oldSess := s.signal
+		oldHbCancel := s.hbCancel
+		oldRefreshCancel := s.refreshCancel
+		s.call = &join.Call
+		s.joined = true
+		s.callID = join.CallID
+		s.participantID = join.ParticipantID
+		s.role = join.Role
+		s.generation = join.Generation
+		s.callVersion = join.CallVersion
+		s.leaseExpiresAt = lease
+		s.signal = sess
+		s.signalState = SignalSubscribed
+		s.signalConnected = true
+		s.hbCancel = nil
+		s.refreshCancel = nil
+		s.lastErr = nil
+		s.mu.Unlock()
+		if oldHbCancel != nil {
+			oldHbCancel()
+		}
+		if oldRefreshCancel != nil {
+			oldRefreshCancel()
+		}
+		if oldSess != nil {
+			oldSess.close()
+		}
+		s.startHeartbeat(join.CallID, join.Generation)
+		s.startCredentialRefresh(join.CallID, join.Generation, join.Signal.ExpiresAtUtc)
+		s.emitState()
+		s.logf("[supportcall] refresh join call=%s generation=%d role=%s", join.CallID, join.Generation, join.Role)
+		return join, nil
+	}
+
+	// A API já incrementou a geração e invalidou a credencial NATS anterior.
+	// Fechar a conexão antiga aqui também impede que mensagens atrasadas da
+	// geração antiga cheguem ao WebView como se fossem da nova.
+	s.detachSignal(nil)
 	s.mu.Lock()
 	s.call = &join.Call
 	s.joined = true
@@ -668,7 +721,7 @@ func (s *Service) credentialRefreshLoop(ctx context.Context, callID string, gene
 		if ctx.Err() != nil || s.isClosed() {
 			return
 		}
-		_, err := s.Join(context.Background(), callID)
+		_, err := s.joinInternal(ctx, callID, true)
 		if err == nil {
 			return // o Join vitorioso agendou a próxima renovação
 		}
@@ -690,8 +743,8 @@ func (s *Service) credentialRefreshLoop(ctx context.Context, callID string, gene
 }
 
 func (s *Service) isClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.closed
 }
 
@@ -810,33 +863,33 @@ func (s *Service) End(ctx context.Context, callID string) (Call, error) {
 
 // PublishSignal publica no único subject que a credencial NATS deste
 // participante permite. O payload é JSON pequeno e opaco para a ponte; a
-// geração da chamada é conferida localmente e a credencial expirada/gerração
-// substituída não tem mais conexão viva.
+// geração da chamada é conferida localmente e a credencial expirada/geração
+// substituída não tem mais conexão viva. Não adquire opMu para não ficar
+// bloqueada por requisições HTTP lentas (Current/Heartbeat/Join).
 func (s *Service) PublishSignal(callID string, generation int, payloadJSON string) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-	if s.closed {
-		return coded("closed", "A ponte de chamadas já foi encerrada.")
-	}
 	if err := validateSignalPayload([]byte(payloadJSON)); err != nil {
 		return err
 	}
-	s.mu.Lock()
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return coded("closed", "A ponte de chamadas já foi encerrada.")
+	}
 	if !s.joined || s.signal == nil || s.callID != callID {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return coded("not_joined", "Este agent não está inscrito na chamada.")
 	}
 	if s.generation != generation {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return coded("stale_generation", "Esta sessão da chamada foi substituída por outra mais recente.")
 	}
 	if !s.signalConnected {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return coded("signal_disconnected", "A sinalização NATS não está conectada.")
 	}
 	sess := s.signal
 	outbound := sess.token.OutboundSubject
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if err := sess.nc.Publish(outbound, []byte(payloadJSON)); err != nil {
 		return coded("signal_publish_failed", "Não foi possível publicar a mensagem de sinalização.")
 	}
@@ -848,8 +901,8 @@ func (s *Service) Shutdown() {
 	s.closeOnce.Do(func() {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
-		s.closed = true
 		s.mu.Lock()
+		s.closed = true
 		callID := s.callID
 		joined := s.joined
 		s.mu.Unlock()

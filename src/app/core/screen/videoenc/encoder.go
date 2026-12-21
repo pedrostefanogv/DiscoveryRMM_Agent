@@ -79,6 +79,44 @@ func AlignEvenDimensions(w, h int) (int, int) {
 	return w, h
 }
 
+// validateBGRABuffer garante que stride e tamanho do slice BGRA cobrem toda a
+// imagem width x height antes de passar o ponteiro para CGO (evita over-read/SIGSEGV).
+func validateBGRABuffer(bgra []byte, stride, width, height int) error {
+	if width <= 0 || height <= 0 {
+		return fmt.Errorf("dimensões inválidas (%dx%d)", width, height)
+	}
+	minRow := width * 4
+	if stride < minRow {
+		return fmt.Errorf("stride BGRA inválido: %d < %d (width=%d)", stride, minRow, width)
+	}
+	need := (height-1)*stride + minRow
+	if len(bgra) < need {
+		return fmt.Errorf("buffer BGRA curto: len=%d < %d (%dx%d stride=%d)", len(bgra), need, width, height, stride)
+	}
+	return nil
+}
+
+// computeFrameDuration calcula a duração real do quadro a partir de pts - lastPTS,
+// limitada ao intervalo [1ms, 1s], com fallback para 1s/fps no primeiro quadro
+// ou quando pts não for estritamente crescente.
+func computeFrameDuration(pts, lastPTS time.Duration, hasLastPTS bool, fps int) time.Duration {
+	fallback := time.Second / time.Duration(max(1, fps))
+	if !hasLastPTS {
+		return fallback
+	}
+	delta := pts - lastPTS
+	if delta <= 0 {
+		return fallback
+	}
+	if delta < time.Millisecond {
+		return time.Millisecond
+	}
+	if delta > time.Second {
+		return time.Second
+	}
+	return delta
+}
+
 type backendConstructor func(cfg Config) (VideoEncoder, error)
 
 var (

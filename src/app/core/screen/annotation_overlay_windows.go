@@ -820,19 +820,28 @@ func drawMagnifierLens(dst, snap []byte, w, h int, cx, cy, radius, zoom float64)
 
 	invZoom := 1.0 / zoom
 	stride := w * 4
+	lensOuter := radius + 0.5
+	lensOuterSq := lensOuter * lensOuter
+	outerRSq := outerR * outerR
 
 	for y := minY; y <= maxY; y++ {
 		dy := float64(y) + 0.5 - cy
+		dy2 := dy * dy
 		dyShadow := dy - shadowOffY
+		dyShadow2 := dyShadow * dyShadow
 		rowOff := y * stride
 		for x := minX; x <= maxX; x++ {
 			dx := float64(x) + 0.5 - cx
-			dist := math.Hypot(dx, dy)
-			idx := rowOff + x*4
+			dx2 := dx * dx
+			distSq := dx2 + dy2
 
-			if dist > radius+0.5 {
-				distShadow := math.Hypot(dx, dyShadow)
-				if distShadow < outerR && distShadow > radius-0.5 {
+			if distSq > lensOuterSq {
+				shadowDistSq := dx2 + dyShadow2
+				if shadowDistSq >= outerRSq {
+					continue
+				}
+				distShadow := math.Sqrt(shadowDistSq)
+				if distShadow > radius-0.5 {
 					t := 1.0 - (distShadow-radius)/shadowPad
 					if t > 0 {
 						if t > 1 {
@@ -840,6 +849,7 @@ func drawMagnifierLens(dst, snap []byte, w, h int, cx, cy, radius, zoom float64)
 						}
 						sa := uint8(math.Round(t * t * 110))
 						if sa > 0 {
+							idx := rowOff + x*4
 							// SrcOver PARGB para sombra preta (0,0,0,sa) sobre dst
 							invSa := 1.0 - float64(sa)/255.0
 							outB := uint8(math.Round(float64(dst[idx]) * invSa))
@@ -855,6 +865,9 @@ func drawMagnifierLens(dst, snap []byte, w, h int, cx, cy, radius, zoom float64)
 				}
 				continue
 			}
+
+			dist := math.Sqrt(distSq)
+			idx := rowOff + x*4
 
 			// Antialiasing de 1px na borda da lente
 			cov := 1.0
@@ -1062,7 +1075,11 @@ func drawLaserPointerGDIPlus(canvas *winui.PARGBCanvas, w, h int, laser *Annotat
 }
 
 func drawAnnotationShapeGDIPlus(canvas *winui.PARGBCanvas, w, h int, sh AnnotationShape) {
-	if canvas == nil || len(sh.Points) < 2 || sh.Alpha <= 0 {
+	minPts := 2
+	if sh.Tool == AnnotationToolNumber {
+		minPts = 1
+	}
+	if canvas == nil || len(sh.Points) < minPts || sh.Alpha <= 0 {
 		return
 	}
 	alphaByte := uint32(math.Round(clamp01(sh.Alpha) * 255))

@@ -329,3 +329,27 @@ func TestWithIPCAuthRoundTrip(t *testing.T) {
 		t.Fatalf("auth round-trip falhou: %+v ok=%t", got, ok)
 	}
 }
+
+func TestIPCChatAnswerMethodsRequireAdmin(t *testing.T) {
+	for _, method := range []string{"chat:answer_question", "chat:answer_a2ui_action"} {
+		if !isIPCMutatingMethod(method) {
+			t.Fatalf("esperava %q como método mutante (admin obrigatório)", method)
+		}
+	}
+}
+
+func TestIPCRemoteSessionAllowedRejectsNonNumericString(t *testing.T) {
+	id := ipcAuthIdentity{SID: "S-1-5-21-1", PID: 42, SessionID: 7, Valid: true}
+	if err := ipcRemoteSessionAllowed(id, true, true, map[string]any{"pid": "not-a-number"}); err != errIPCTokenBinding {
+		t.Fatalf("pid string não-numérica deveria falhar com errIPCTokenBinding, got %v", err)
+	}
+	if err := ipcRemoteSessionAllowed(id, true, true, map[string]any{"targetSessionId": "abc"}); err != errIPCTokenBinding {
+		t.Fatalf("targetSessionId string não-numérica deveria falhar com errIPCTokenBinding, got %v", err)
+	}
+	if err := ipcRemoteSessionAllowed(id, true, true, map[string]any{"sessionId": "4294967297"}); err != errIPCTokenBinding {
+		t.Fatalf("sessionId overflow uint32 deveria falhar com errIPCTokenBinding, got %v", err)
+	}
+	if err := ipcRemoteSessionAllowed(id, true, true, map[string]any{"pid": "42", "sessionId": "7"}); err != nil {
+		t.Fatalf("pid/sessionId string válidos deveriam passar, got %v", err)
+	}
+}

@@ -14,6 +14,11 @@ import (
 // Mantém a string "timeout" por compatibilidade com checagens legadas.
 var ErrNoNewFrame = errors.New("timeout")
 
+// ErrDXGIAccessLost indica que a duplicação DXGI perdeu acesso ao desktop ou
+// dispositivo D3D11 (DXGI_ERROR_ACCESS_LOST / DEVICE_REMOVED / DEVICE_RESET)
+// e precisa ser recriada imediatamente.
+var ErrDXGIAccessLost = errors.New("dxgi access lost")
+
 // Capturer captura frames da tela do Windows.
 type Capturer interface {
 	// AcquireNextFrame captura o proximo frame. Retorna os bytes raw BGRA e as dimensoes.

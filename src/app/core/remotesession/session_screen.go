@@ -65,17 +65,18 @@ type SessionScreen struct {
 	// sem GPU/sessões onde DXGI falha e o primário exclusivo em desktops
 	// seguros (Winlogon/UAC/lock, onde DXGI é bloqueado pela sessão). Em
 	// desktop normal a troca GDI↔DXGI é bidirecional.
-	capturerMu        sync.Mutex
-	monitorIndex      int
-	drawCursor        bool
-	usingDXGIFallback bool // true = capturer atual é DXGI (fallback dinâmico GDI↔DXGI)
-	captureFailures   int  // falhas consecutivas da captura GDI (fallback DXGI)
+	capturerMu            sync.Mutex
+	monitorIndex          int
+	drawCursor            bool
+	usingDXGIFallback     bool // true = capturer atual é DXGI (fallback dinâmico GDI↔DXGI)
+	captureFailures       int  // falhas consecutivas da captura GDI (fallback DXGI)
+	dxgiAccessLostRetries int  // tentativas imediatas de recriação DXGI após ACCESS_LOST
 	// lastSecureKeepLog: throttle do log "mantendo GDI em desktop seguro" —
 	// o estado pode persistir minutos (logon aberto com GDI falhando) e sem
 	// throttle o threshold (40 falhas ≈ 2s) logaria 30 linhas/minuto.
 	lastSecureKeepLog time.Time
 
-	tileMode bool // quando true, envia apenas os tiles alterados (EncodeDirtyRects)
+	tileMode atomic.Bool // quando true, envia apenas os tiles alterados (EncodeDirtyRects)
 
 	// tileScratch: buffers REUTILIZÁVEIS da codificação por tiles. Vive na sessão
 	// (não no worker) para sobreviver entre frames: sem ele, cada frame em tile
@@ -105,6 +106,7 @@ type SessionScreen struct {
 	cursorSeparate bool
 	cursorSender   *screen.CursorSpriteSender
 	cursorStopCh   chan struct{}
+	cursorStopOnce sync.Once
 
 	frameSeq        uint64
 	webrtcSendFrame func([]byte) bool
@@ -129,8 +131,10 @@ type SessionScreen struct {
 	videoEncStart        time.Time
 	// atomic: o worker de encode escreve (sob videoEncMu) e o produtor lê nos
 	// gates/watchdog sem lock — bool simples aqui era uma corrida de dados.
-	videoEncFailed       atomic.Bool
-	gpuZeroCopyDisabled  atomic.Bool
+	videoEncFailed        atomic.Bool
+	gpuZeroCopyDisabled   atomic.Bool
+	encodeInFlight        atomic.Int32
+	lastPLIKeyFrameUnixMs atomic.Int64
 	lastVideoBitrateKbps atomic.Int64
 	lastRecvKbps         atomic.Int64
 	netProfileMu         sync.Mutex
@@ -213,9 +217,11 @@ const frameHeaderLen = 12
 
 // Constantes de timing
 const (
-	idleDelay         = 50 * time.Millisecond  // delay quando tela esta parada
-	afterFailureDelay = 100 * time.Millisecond // delay apos erro de captura
-	deepIdleThreshold = 15                     // frames idle consecutivos antes de deep idle (~3s com DXGI timeout 200ms)
+	idleDelay              = 50 * time.Millisecond  // delay quando tela esta parada
+	afterFailureDelay      = 100 * time.Millisecond // delay apos erro de captura
+	deepIdleThreshold      = 15                     // frames idle consecutivos antes de deep idle (~3s com DXGI timeout 200ms)
+	rtcpKeyframeCooldownMs = 350                    // cooldown mínimo entre pedidos de keyframe via RTCP PLI/FIR
+	videoCacheCopyInterval = 300 * time.Millisecond // throttle da cópia de 8MB para lastCachedFrame em vídeo ativo
 
 	// channelGateMaxWait: tempo MÁXIMO que a publicação fica segurada esperando
 	// a ordem de canais (R↔B) ser decidida. Curto de propósito: com a decisão
@@ -445,8 +451,17 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		fps, s.currentCapturer().Name(), s.hwDirtyRects)
 
 	// ── Cursor separado (P2): publica posição/estado do cursor quando muda ──
+	// Registrado APÓS o defer de capturer.Close(): em LIFO, aguarda a goroutine
+	// do cursor encerrar ANTES de fechar o capturer (evita corrida com Geometry()).
+	var cursorWg sync.WaitGroup
+	defer func() {
+		s.closeCursorStop()
+		cursorWg.Wait()
+	}()
 	if s.cursorSeparate && s.cursorSender != nil {
+		cursorWg.Add(1)
 		go func() {
+			defer cursorWg.Done()
 			ticker := time.NewTicker(16 * time.Millisecond) // ~60Hz
 			defer ticker.Stop()
 			for {
@@ -552,144 +567,145 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			s.videoEncMu.Unlock()
 		}()
 		for job := range encodeChan {
-			// O item saiu da fila: o slot está livre para a captura. Avisa o
-			// produtor (não-bloqueante: um aviso pendente já basta).
-			select {
-			case encodeFree <- struct{}{}:
-			default:
-			}
+			keepRunning := func(job encodeJob) bool {
+				defer s.encodeInFlight.Add(-1)
 
-			encStart := time.Now()
-			rawLen := int64(len(job.frame.Data))
+				// O item saiu da fila: o slot está livre para a captura. Avisa o
+				// produtor (não-bloqueante: um aviso pendente já basta).
+				select {
+				case encodeFree <- struct{}{}:
+				default:
+				}
 
-			// Tenta pipeline de vídeo HW (H.264/AV1) quando WebRTC RTP ou NATS WebCodecs está ativo.
-			rtpMime := ""
-			if s.webrtcVideoCodecFn != nil {
-				rtpMime = s.webrtcVideoCodecFn()
-			}
-			useNatsWebCodecs := rtpMime == "" && s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()
-			if (rtpMime != "" || useNatsWebCodecs) && !s.videoEncFailed.Load() && !s.videoDisabled.Load() && s.videoPolicy.VideoCodecMode != "tiles" {
-				hvidPayload, sentViaRTP, ok := s.tryEncodeVideoFrame(job.frame, job.width, job.height, job.pooled, rtpMime)
-				if ok {
-					if sentViaRTP {
-						encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
-						s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
-						s.quality.RecordFrame(len(hvidPayload), time.Now())
-						s.inputCtrl.UpdateFrameMetrics(job.width, job.height, job.capW, job.capH)
-						s.inputCtrl.UpdateFrameOrigin(job.originX, job.originY)
-						if len(hvidPayload) > 0 {
-							select {
-							case resultChan <- frameResult{
-								seq:      job.seq,
-								width:    job.width,
-								height:   job.height,
-								rawBytes: rawLen,
-								encodeMs: encMs,
-								capW:     job.capW,
-								capH:     job.capH,
-								originX:  job.originX,
-								originY:  job.originY,
-								rtpSent:  true,
-								encBytes: len(hvidPayload),
-							}:
-							case <-ctx.Done():
-								return
-							case <-s.stopCh:
-								return
+				encStart := time.Now()
+				rawLen := int64(len(job.frame.Data))
+
+				// Tenta pipeline de vídeo HW (H.264/AV1) quando WebRTC RTP ou NATS WebCodecs está ativo.
+				rtpMime := ""
+				if s.webrtcVideoCodecFn != nil {
+					rtpMime = s.webrtcVideoCodecFn()
+				}
+				useNatsWebCodecs := rtpMime == "" && s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()
+				if (rtpMime != "" || useNatsWebCodecs) && !s.videoEncFailed.Load() && !s.videoDisabled.Load() && s.videoPolicy.VideoCodecMode != "tiles" {
+					hvidOrFramed, sentViaRTP, ok := s.tryEncodeVideoFrame(job.frame, job.width, job.height, job.seq, job.pooled, rtpMime)
+					if ok {
+						if sentViaRTP {
+							encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
+							s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
+							s.quality.RecordFrame(len(hvidOrFramed), time.Now())
+							s.inputCtrl.UpdateFrameMetrics(job.width, job.height, job.capW, job.capH)
+							s.inputCtrl.UpdateFrameOrigin(job.originX, job.originY)
+							if len(hvidOrFramed) > 0 {
+								select {
+								case resultChan <- frameResult{
+									seq:      job.seq,
+									width:    job.width,
+									height:   job.height,
+									rawBytes: rawLen,
+									encodeMs: encMs,
+									capW:     job.capW,
+									capH:     job.capH,
+									originX:  job.originX,
+									originY:  job.originY,
+									rtpSent:  true,
+									encBytes: len(hvidOrFramed),
+								}:
+								case <-ctx.Done():
+									return false
+								case <-s.stopCh:
+									return false
+								}
 							}
+							return true
 						}
-						continue
+						encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
+						select {
+						case resultChan <- frameResult{
+							data:     hvidOrFramed,
+							seq:      job.seq,
+							width:    job.width,
+							height:   job.height,
+							rawBytes: rawLen,
+							encodeMs: encMs,
+							capW:     job.capW,
+							capH:     job.capH,
+							originX:  job.originX,
+							originY:  job.originY,
+							inTiles:  false,
+						}:
+						case <-ctx.Done():
+							return false
+						case <-s.stopCh:
+							return false
+						}
+						return true
 					}
-					encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
-					buf := make([]byte, frameHeaderLen+len(hvidPayload))
-					binary.BigEndian.PutUint32(buf[0:4], uint32(job.seq))
-					binary.BigEndian.PutUint32(buf[4:8], uint32(time.Now().UnixMilli()))
-					binary.BigEndian.PutUint16(buf[8:10], uint16(job.width))
-					binary.BigEndian.PutUint16(buf[10:12], uint16(job.height))
-					copy(buf[frameHeaderLen:], hvidPayload)
-
-					select {
-					case resultChan <- frameResult{
-						data:     buf,
-						seq:      job.seq,
-						width:    job.width,
-						height:   job.height,
-						rawBytes: rawLen,
-						encodeMs: encMs,
-						capW:     job.capW,
-						capH:     job.capH,
-						originX:  job.originX,
-						originY:  job.originY,
-						inTiles:  false,
-					}:
-					case <-ctx.Done():
-						return
-					case <-s.stopCh:
-						return
-					}
-					continue
 				}
-			}
 
-			enc := s.getEncoder()
-			quality := s.quality.Current().EffectiveJpegQuality()
-			var encoded []byte
-			if job.rects != nil {
-				// Modo tile: codifica apenas os rects alterados (economia de banda).
-				// O scratch é DA SESSÃO (s.tileScratch) e sobrevive entre frames —
-				// sem ele cada frame alocava ~900 objetos/16 MB em tile mode.
-				// Usa o codec ativo (webp/jpeg) para economizar mais ~30-45% nos tiles.
-				tiles, err := screen.EncodeDirtyRectsCodecScratch(job.frame, job.rects, quality, enc.Name(), &s.tileScratch)
-				if err != nil {
-					log.Printf("[remote-session-screen] ERRO encode tiles: %v\n", err)
-					if job.pooled {
-						screen.PutPooledFrame(job.frame)
+				enc := s.getEncoder()
+				quality := s.quality.Current().EffectiveJpegQuality()
+				var encoded []byte
+				if job.rects != nil {
+					// Modo tile: codifica apenas os rects alterados (economia de banda).
+					// O scratch é DA SESSÃO (s.tileScratch) e sobrevive entre frames —
+					// sem ele cada frame alocava ~900 objetos/16 MB em tile mode.
+					// Usa o codec ativo (webp/jpeg) para economizar mais ~30-45% nos tiles.
+					tiles, err := screen.EncodeDirtyRectsCodecScratch(job.frame, job.rects, quality, enc.Name(), &s.tileScratch)
+					if err != nil {
+						log.Printf("[remote-session-screen] ERRO encode tiles: %v\n", err)
+						if job.pooled {
+							screen.PutPooledFrame(job.frame)
+						}
+						return true
 					}
-					continue
-				}
-				encoded = tiles
-			} else {
-				var err error
-				encoded, err = enc.Encode(job.frame, quality)
-				if err != nil {
-					log.Printf("[remote-session-screen] ERRO encode: %v\n", err)
-					if job.pooled {
-						screen.PutPooledFrame(job.frame)
+					encoded = tiles
+				} else {
+					var err error
+					encoded, err = enc.Encode(job.frame, quality)
+					if err != nil {
+						log.Printf("[remote-session-screen] ERRO encode: %v\n", err)
+						if job.pooled {
+							screen.PutPooledFrame(job.frame)
+						}
+						return true
 					}
-					continue
 				}
-			}
-			// Devolve o frame ao pool após o uso (otimização de churn de GC:
-			// o buffer ~8 MB é reciclado para o próximo copy em vez de novo make).
-			if job.pooled {
-				screen.PutPooledFrame(job.frame)
-			}
-			encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
-			// Monta header binario (12 bytes) + payload (JPEG frame ou tiles)
-			buf := make([]byte, frameHeaderLen+len(encoded))
-			binary.BigEndian.PutUint32(buf[0:4], uint32(job.seq))
-			binary.BigEndian.PutUint32(buf[4:8], uint32(time.Now().UnixMilli()))
-			binary.BigEndian.PutUint16(buf[8:10], uint16(job.width))
-			binary.BigEndian.PutUint16(buf[10:12], uint16(job.height))
-			copy(buf[frameHeaderLen:], encoded)
+				// Devolve o frame ao pool após o uso (otimização de churn de GC:
+				// o buffer ~8 MB é reciclado para o próximo copy em vez de novo make).
+				if job.pooled {
+					screen.PutPooledFrame(job.frame)
+				}
+				encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
+				// Monta header binario (12 bytes) + payload (JPEG frame ou tiles)
+				buf := make([]byte, frameHeaderLen+len(encoded))
+				binary.BigEndian.PutUint32(buf[0:4], uint32(job.seq))
+				binary.BigEndian.PutUint32(buf[4:8], uint32(time.Now().UnixMilli()))
+				binary.BigEndian.PutUint16(buf[8:10], uint16(job.width))
+				binary.BigEndian.PutUint16(buf[10:12], uint16(job.height))
+				copy(buf[frameHeaderLen:], encoded)
 
-			select {
-			case resultChan <- frameResult{
-				data:     buf,
-				seq:      job.seq,
-				width:    job.width,
-				height:   job.height,
-				rawBytes: rawLen,
-				encodeMs: encMs,
-				capW:     job.capW,
-				capH:     job.capH,
-				originX:  job.originX,
-				originY:  job.originY,
-				inTiles:  job.rects != nil,
-			}:
-			case <-ctx.Done():
-				return
-			case <-s.stopCh:
+				select {
+				case resultChan <- frameResult{
+					data:     buf,
+					seq:      job.seq,
+					width:    job.width,
+					height:   job.height,
+					rawBytes: rawLen,
+					encodeMs: encMs,
+					capW:     job.capW,
+					capH:     job.capH,
+					originX:  job.originX,
+					originY:  job.originY,
+					inTiles:  job.rects != nil,
+				}:
+				case <-ctx.Done():
+					return false
+				case <-s.stopCh:
+					return false
+				}
+				return true
+			}(job)
+			if !keepRunning {
 				return
 			}
 		}
@@ -753,6 +769,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 	}()
 
 	var lastCachedFrame *screen.Frame
+	var lastCacheUpdate time.Time
 	var cleanupOnce sync.Once
 	cleanupWorkers := func() {
 		cleanupOnce.Do(func() {
@@ -864,7 +881,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				avgDirtyMs := float64(0)
 				avgCopyMs := float64(0)
 				avgMaskMs := float64(0)
-				if rawBytes > 0 {
+				if rawBytes > 0 && encBytes > 0 {
 					compRatio = float64(rawBytes) / float64(encBytes)
 				}
 				if sent > 0 {
@@ -975,7 +992,12 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		if s.bandwidthGate != nil && s.bandwidthGate.Paused() {
 			gateWaits++
 			totalGateWaits++
-			time.Sleep(idleDelay)
+			if !sleepOrStop(ctx, s.stopCh, idleDelay) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return nil
+			}
 			continue
 		}
 
@@ -989,13 +1011,33 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			inFlight := int32(s.lastSentSeq.Load() - s.lastAckedSeq.Load())
 			lastSentMs := s.lastFrameSentUnixMs.Load()
 			if inFlight >= 3 && lastSentMs > 0 && time.Now().UnixMilli()-lastSentMs < 1500 {
-				time.Sleep(10 * time.Millisecond)
+				if !sleepOrStop(ctx, s.stopCh, 10*time.Millisecond) {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return nil
+				}
 				continue
 			}
 		}
 
 		// ── Capture (timing) ──
 		cap := s.currentCapturer()
+		if cap == nil {
+			// Capturer anterior foi fechado e a recriação falhou: tenta recriar limpamente.
+			if screen.IsSecureDesktop() {
+				s.swapCapturer("gdi", "recriação após capturer nil em desktop seguro")
+			} else {
+				s.swapCapturer("dxgi", "recriação após capturer nil")
+			}
+			if !sleepOrStop(ctx, s.stopCh, idleDelay) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return nil
+			}
+			continue
+		}
 		if s.canUseGPUZeroCopy(cap, q.ScaleFactor) {
 			rtpMime := ""
 			if s.webrtcVideoCodecFn != nil {
@@ -1011,77 +1053,141 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 					if errors.Is(gerr, screen.ErrNoNewFrame) || gerr.Error() == "timeout" {
 						totalIdle++
 						consecutiveIdle++
-						if s.forceKeyFrame.Load() {
-							// Força IDR no próximo frame ou fallback se tela parada.
+						if s.forceKeyFrame.Load() || s.forceVideoIDR.Load() {
+							// Tela parada no modo zero-copy: re-encoda imediatamente a última
+							// textura GPU válida com IDR ou cai para o caminho CPU/cache abaixo
+							// para que o decoder do browser recupere sem esperar mudança na tela.
+							if lfg, ok := cap.(interface {
+								LastGPUFrame() (uintptr, int, int, int, int, bool)
+							}); ok {
+								if lastTex, lw, lh, lx, ly, hasLast := lfg.LastGPUFrame(); hasLast && lastTex != 0 {
+									s.forceKeyFrame.Store(false)
+									s.forceVideoIDR.Store(true)
+									encStart := time.Now()
+									s.frameSeq++
+									seq := s.frameSeq
+									framedOrSample, sentViaRTP, okEnc := s.tryEncodeGPUFrame(lastTex, lw, lh, seq, rtpMime)
+									if okEnc {
+										encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
+										encodeTimeTotal += time.Duration(encMs * float64(time.Millisecond))
+										if sentViaRTP {
+											if len(framedOrSample) > 0 {
+												rtpVideoFrames.Add(1)
+												if rtpFirstFrame.CompareAndSwap(false, true) {
+													log.Printf("[remote-session-screen] primeiro frame de vídeo enviado por WebRTC RTP zero-copy (bytes=%d) session=%s\n", len(framedOrSample), s.sessionID)
+												}
+												s.quality.RecordFrame(len(framedOrSample), time.Now())
+												s.inputCtrl.UpdateFrameMetrics(lw, lh, lw, lh)
+												s.inputCtrl.UpdateFrameOrigin(lx, ly)
+												s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
+												rawBytes += int64(lw * lh * 4)
+												encBytes += int64(len(framedOrSample))
+												sent++
+												totalSent++
+											}
+											continue
+										}
+										select {
+										case resultChan <- frameResult{
+											data:     framedOrSample,
+											seq:      seq,
+											width:    lw,
+											height:   lh,
+											rawBytes: int64(lw * lh * 4),
+											encodeMs: encMs,
+											capW:     lw,
+											capH:     lh,
+											originX:  lx,
+											originY:  ly,
+											inTiles:  false,
+										}:
+										case <-ctx.Done():
+											return ctx.Err()
+										case <-s.stopCh:
+											return nil
+										}
+										continue
+									}
+								}
+							}
 							s.videoEncMu.Lock()
 							if s.videoEnc != nil {
 								s.videoEnc.ForceKeyframe()
 							}
 							s.videoEncMu.Unlock()
+							// Cai para o caminho CPU/lastCachedFrame abaixo em vez de continue infinito.
+						} else {
+							continue
+						}
+					} else {
+						skipped++
+						totalSkipped++
+						s.maybeFallbackToDXGI(gerr)
+						if !sleepOrStop(ctx, s.stopCh, idleDelay) {
+							if ctx.Err() != nil {
+								return ctx.Err()
+							}
+							return nil
 						}
 						continue
 					}
-					skipped++
-					totalSkipped++
-					s.maybeFallbackToDXGI(gerr)
-					time.Sleep(idleDelay)
-					continue
-				}
-				captureMsTotal += gpuCapMs
-				encStart := time.Now()
-				s.frameSeq++
-				seq := s.frameSeq
-				hvidPayload, sentViaRTP, ok := s.tryEncodeGPUFrame(texPtr, gw, gh, rtpMime)
-				gfc.ReleaseGPUFrame()
-				if ok {
-					s.captureFailures = 0
-					encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
-					encodeTimeTotal += time.Duration(encMs * float64(time.Millisecond))
-					if sentViaRTP {
-						if len(hvidPayload) > 0 {
-							s.quality.RecordFrame(len(hvidPayload), time.Now())
-							s.inputCtrl.UpdateFrameMetrics(gw, gh, gw, gh)
-							s.inputCtrl.UpdateFrameOrigin(gx, gy)
-							s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
-							encBytes += int64(len(hvidPayload))
-							sent++
-							totalSent++
+				} else {
+					captureMsTotal += gpuCapMs
+					encStart := time.Now()
+					s.frameSeq++
+					seq := s.frameSeq
+					framedOrSample, sentViaRTP, ok := s.tryEncodeGPUFrame(texPtr, gw, gh, seq, rtpMime)
+					gfc.ReleaseGPUFrame()
+					if ok {
+						s.captureFailures = 0
+						s.dxgiAccessLostRetries = 0
+						encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
+						encodeTimeTotal += time.Duration(encMs * float64(time.Millisecond))
+						if sentViaRTP {
+							if len(framedOrSample) > 0 {
+								rtpVideoFrames.Add(1)
+								if rtpFirstFrame.CompareAndSwap(false, true) {
+									log.Printf("[remote-session-screen] primeiro frame de vídeo enviado por WebRTC RTP zero-copy (bytes=%d) session=%s\n", len(framedOrSample), s.sessionID)
+								}
+								s.quality.RecordFrame(len(framedOrSample), time.Now())
+								s.inputCtrl.UpdateFrameMetrics(gw, gh, gw, gh)
+								s.inputCtrl.UpdateFrameOrigin(gx, gy)
+								s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
+								rawBytes += int64(gw * gh * 4)
+								encBytes += int64(len(framedOrSample))
+								sent++
+								totalSent++
+							}
+							continue
+						}
+						select {
+						case resultChan <- frameResult{
+							data:     framedOrSample,
+							seq:      seq,
+							width:    gw,
+							height:   gh,
+							rawBytes: int64(gw * gh * 4),
+							encodeMs: encMs,
+							capW:     gw,
+							capH:     gh,
+							originX:  gx,
+							originY:  gy,
+							inTiles:  false,
+						}:
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-s.stopCh:
+							return nil
 						}
 						continue
 					}
-					buf := make([]byte, frameHeaderLen+len(hvidPayload))
-					binary.BigEndian.PutUint32(buf[0:4], uint32(seq))
-					binary.BigEndian.PutUint32(buf[4:8], uint32(time.Now().UnixMilli()))
-					binary.BigEndian.PutUint16(buf[8:10], uint16(gw))
-					binary.BigEndian.PutUint16(buf[10:12], uint16(gh))
-					copy(buf[frameHeaderLen:], hvidPayload)
-					select {
-					case resultChan <- frameResult{
-						data:     buf,
-						seq:      seq,
-						width:    gw,
-						height:   gh,
-						rawBytes: int64(gw * gh * 4),
-						encodeMs: encMs,
-						capW:     gw,
-						capH:     gh,
-						originX:  gx,
-						originY:  gy,
-						inTiles:  false,
-					}:
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-s.stopCh:
-						return nil
+					// EncodeD3D11Texture falhou: desativa zero-copy e segue pelo caminho padrão no próximo frame.
+					// Suspensão concorrente (SuspendVideo fechou o encoder entre o gate e
+					// aqui) NÃO é falha do zero-copy: se marcasse, o zero-copy ficaria
+					// desligado para o resto da sessão (o flag nunca é resetado).
+					if !s.videoDisabled.Load() {
+						s.gpuZeroCopyDisabled.Store(true)
 					}
-					continue
-				}
-				// EncodeD3D11Texture falhou: desativa zero-copy e segue pelo caminho padrão no próximo frame.
-				// Suspensão concorrente (SuspendVideo fechou o encoder entre o gate e
-				// aqui) NÃO é falha do zero-copy: se marcasse, o zero-copy ficaria
-				// desligado para o resto da sessão (o flag nunca é resetado).
-				if !s.videoDisabled.Load() {
-					s.gpuZeroCopyDisabled.Store(true)
 				}
 			}
 		}
@@ -1095,7 +1201,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				consecutiveIdle++
 				// Se o viewer pediu keyframe com a tela estática no DXGI, reenvia
 				// imediatamente o último frame em cache como frame completo.
-				if s.forceKeyFrame.Load() && lastCachedFrame != nil {
+				if (s.forceKeyFrame.Load() || s.forceVideoIDR.Load()) && lastCachedFrame != nil {
 					kf := screen.GetPooledFrame(lastCachedFrame.Width, lastCachedFrame.Height, lastCachedFrame.Stride)
 					if len(kf.Data) != len(lastCachedFrame.Data) {
 						kf.Data = kf.Data[:len(lastCachedFrame.Data)]
@@ -1108,6 +1214,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 					kf.OriginY = lastCachedFrame.OriginY
 					s.frameSeq++
 					seq := s.frameSeq
+					s.encodeInFlight.Add(1)
 					select {
 					case encodeChan <- encodeJob{
 						frame:   kf,
@@ -1127,6 +1234,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 						// parada no DXGI.
 						s.forceVideoIDR.Store(true)
 					default:
+						s.encodeInFlight.Add(-1)
 						screen.PutPooledFrame(kf)
 					}
 				}
@@ -1136,10 +1244,16 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			totalSkipped++
 			// Fallback bidirecional DXGI↔GDI em erros reais (não em timeout idle).
 			s.maybeFallbackToDXGI(err)
-			time.Sleep(idleDelay)
+			if !sleepOrStop(ctx, s.stopCh, idleDelay) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return nil
+			}
 			continue
 		}
 		s.captureFailures = 0
+		s.dxgiAccessLostRetries = 0
 		captureMsTotal += capMs
 
 		// ── Gate da ordem de canais (R↔B) ──
@@ -1153,7 +1267,12 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			s.forceKeyFrame.Store(true)
 			skipped++
 			totalSkipped++
-			time.Sleep(idleDelay)
+			if !sleepOrStop(ctx, s.stopCh, idleDelay) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return nil
+			}
 			continue
 		}
 
@@ -1290,7 +1409,12 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			totalIdle++
 			consecutiveIdle++
 			if consecutiveIdle > deepIdleThreshold {
-				time.Sleep(idleDelay * 2)
+				if !sleepOrStop(ctx, s.stopCh, idleDelay*2) {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return nil
+				}
 			}
 			continue
 		}
@@ -1348,23 +1472,28 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		}
 
 		// Mantém snapshot do último frame completo para atender RequestKeyFrame()
-		// mesmo se a tela estiver estática no DXGI.
+		// mesmo se a tela estiver estática no DXGI. Em modo de vídeo ativo, aplica
+		// throttle de 300ms na cópia de ~8MB para evitar copiar 240MB/s em 30fps.
 		if fullFrame && jobPooled {
-			if lastCachedFrame == nil || lastCachedFrame.Width != frame.Width || lastCachedFrame.Height != frame.Height || lastCachedFrame.Stride != frame.Stride {
-				if lastCachedFrame != nil {
-					screen.PutPooledFrame(lastCachedFrame)
+			dimChanged := lastCachedFrame == nil || lastCachedFrame.Width != frame.Width || lastCachedFrame.Height != frame.Height || lastCachedFrame.Stride != frame.Stride
+			if dimChanged || !videoStreamActive || time.Since(lastCacheUpdate) >= videoCacheCopyInterval {
+				if dimChanged {
+					if lastCachedFrame != nil {
+						screen.PutPooledFrame(lastCachedFrame)
+					}
+					lastCachedFrame = screen.GetPooledFrame(frame.Width, frame.Height, frame.Stride)
 				}
-				lastCachedFrame = screen.GetPooledFrame(frame.Width, frame.Height, frame.Stride)
+				if len(lastCachedFrame.Data) != len(frame.Data) {
+					lastCachedFrame.Data = lastCachedFrame.Data[:len(frame.Data)]
+				}
+				copy(lastCachedFrame.Data, frame.Data)
+				lastCachedFrame.Width = frame.Width
+				lastCachedFrame.Height = frame.Height
+				lastCachedFrame.Stride = frame.Stride
+				lastCachedFrame.OriginX = inputOriginX
+				lastCachedFrame.OriginY = inputOriginY
+				lastCacheUpdate = time.Now()
 			}
-			if len(lastCachedFrame.Data) != len(frame.Data) {
-				lastCachedFrame.Data = lastCachedFrame.Data[:len(frame.Data)]
-			}
-			copy(lastCachedFrame.Data, frame.Data)
-			lastCachedFrame.Width = frame.Width
-			lastCachedFrame.Height = frame.Height
-			lastCachedFrame.Stride = frame.Stride
-			lastCachedFrame.OriginX = inputOriginX
-			lastCachedFrame.OriginY = inputOriginY
 		} else if !fullFrame && len(jobRects) > 0 && lastCachedFrame != nil &&
 			lastCachedFrame.Width == frame.Width && lastCachedFrame.Height == frame.Height && lastCachedFrame.Stride == frame.Stride {
 			screen.CopyFrameRects(lastCachedFrame, frame, jobRects)
@@ -1373,6 +1502,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		// Envia para encode worker (nao bloqueante com buffer=1).
 		s.frameSeq++
 		seq := s.frameSeq
+		s.encodeInFlight.Add(1)
 		select {
 		case encodeChan <- encodeJob{
 			frame:   frame,
@@ -1387,12 +1517,14 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			originY: inputOriginY,
 		}:
 		case <-ctx.Done():
+			s.encodeInFlight.Add(-1)
 			// Frame poolado não entregue: devolve ao pool.
 			if jobPooled {
 				screen.PutPooledFrame(frame)
 			}
 			return ctx.Err()
 		case <-s.stopCh:
+			s.encodeInFlight.Add(-1)
 			if jobPooled {
 				screen.PutPooledFrame(frame)
 			}
@@ -1505,7 +1637,8 @@ func (s *SessionScreen) decideFrameKind(frame *screen.Frame, rects []screen.Dirt
 		jobRects = nil
 	}
 
-	if s.tileMode && len(rects) > 0 && !fullFrame {
+	tileMode := s.tileMode.Load()
+	if tileMode && len(rects) > 0 && !fullFrame {
 		// Tile-mode: envia apenas os rects alterados (economia de banda).
 		// Se o rect cobre ~100% da tela, envia como frame completo também
 		// (mais eficiente que N tiles grandes).
@@ -1518,7 +1651,7 @@ func (s *SessionScreen) decideFrameKind(frame *screen.Frame, rects []screen.Dirt
 			fullFrame = true
 		}
 	}
-	if s.tileMode && len(rects) > 0 && !fullFrame {
+	if tileMode && len(rects) > 0 && !fullFrame {
 		jobRects = rects
 	}
 
@@ -1608,6 +1741,23 @@ func (s *SessionScreen) maybeFallbackToDXGI(lastErr error) {
 	usingDXGI := s.usingDXGIFallback
 	s.capturerMu.Unlock()
 
+	// DXGI_ERROR_ACCESS_LOST / DEVICE_REMOVED / DEVICE_RESET: recria DXGI
+	// imediatamente (até 2 tentativas) em vez de esperar 40 falhas (~2s) e ficar
+	// preso em GDI após troca de resolução/modo de vídeo.
+	if usingDXGI && errors.Is(lastErr, screen.ErrDXGIAccessLost) {
+		s.captureFailures = 0
+		if s.dxgiAccessLostRetries < 2 {
+			s.dxgiAccessLostRetries++
+			log.Printf("[remote-session-screen] DXGI access lost (%v) — recriando DXGI imediatamente (tentativa %d/2)\n", lastErr, s.dxgiAccessLostRetries)
+			s.swapCapturer("dxgi", "DXGI_ERROR_ACCESS_LOST (recriação imediata)")
+			return
+		}
+		s.dxgiAccessLostRetries = 0
+		log.Printf("[remote-session-screen] DXGI access lost persistente (%v) — fallback para GDI\n", lastErr)
+		s.swapCapturer("gdi", "DXGI_ERROR_ACCESS_LOST persistente")
+		return
+	}
+
 	s.captureFailures++
 	if s.captureFailures < 40 {
 		return
@@ -1655,10 +1805,24 @@ func (s *SessionScreen) swapCapturer(kind, reason string) {
 		oldRect = image.Rect(ox, oy, ox+ow, oy+oh)
 	}
 
+	// Fecha o videoEnc antes de liberar o capturer antigo (que pode ser dono
+	// do ID3D11Device compartilhado) e reabilita zero-copy para o novo device.
+	closeVideoEnc := func() {
+		s.videoEncMu.Lock()
+		if s.videoEnc != nil {
+			_ = s.videoEnc.Close()
+			s.videoEnc = nil
+		}
+		s.videoEncW, s.videoEncH = 0, 0
+		s.videoEncMu.Unlock()
+		s.gpuZeroCopyDisabled.Store(false)
+	}
+
 	// Ao trocar DXGI→DXGI (ex.: troca de monitor/recuperação), fecha o capturer
 	// antigo ANTES de criar o novo para evitar DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.
 	oldClosed := false
 	if kind != "gdi" && oldUsingDXGI && old != nil {
+		closeVideoEnc()
 		_ = old.Close()
 		oldClosed = true
 	}
@@ -1680,13 +1844,25 @@ func (s *SessionScreen) swapCapturer(kind, reason string) {
 			}
 		}
 		if err != nil {
+			if oldClosed {
+				// Nunca deixar um capturer já fechado em s.capturer.
+				s.capturerMu.Lock()
+				if s.capturer == old {
+					s.capturer = nil
+					s.usingDXGIFallback = false
+				}
+				s.capturerMu.Unlock()
+			}
 			log.Printf("[remote-session-screen] falha ao trocar capturer para %s (%s): %v\n", kind, reason, err)
 			return
 		}
 	}
 
 	if old != nil && !oldClosed {
+		closeVideoEnc()
 		_ = old.Close()
+	} else if old == nil {
+		closeVideoEnc()
 	}
 
 	s.capturerMu.Lock()
@@ -1731,6 +1907,48 @@ func (s *SessionScreen) RequestKeyFrame() {
 	// porque o decoder do browser não ressincroniza sem IDR/SPS-PPS.
 	s.forceVideoIDR.Store(true)
 	log.Printf("[remote-session-screen] keyframe solicitado pelo viewer (sessionId=%s)\n", s.sessionID)
+}
+
+// RequestKeyFrameFromRTCP coalesca/limita pedidos de keyframe oriundos de
+// RTCP PLI/FIR com cooldown de 350ms para evitar tempestades de IDRs.
+func (s *SessionScreen) RequestKeyFrameFromRTCP() bool {
+	if s == nil {
+		return false
+	}
+	now := time.Now().UnixMilli()
+	for {
+		last := s.lastPLIKeyFrameUnixMs.Load()
+		if last > 0 && now-last < rtcpKeyframeCooldownMs {
+			return false
+		}
+		if s.lastPLIKeyFrameUnixMs.CompareAndSwap(last, now) {
+			break
+		}
+	}
+	s.RequestKeyFrame()
+	return true
+}
+
+func (s *SessionScreen) closeCursorStop() {
+	if s == nil || s.cursorStopCh == nil {
+		return
+	}
+	s.cursorStopOnce.Do(func() {
+		close(s.cursorStopCh)
+	})
+}
+
+func sleepOrStop(ctx context.Context, stopCh <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-stopCh:
+		return false
+	}
 }
 
 // currentCapturer retorna o capturer ativo (thread-safe).
@@ -1798,13 +2016,7 @@ func (s *SessionScreen) Stop() {
 	default:
 		close(s.stopCh)
 	}
-	if s.cursorStopCh != nil {
-		select {
-		case <-s.cursorStopCh:
-		default:
-			close(s.cursorStopCh)
-		}
-	}
+	s.closeCursorStop()
 	<-s.doneCh // aguarda loop terminar
 
 	// FAIL-SAFE do KVM lock: a sessão está encerrando por QUALQUER motivo
@@ -1861,7 +2073,7 @@ func (s *SessionScreen) SetCodec(codec string) {
 // SetTileMode ativa/desativa o modo tile-based (apenas tiles alterados).
 // Requer viewer compatível; desligado por padrão (backward compatible).
 func (s *SessionScreen) SetTileMode(enabled bool) {
-	s.tileMode = enabled
+	s.tileMode.Store(enabled)
 }
 
 // SetCursorSeparate ativa/desativa o envio do cursor separado do frame.
@@ -2037,7 +2249,7 @@ func (s *SessionScreen) publishMetrics(width, height int, framesSent, framesSkip
 	q := s.quality.Current()
 	compressionRatio := float64(0)
 	avgEncodeMs := float64(0)
-	if rawBytes > 0 {
+	if rawBytes > 0 && encBytes > 0 {
 		compressionRatio = float64(rawBytes) / float64(encBytes)
 	}
 	if framesSent > 0 {
@@ -2102,7 +2314,7 @@ func (s *SessionScreen) publishMetrics(width, height int, framesSent, framesSkip
 		"videoStreamPath": videoPath,
 		"capturer":        capturerName,
 		"capturerHW":      s.hwDirtyRects,
-		"tileMode":        s.tileMode,
+		"tileMode":        s.tileMode.Load(),
 	}
 	if framesSent > 0 {
 		metrics["frameBytesAvg"] = encBytes / framesSent
@@ -2160,6 +2372,10 @@ func (s *SessionScreen) canUseGPUZeroCopy(cap screen.Capturer, scaleFactor float
 	if s == nil || cap == nil || s.videoEncFailed.Load() || s.videoDisabled.Load() || s.gpuZeroCopyDisabled.Load() {
 		return false
 	}
+	// Evita corrida entre o produtor (zero-copy) e o worker de encode usando s.videoEnc.
+	if s.encodeInFlight.Load() > 0 {
+		return false
+	}
 	if s.videoPolicy.VideoCodecMode == "tiles" || !s.videoPolicy.HardwareEncodeEnabled {
 		return false
 	}
@@ -2194,6 +2410,7 @@ func (s *SessionScreen) canUseGPUZeroCopy(cap screen.Capturer, scaleFactor float
 func (s *SessionScreen) tryEncodeGPUFrame(
 	texPtr uintptr,
 	width, height int,
+	seq uint64,
 	rtpMime string,
 ) (hvidPayload []byte, sentViaRTP bool, ok bool) {
 	targetCodec := s.selectTargetVideoCodec(rtpMime)
@@ -2250,7 +2467,7 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 		if enc.Codec() == videoenc.CodecAV1 {
 			codecID = HvidCodecAV1
 		}
-		return EncodeHvidPayload(codecID, sample.IsKeyframe, enc.IsHardware(), sample.Data), false, true
+		return EncodeFramedHvid(uint32(seq), uint32(time.Now().UnixMilli()), uint16(width), uint16(height), codecID, sample.IsKeyframe, enc.IsHardware(), sample.Data), false, true
 	}
 
 	return nil, false, false
@@ -2259,6 +2476,7 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 func (s *SessionScreen) tryEncodeVideoFrame(
 	frame *screen.Frame,
 	width, height int,
+	seq uint64,
 	pooled bool,
 	rtpMime string,
 ) (hvidPayload []byte, sentViaRTP bool, ok bool) {
@@ -2415,7 +2633,7 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 		if enc.Codec() == videoenc.CodecAV1 {
 			codecID = HvidCodecAV1
 		}
-		out := EncodeHvidPayload(codecID, sample.IsKeyframe, enc.IsHardware(), sample.Data)
+		out := EncodeFramedHvid(uint32(seq), uint32(time.Now().UnixMilli()), uint16(width), uint16(height), codecID, sample.IsKeyframe, enc.IsHardware(), sample.Data)
 		if pooled {
 			screen.PutPooledFrame(frame)
 		}

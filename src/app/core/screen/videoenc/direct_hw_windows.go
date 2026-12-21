@@ -3,14 +3,10 @@
 package videoenc
 
 import (
-	"fmt"
 	"sync"
-	"syscall"
-)
 
-func init() {
-	directHWFactory = newDirectHWEncoder
-}
+	"golang.org/x/sys/windows"
+)
 
 // DirectVendorAvailability indica quais SDKs diretos de GPU estão presentes no host.
 type DirectVendorAvailability struct {
@@ -24,7 +20,9 @@ var (
 	directAvail     DirectVendorAvailability
 )
 
-// ProbeDirectVendorBackends verifica a presença das DLLs nativas de NVENC, AMD AMF e Intel QSV/oneVPL.
+// ProbeDirectVendorBackends verifica a presença das DLLs nativas de NVENC, AMD AMF e Intel QSV/oneVPL
+// exclusivamente em System32 (LOAD_LIBRARY_SEARCH_SYSTEM32) para evitar DLL Search Order Hijacking.
+// Não é mais registrado no hot path de NewEncoder porque todos os vendors delegam para mf-hw-*.
 func ProbeDirectVendorBackends() DirectVendorAvailability {
 	directProbeOnce.Do(func() {
 		directAvail = DirectVendorAvailability{
@@ -37,30 +35,10 @@ func ProbeDirectVendorBackends() DirectVendorAvailability {
 }
 
 func probeDLL(name string) bool {
-	h, err := syscall.LoadLibrary(name)
+	h, err := windows.LoadLibraryEx(name, 0, windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
 	if err != nil || h == 0 {
 		return false
 	}
-	_ = syscall.FreeLibrary(h)
+	_ = windows.FreeLibrary(h)
 	return true
-}
-
-func newDirectHWEncoder(cfg Config) (VideoEncoder, error) {
-	avail := ProbeDirectVendorBackends()
-	if avail.NVENC {
-		if enc, err := newNVENCEncoder(cfg); err == nil && enc != nil {
-			return enc, nil
-		}
-	}
-	if avail.AMF {
-		if enc, err := newAMFEncoder(cfg); err == nil && enc != nil {
-			return enc, nil
-		}
-	}
-	if avail.QSV {
-		if enc, err := newQSVEncoder(cfg); err == nil && enc != nil {
-			return enc, nil
-		}
-	}
-	return nil, fmt.Errorf("nenhum backend HW direto inicializado (nvenc=%v amf=%v qsv=%v)", avail.NVENC, avail.AMF, avail.QSV)
 }

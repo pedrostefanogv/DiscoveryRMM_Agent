@@ -94,6 +94,11 @@ func (t *boundVideoTrack) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecPar
 	return params, nil
 }
 
+func (t *boundVideoTrack) Unbind(ctx webrtc.TrackLocalContext) error {
+	t.bound.Store(false)
+	return t.TrackLocalStaticSample.Unbind(ctx)
+}
+
 func (t *boundVideoTrack) isBound() bool { return t != nil && t.bound.Load() }
 
 // WebRtcMediaStack é o peer connection vivo de uma sessão.
@@ -552,14 +557,25 @@ func (s *WebRtcMediaStack) readVideoRTCP(sender *webrtc.RTPSender, closeCh <-cha
 				if cb != nil {
 					cb()
 				}
-			case *rtcp.ReceiverReport, *rtcp.SenderReport:
-				// Receiver Report: o browser está RECEBENDO os pacotes deste track.
-				// É a prova que faltava para distinguir "enviei" de "chegou".
-				s.mu.Lock()
-				rrCb := s.onVideoRR
-				s.mu.Unlock()
-				if rrCb != nil {
-					rrCb()
+			case *rtcp.ReceiverReport:
+				// Receiver Report com ReceptionReport efetivo (LastSequenceNumber > 0):
+				// prova que o browser está de fato recebendo pacotes RTP deste track.
+				if hasValidReceptionReport(p.Reports) {
+					s.mu.Lock()
+					rrCb := s.onVideoRR
+					s.mu.Unlock()
+					if rrCb != nil {
+						rrCb()
+					}
+				}
+			case *rtcp.SenderReport:
+				if hasValidReceptionReport(p.Reports) {
+					s.mu.Lock()
+					rrCb := s.onVideoRR
+					s.mu.Unlock()
+					if rrCb != nil {
+						rrCb()
+					}
 				}
 			case *rtcp.ReceiverEstimatedMaximumBitrate:
 				kbps := int(p.Bitrate / 1000)
@@ -574,6 +590,17 @@ func (s *WebRtcMediaStack) readVideoRTCP(sender *webrtc.RTPSender, closeCh <-cha
 			}
 		}
 	}
+}
+
+// hasValidReceptionReport confirma que pelo menos um ReceptionReport RTCP
+// reporta pacotes efetivamente recebidos (LastSequenceNumber > 0).
+func hasValidReceptionReport(reports []rtcp.ReceptionReport) bool {
+	for _, r := range reports {
+		if r.LastSequenceNumber > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // HasVideoTrack indica se o peer connection negociou um track RTP de vídeo.
@@ -675,7 +702,9 @@ func (s *WebRtcMediaStack) registerDataChannels(peerConn *webrtc.PeerConnection)
 	peerConn.OnDataChannel(func(channel *webrtc.DataChannel) {
 		label := channel.Label()
 
+		s.mu.Lock()
 		var handler func([]byte)
+		valid := true
 		switch label {
 		case WebRtcChannelMedia:
 			handler = s.onMedia
@@ -692,14 +721,18 @@ func (s *WebRtcMediaStack) registerDataChannels(peerConn *webrtc.PeerConnection)
 		case WebRtcChannelProcesses:
 			handler = s.onProcesses
 		default:
+			valid = false
+		}
+		if valid {
+			s.channels[label] = channel
+		}
+		s.mu.Unlock()
+
+		if !valid {
 			log.Printf("[remote-session-webrtc] data channel com label desconhecido ignorado: session=%s label=%q\n",
 				s.sessionID, label)
 			return
 		}
-
-		s.mu.Lock()
-		s.channels[label] = channel
-		s.mu.Unlock()
 
 		if handler != nil {
 			channel.OnMessage(func(msg webrtc.DataChannelMessage) {
@@ -782,6 +815,13 @@ func (s *WebRtcMediaStack) Send(label string, data []byte) bool {
 	return true
 }
 
+var webRtcFragBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, webRtcFragHeaderLen+webRtcFragChunkBytes)
+		return &buf
+	},
+}
+
 func (s *WebRtcMediaStack) sendMediaFragmented(channel *webrtc.DataChannel, data []byte) bool {
 	totalLen := len(data)
 	fragCnt := (totalLen + webRtcFragChunkBytes - 1) / webRtcFragChunkBytes
@@ -792,13 +832,19 @@ func (s *WebRtcMediaStack) sendMediaFragmented(channel *webrtc.DataChannel, data
 	if len(data) >= 4 {
 		frameSeq = binary.BigEndian.Uint32(data[0:4])
 	}
-	pkt := make([]byte, webRtcFragHeaderLen+webRtcFragChunkBytes)
+	pktPtr := webRtcFragBufPool.Get().(*[]byte)
+	pkt := *pktPtr
+	defer webRtcFragBufPool.Put(pktPtr)
+
 	copy(pkt[0:4], "FRAG")
 	binary.BigEndian.PutUint32(pkt[4:8], frameSeq)
 	binary.BigEndian.PutUint32(pkt[8:12], uint32(totalLen))
 	binary.BigEndian.PutUint16(pkt[18:20], uint16(fragCnt))
 
 	for idx := 0; idx < fragCnt; idx++ {
+		if idx > 0 && channel.BufferedAmount() > maxWebRtcMediaBufferedBytes {
+			return false
+		}
 		offset := idx * webRtcFragChunkBytes
 		end := offset + webRtcFragChunkBytes
 		if end > totalLen {

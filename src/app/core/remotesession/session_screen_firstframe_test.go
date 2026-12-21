@@ -78,7 +78,7 @@ func TestFirstFrameIsKeyFrame(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &SessionScreen{}
 			s.useDirtyRect = tc.useDirtyRect
-			s.tileMode = tc.tileMode
+			s.SetTileMode(tc.tileMode)
 			if tc.forceKeyFrame {
 				s.forceKeyFrame.Store(true)
 			}
@@ -110,7 +110,8 @@ func TestFirstFrameIsKeyFrame(t *testing.T) {
 // subir antes, o primeiro frame deixa de ser key frame e o bug reaparece
 // silenciosamente — foi exatamente o que aconteceu antes.
 func TestFirstFrameFlagOrder(t *testing.T) {
-	s := &SessionScreen{useDirtyRect: false, tileMode: true} // primeira publicação
+	s := &SessionScreen{useDirtyRect: false} // primeira publicação
+	s.SetTileMode(true)
 	frame := &screen.Frame{Width: 64, Height: 64, Stride: 256}
 
 	fullFrame, _ := s.decideFrameKind(frame, []screen.DirtyRect{{X: 0, Y: 0, Width: 8, Height: 8}})

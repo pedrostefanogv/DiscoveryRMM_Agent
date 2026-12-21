@@ -238,7 +238,7 @@ func TestBootstrapPendingInviteRegistersEnrollsAndLocks(t *testing.T) {
 		t.Fatalf("convite pendente deveria ter sido limpo: %v", err)
 	}
 
-	// Novo convite depois do lock: recusado antes da rede e sem apagar o .dagent.
+	// Novo convite depois do lock: recusado antes da rede e .dagent apagado ao abrir.
 	inv2, _ := enrollment.ParseInviteCode("outro-token@" + srv.URL)
 	source2 := filepath.Join(t.TempDir(), enrollment.InviteFileName)
 	if err := os.WriteFile(source2, []byte(inv2.Code()), 0o600); err != nil {
@@ -253,8 +253,8 @@ func TestBootstrapPendingInviteRegistersEnrollsAndLocks(t *testing.T) {
 	if gotRegisters != 1 {
 		t.Fatalf("novo convite com lock nao podia chamar a rede; registros=%d", gotRegisters)
 	}
-	if _, err := os.Stat(source2); err != nil {
-		t.Fatalf("convite bloqueado nao podia ser apagado: %v", err)
+	if _, err := os.Stat(source2); !os.IsNotExist(err) {
+		t.Fatalf("convite bloqueado tambem deveria ser apagado apos leitura: %v", err)
 	}
 	joined := strings.Join(*logs, "\n")
 	if !strings.Contains(joined, "vinculo persistente presente") {

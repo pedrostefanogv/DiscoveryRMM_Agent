@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -123,8 +124,10 @@ type App struct {
 	// ── Chamada de voz/vídeo do suporte (ponte nativa) ─────────────────────
 	// O serviço mantém em memória a chamada atual e a conexão NATS core
 	// efêmera do join. JWT/NKey seed nunca são persistidos nem logados.
-	supportCallSvc *supportcall.Service
-	supportCallMu  sync.Mutex
+	supportCallSvc               *supportcall.Service
+	supportCallMu                sync.Mutex
+	supportCallProxyHTTP         *http.Client
+	supportCallProxyHTTPInsecure bool
 	// supportCallRingSurfacing evita tratamentos concorrentes da mesma rajada
 	// de notificações de toque (somente um ShowMainWindow/ExecJS por vez).
 	supportCallRingSurfacing atomic.Bool

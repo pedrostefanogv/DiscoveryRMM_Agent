@@ -115,37 +115,82 @@ typedef struct {
     int out_cap;
 } DiscOpenH264;
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
+static int is_absolute_drive_path(const wchar_t* p) {
+    if (!p) return 0;
+    wchar_t c0 = p[0];
+    int is_alpha = (c0 >= L'A' && c0 <= L'Z') || (c0 >= L'a' && c0 <= L'z');
+    return is_alpha && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/');
+}
+
+static inline uint8_t clamp_u8(int v) {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return (uint8_t)v;
+}
+
 static void bgra_to_i420(const uint8_t* bgra, int stride, int w, int h, uint8_t* dst) {
     uint8_t* y_plane = dst;
-    uint8_t* u_plane = dst + (w * h);
-    uint8_t* v_plane = u_plane + ((w / 2) * (h / 2));
+    uint8_t* u_plane = dst + (size_t)w * (size_t)h;
+    uint8_t* v_plane = u_plane + (size_t)(w / 2) * (size_t)(h / 2);
+    const int half_w = w / 2;
 
-    for (int j = 0; j < h; j++) {
-        const uint8_t* row = bgra + j * stride;
-        uint8_t* y_row = y_plane + j * w;
-        for (int i = 0; i < w; i++) {
-            int b = row[i * 4 + 0];
-            int g = row[i * 4 + 1];
-            int r = row[i * 4 + 2];
-            int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            if (y < 0) y = 0; else if (y > 255) y = 255;
-            y_row[i] = (uint8_t)y;
+    // BT.709 limited-range para HD (>= 720p), BT.601 limited-range para SD.
+    int cyr, cyg, cyb;
+    int cur, cug, cub;
+    int cvr, cvg, cvb;
+    if (w >= 1280 || h >= 720) {
+        cyr = 47;  cyg = 157;  cyb = 16;
+        cur = -26; cug = -86;  cub = 112;
+        cvr = 112; cvg = -102; cvb = -10;
+    } else {
+        cyr = 66;  cyg = 129;  cyb = 25;
+        cur = -38; cug = -74;  cub = 112;
+        cvr = 112; cvg = -94;  cvb = -18;
+    }
 
-            if ((j & 1) == 0 && (i & 1) == 0) {
-                int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                if (u < 0) u = 0; else if (u > 255) u = 255;
-                if (v < 0) v = 0; else if (v > 255) v = 255;
-                int uv_idx = (j / 2) * (w / 2) + (i / 2);
-                u_plane[uv_idx] = (uint8_t)u;
-                v_plane[uv_idx] = (uint8_t)v;
-            }
+    for (int j = 0; j < h; j += 2) {
+        const uint8_t* row0 = bgra + (size_t)j * (size_t)stride;
+        const uint8_t* row1 = row0 + stride;
+        uint8_t* y_row0 = y_plane + (size_t)j * (size_t)w;
+        uint8_t* y_row1 = y_row0 + w;
+        uint8_t* u_row = u_plane + (size_t)(j / 2) * (size_t)half_w;
+        uint8_t* v_row = v_plane + (size_t)(j / 2) * (size_t)half_w;
+
+        for (int i = 0, uv = 0; i < w; i += 2, uv++) {
+            const uint8_t* p00 = row0 + (size_t)i * 4;
+            const uint8_t* p01 = p00 + 4;
+            const uint8_t* p10 = row1 + (size_t)i * 4;
+            const uint8_t* p11 = p10 + 4;
+
+            int b00 = p00[0], g00 = p00[1], r00 = p00[2];
+            int b01 = p01[0], g01 = p01[1], r01 = p01[2];
+            int b10 = p10[0], g10 = p10[1], r10 = p10[2];
+            int b11 = p11[0], g11 = p11[1], r11 = p11[2];
+
+            y_row0[i]     = clamp_u8(((cyr * r00 + cyg * g00 + cyb * b00 + 128) >> 8) + 16);
+            y_row0[i + 1] = clamp_u8(((cyr * r01 + cyg * g01 + cyb * b01 + 128) >> 8) + 16);
+            y_row1[i]     = clamp_u8(((cyr * r10 + cyg * g10 + cyb * b10 + 128) >> 8) + 16);
+            y_row1[i + 1] = clamp_u8(((cyr * r11 + cyg * g11 + cyb * b11 + 128) >> 8) + 16);
+
+            int r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            int g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            int b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+            u_row[uv] = clamp_u8(((cur * r_avg + cug * g_avg + cub * b_avg + 128) >> 8) + 128);
+            v_row[uv] = clamp_u8(((cvr * r_avg + cvg * g_avg + cvb * b_avg + 128) >> 8) + 128);
         }
     }
 }
 
 static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps, int bitrate_kbps) {
-    HMODULE dll = LoadLibraryW(dll_path);
+    if (!is_absolute_drive_path(dll_path)) return NULL;
+    if (w < 2 || h < 2 || (w & 1) != 0 || (h & 1) != 0 || w > 16384 || h > 16384) return NULL;
+
+    HMODULE dll = LoadLibraryExW(dll_path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!dll) return NULL;
 
     PFN_WelsCreateSVCEncoder create_fn = (PFN_WelsCreateSVCEncoder)GetProcAddress(dll, "WelsCreateSVCEncoder");
@@ -194,6 +239,21 @@ static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps
     }
 
     DiscOpenH264* ctx = (DiscOpenH264*)calloc(1, sizeof(DiscOpenH264));
+    if (!ctx) {
+        enc->lpVtbl->Uninitialize(enc);
+        destroy_fn(enc);
+        FreeLibrary(dll);
+        return NULL;
+    }
+    size_t i420_bytes = (size_t)w * (size_t)h * 3 / 2;
+    ctx->i420 = (uint8_t*)malloc(i420_bytes);
+    if (!ctx->i420) {
+        free(ctx);
+        enc->lpVtbl->Uninitialize(enc);
+        destroy_fn(enc);
+        FreeLibrary(dll);
+        return NULL;
+    }
     ctx->dll = dll;
     ctx->enc = enc;
     ctx->destroy_fn = destroy_fn;
@@ -201,7 +261,6 @@ static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps
     ctx->height = h;
     ctx->fps = fps > 0 ? fps : 30;
     ctx->bitrate_kbps = bitrate_kbps > 0 ? bitrate_kbps : 4000;
-    ctx->i420 = (uint8_t*)malloc((size_t)(w * h * 3 / 2));
     return ctx;
 }
 
@@ -254,17 +313,35 @@ static int oh264_encode_bgra(
         ctx->out_cap = info.iFrameSizeInBytes;
     }
 
+    if (info.iLayerNum < 0 || info.iLayerNum > 128) {
+        return -4;
+    }
+
     int off = 0;
     for (int i = 0; i < info.iLayerNum; i++) {
         DiscSLayerBSInfo* layer = &info.sLayerInfo[i];
+        if (!layer->pBsBuf || !layer->pNalLengthInByte || layer->iNalCount <= 0) {
+            continue;
+        }
         int layer_bytes = 0;
         for (int j = 0; j < layer->iNalCount; j++) {
-            layer_bytes += layer->pNalLengthInByte[j];
+            int nlen = layer->pNalLengthInByte[j];
+            if (nlen > 0) {
+                layer_bytes += nlen;
+            }
         }
-        if (layer_bytes > 0 && off + layer_bytes <= ctx->out_cap) {
-            memcpy(ctx->out_buf + off, layer->pBsBuf, (size_t)layer_bytes);
-            off += layer_bytes;
+        if (layer_bytes <= 0) {
+            continue;
         }
+        if (off + layer_bytes > ctx->out_cap) {
+            int new_cap = off + layer_bytes;
+            uint8_t* grown = (uint8_t*)realloc(ctx->out_buf, (size_t)new_cap);
+            if (!grown) return -3;
+            ctx->out_buf = grown;
+            ctx->out_cap = new_cap;
+        }
+        memcpy(ctx->out_buf + off, layer->pBsBuf, (size_t)layer_bytes);
+        off += layer_bytes;
     }
 
     *out_data = ctx->out_buf;

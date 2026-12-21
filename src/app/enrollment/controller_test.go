@@ -119,8 +119,8 @@ func TestControllerEnrollRefusesWhenLockedBeforeNetwork(t *testing.T) {
 	if called {
 		t.Fatal("Register foi chamado com lock presente (violou bloqueio antes da rede)")
 	}
-	if _, err := os.Stat(src); err != nil {
-		t.Fatalf(".dagent deveria ser preservado quando bloqueado: %v", err)
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf(".dagent deveria ser apagado mesmo quando bloqueado: %v", err)
 	}
 }
 
@@ -169,12 +169,12 @@ func TestControllerEnrollRegisterFailureLeavesNoLock(t *testing.T) {
 	if locked, _ := store.Exists(); locked {
 		t.Fatal("lock nao podia existir apos falha de registro")
 	}
-	if _, err := os.Stat(src); err != nil {
-		t.Fatalf(".dagent deveria permanecer apos falha: %v", err)
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf(".dagent deveria ser apagado mesmo apos falha de registro: %v", err)
 	}
 }
 
-func TestControllerEnrollCommitFailureLeavesNoLockAndKeepsInvite(t *testing.T) {
+func TestControllerEnrollCommitFailureLeavesNoLockAndDeletesInvite(t *testing.T) {
 	inv := testInviteFor(t)
 	src := writeSourceInvite(t, inv.Code())
 	store := testLockStore(filepath.Join(t.TempDir(), LockFileName))
@@ -191,12 +191,12 @@ func TestControllerEnrollCommitFailureLeavesNoLockAndKeepsInvite(t *testing.T) {
 	if locked, _ := store.Exists(); locked {
 		t.Fatal("lock nao podia existir apos falha de commit")
 	}
-	if _, err := os.Stat(src); err != nil {
-		t.Fatalf(".dagent deveria permanecer apos falha de commit: %v", err)
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf(".dagent deveria ser apagado mesmo apos falha de commit: %v", err)
 	}
 }
 
-func TestControllerEnrollLockWriteFailureKeepsInvite(t *testing.T) {
+func TestControllerEnrollLockWriteFailureDeletesInvite(t *testing.T) {
 	inv := testInviteFor(t)
 	src := writeSourceInvite(t, inv.Code())
 	store := testLockStore(filepath.Join(t.TempDir(), LockFileName))
@@ -215,8 +215,8 @@ func TestControllerEnrollLockWriteFailureKeepsInvite(t *testing.T) {
 	if locked, _ := store.Exists(); locked {
 		t.Fatal("lock nao podia existir se a gravacao falhou")
 	}
-	if _, err := os.Stat(src); err != nil {
-		t.Fatalf(".dagent deveria permanecer quando o lock falha: %v", err)
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf(".dagent deveria ser apagado mesmo quando o lock falha: %v", err)
 	}
 }
 

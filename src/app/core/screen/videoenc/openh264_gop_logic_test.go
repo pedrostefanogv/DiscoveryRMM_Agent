@@ -46,20 +46,22 @@ func TestOpenH264GOPCounterRules(t *testing.T) {
 		t.Fatalf("IDR deveria zerar o contador, got %d", e.framesSinceKey)
 	}
 
-	// (b) pedido explicito do viewer tem prioridade e zera o contador.
+	// (b) pedido explicito do viewer tem prioridade, mas NAO zera o contador
+	// antes de o keyframe ser de fato emitido (evita perder contagem se o encoder
+	// pular ou ignorar o pedido).
 	e.framesSinceKey = 12
 	e.ForceKeyframe()
 	if e.beginFrameForceIDR() != 1 {
 		t.Fatal("ForceKeyframe deveria forcar IDR")
 	}
-	if e.framesSinceKey != 0 {
-		t.Fatalf("ForceKeyframe deveria zerar o contador, got %d", e.framesSinceKey)
+	if e.framesSinceKey != 12 {
+		t.Fatalf("beginFrameForceIDR nao deveria zerar framesSinceKey antes do encode, got %d", e.framesSinceKey)
 	}
 
-	// Se o encoder ignorar o pedido, o frame e contado normalmente.
+	// Se o encoder ignorar o pedido, o frame e contado normalmente a partir de 12.
 	e.finishFrame(false)
-	if e.framesSinceKey != 1 {
-		t.Fatalf("frame nao-keyframe deveria incrementar o contador, got %d", e.framesSinceKey)
+	if e.framesSinceKey != 13 {
+		t.Fatalf("frame nao-keyframe deveria incrementar o contador para 13, got %d", e.framesSinceKey)
 	}
 	e.finishFrame(true)
 	if e.framesSinceKey != 0 {

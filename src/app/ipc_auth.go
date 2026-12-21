@@ -372,6 +372,8 @@ var ipcKnownMutatingMethods = map[string]struct{}{
 	"chat:stop":                          {},
 	"chat:clear":                         {},
 	"chat:register_tools":                {},
+	"chat:answer_question":               {},
+	"chat:answer_a2ui_action":            {},
 	"supportchat:refresh":                {},
 	"supportchat:refresh_keeping_invite": {},
 	"supportchat:send":                   {},
@@ -768,7 +770,14 @@ func ipcRemoteSessionAllowed(identity ipcAuthIdentity, admin, tokenValid bool, p
 			// com identity.PID=1 (falso match de binding).
 			n, perr := strconv.ParseUint(strings.TrimSpace(v), 10, 32)
 			if perr != nil {
-				return nil
+				// sessionId pode ser o UUID textual da sessão remota (não é
+				// sessão Windows), mas overflow de uint32 (ex.: "4294967297")
+				// e qualquer valor inválido em pid/targetSessionId devem ser
+				// rejeitados para impedir bypass de binding.
+				if key == "sessionId" && !errors.Is(perr, strconv.ErrRange) {
+					return nil
+				}
+				return errIPCTokenBinding
 			}
 			if key == "pid" {
 				if uint32(n) != identity.PID {

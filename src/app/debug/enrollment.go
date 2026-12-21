@@ -62,6 +62,13 @@ func (s *Service) tryPendingEnrollmentInvite(ctx context.Context) bool {
 	if !found {
 		return false
 	}
+	if strings.TrimSpace(sourceFile) != "" {
+		defer func() {
+			if _, delErr := enrollment.RemoveSourceFile(sourceFile, nil); delErr != nil {
+				s.logf(fmt.Sprintf("[enrollment] aviso: falha ao apagar arquivo de provisionamento %s: %v", sourceFile, delErr))
+			}
+		}()
+	}
 
 	inv, perr := enrollment.ParseInviteText(code)
 	if perr != nil {

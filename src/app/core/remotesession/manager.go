@@ -1492,7 +1492,7 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 					screenSession.ResetVideoProof()
 				}
 				lastCallbacksStack = stack
-				stack.SetVideoCallbacks(screenSession.RequestKeyFrame, screenSession.SetVideoBitrate)
+				stack.SetVideoCallbacks(func() { screenSession.RequestKeyFrameFromRTCP() }, screenSession.SetVideoBitrate)
 				// RTCP Receiver Report do browser = prova de que ele está RECEBENDO
 				// o vídeo. É o que mantém o caminho RTP vivo no watchdog de egresso.
 				stack.SetOnVideoRR(func() { screenSession.NoteVideoReceived("rtcp-rr") })

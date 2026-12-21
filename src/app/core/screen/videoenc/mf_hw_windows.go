@@ -12,6 +12,7 @@ import "C"
 import (
 	"fmt"
 	"log"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,7 +32,14 @@ var (
 func probeMFHardwareCapabilities() Capabilities {
 	mfCapsOnce.Do(func() {
 		var cCaps C.MFHWCapabilities
-		C.mf_hw_probe(&cCaps)
+		done := make(chan struct{})
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			defer close(done)
+			C.mf_hw_probe(&cCaps)
+		}()
+		<-done
 		mfCaps = Capabilities{
 			GPUVendor: C.GoString(&cCaps.vendor[0]),
 			H264HW:    cCaps.has_h264_hw != 0,
@@ -46,10 +54,16 @@ func probeMFHardwareCapabilities() Capabilities {
 
 type mfHWEncoder struct {
 	mu           sync.Mutex
+	tasks        chan func()
+	workerDone   chan struct{}
 	handle       *C.MFHWEncoder
 	name         string
 	codec        Codec
+	width        int
+	height       int
 	fps          int
+	lastPTS      time.Duration
+	hasLastPTS   bool
 	forceKeyNext atomic.Bool
 	closed       bool
 	// flags de log unico dos diagnosticos Annex-B / sequence header
@@ -62,27 +76,64 @@ type mfHWEncoder struct {
 	sharedDevice bool
 }
 
+// runOnCOMThread executa fn na goroutine OS-locked dedicada à instância COM/MF,
+// garantindo que CoInitializeEx, todas as chamadas D3D11/MFT e CoUninitialize
+// ocorram sempre na mesma thread MTA.
+func (e *mfHWEncoder) runOnCOMThread(fn func()) {
+	done := make(chan struct{})
+	e.tasks <- func() {
+		defer close(done)
+		fn()
+	}
+	<-done
+}
+
 func newMFHWEncoder(cfg Config) (VideoEncoder, error) {
 	codecID := C.int(1)
 	if cfg.Codec == CodecAV1 {
 		codecID = C.int(2)
 	}
 
+	tasks := make(chan func())
+	workerDone := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer close(workerDone)
+		for fn := range tasks {
+			fn()
+		}
+	}()
+
+	var h *C.MFHWEncoder
 	var nameBuf [64]C.char
 	var errBuf [256]C.char
-	h := C.mf_hw_create(
-		codecID,
-		C.int(cfg.Width),
-		C.int(cfg.Height),
-		C.int(cfg.FPS),
-		C.int(cfg.BitrateKbps),
-		C.uintptr_t(cfg.D3D11DevicePtr),
-		&nameBuf[0],
-		C.int(len(nameBuf)),
-		&errBuf[0],
-		C.int(len(errBuf)),
-	)
+	var shared bool
+
+	initDone := make(chan struct{})
+	tasks <- func() {
+		defer close(initDone)
+		h = C.mf_hw_create(
+			codecID,
+			C.int(cfg.Width),
+			C.int(cfg.Height),
+			C.int(cfg.FPS),
+			C.int(cfg.BitrateKbps),
+			C.uintptr_t(cfg.D3D11DevicePtr),
+			&nameBuf[0],
+			C.int(len(nameBuf)),
+			&errBuf[0],
+			C.int(len(errBuf)),
+		)
+		if h != nil {
+			shared = C.mf_hw_device_shared(h) != 0
+		}
+	}
+	<-initDone
+
 	if h == nil {
+		close(tasks)
+		<-workerDone
 		return nil, fmt.Errorf("media foundation hw encoder: %s", C.GoString(&errBuf[0]))
 	}
 	name := C.GoString(&nameBuf[0])
@@ -90,11 +141,15 @@ func newMFHWEncoder(cfg Config) (VideoEncoder, error) {
 		name = "mf-hw"
 	}
 	return &mfHWEncoder{
+		tasks:        tasks,
+		workerDone:   workerDone,
 		handle:       h,
 		name:         name,
 		codec:        cfg.Codec,
-		fps:          cfg.FPS,
-		sharedDevice: C.mf_hw_device_shared(h) != 0,
+		width:        cfg.Width,
+		height:       cfg.Height,
+		fps:          max(1, cfg.FPS),
+		sharedDevice: shared,
 	}, nil
 }
 
@@ -115,13 +170,9 @@ func (e *mfHWEncoder) ForceKeyframe() {
 // logSampleDiag expoe no log o resultado da validacao feita no C: sequence
 // header capturado, sample nao-Annex-B (config errada do MFT) e prefixacao do
 // sequence header num IDR sem SPS/PPS in-band.
-func (e *mfHWEncoder) logSampleDiag() {
-	if e.handle == nil {
-		return
-	}
-	var diag C.MFHWLastSampleInfo
-	C.mf_hw_last_sample_info(e.handle, &diag)
-	if diag.valid == 0 {
+// Deve ser chamado sob e.mu e na thread COM (ou com diag ja copiado).
+func (e *mfHWEncoder) logSampleDiag(diag *C.MFHWLastSampleInfo) {
+	if diag == nil || diag.valid == 0 {
 		return
 	}
 	if diag.seq_header_len > 0 && !e.seqHeaderLogged {
@@ -147,7 +198,11 @@ func (e *mfHWEncoder) SetBitrate(kbps int) error {
 	if e.closed || e.handle == nil {
 		return fmt.Errorf("encoder fechado")
 	}
-	if C.mf_hw_set_bitrate(e.handle, C.int(kbps)) != 0 {
+	var rc C.int
+	e.runOnCOMThread(func() {
+		rc = C.mf_hw_set_bitrate(e.handle, C.int(kbps))
+	})
+	if rc != 0 {
 		return fmt.Errorf("falha ao ajustar bitrate MF HW")
 	}
 	return nil
@@ -159,40 +214,61 @@ func (e *mfHWEncoder) EncodeBGRA(bgra []byte, stride int, pts time.Duration) (*E
 	if e.closed || e.handle == nil {
 		return nil, fmt.Errorf("encoder fechado")
 	}
-	if len(bgra) == 0 {
-		return nil, fmt.Errorf("buffer BGRA vazio")
+	if err := validateBGRABuffer(bgra, stride, e.width, e.height); err != nil {
+		return nil, err
 	}
 
+	wantKey := e.forceKeyNext.Swap(false)
 	fk := C.int(0)
-	if e.forceKeyNext.Swap(false) {
+	if wantKey {
 		fk = 1
 	}
 
-	var outPtr *C.uint8_t
-	var outLen C.int
+	var rc C.int
+	var data []byte
 	var outKey C.int
+	var outLen C.int
+	var diag C.MFHWLastSampleInfo
 	pts100ns := C.int64_t(pts.Nanoseconds() / 100)
-	rc := C.mf_hw_encode_bgra(
-		e.handle,
-		(*C.uint8_t)(unsafe.Pointer(&bgra[0])),
-		C.int(stride),
-		pts100ns,
-		fk,
-		&outPtr,
-		&outLen,
-		&outKey,
-	)
+
+	e.runOnCOMThread(func() {
+		var outPtr *C.uint8_t
+		rc = C.mf_hw_encode_bgra(
+			e.handle,
+			(*C.uint8_t)(unsafe.Pointer(&bgra[0])),
+			C.int(stride),
+			pts100ns,
+			fk,
+			&outPtr,
+			&outLen,
+			&outKey,
+		)
+		if rc == 0 {
+			C.mf_hw_last_sample_info(e.handle, &diag)
+			if outLen > 0 && outPtr != nil {
+				data = C.GoBytes(unsafe.Pointer(outPtr), outLen)
+			}
+		}
+	})
 	if rc != 0 {
+		if wantKey {
+			e.forceKeyNext.Store(true)
+		}
 		return nil, fmt.Errorf("mf_hw_encode_bgra falhou: %d", int(rc))
 	}
-	e.logSampleDiag()
-	if outLen <= 0 || outPtr == nil {
+	e.logSampleDiag(&diag)
+	if outLen <= 0 || len(data) == 0 {
+		if wantKey {
+			e.forceKeyNext.Store(true)
+		}
 		return nil, nil
 	}
-	data := C.GoBytes(unsafe.Pointer(outPtr), outLen)
+	dur := computeFrameDuration(pts, e.lastPTS, e.hasLastPTS, e.fps)
+	e.lastPTS = pts
+	e.hasLastPTS = true
 	return &EncodedSample{
 		Data:       data,
-		Duration:   time.Second / time.Duration(max(1, e.fps)),
+		Duration:   dur,
 		IsKeyframe: outKey != 0,
 	}, nil
 }
@@ -207,35 +283,56 @@ func (e *mfHWEncoder) EncodeD3D11Texture(texPtr uintptr, pts time.Duration) (*En
 		return nil, fmt.Errorf("textura D3D11 nula")
 	}
 
+	wantKey := e.forceKeyNext.Swap(false)
 	fk := C.int(0)
-	if e.forceKeyNext.Swap(false) {
+	if wantKey {
 		fk = 1
 	}
 
-	var outPtr *C.uint8_t
-	var outLen C.int
+	var rc C.int
+	var data []byte
 	var outKey C.int
+	var outLen C.int
+	var diag C.MFHWLastSampleInfo
 	pts100ns := C.int64_t(pts.Nanoseconds() / 100)
-	rc := C.mf_hw_encode_d3d11_tex(
-		e.handle,
-		C.uintptr_t(texPtr),
-		pts100ns,
-		fk,
-		&outPtr,
-		&outLen,
-		&outKey,
-	)
+
+	e.runOnCOMThread(func() {
+		var outPtr *C.uint8_t
+		rc = C.mf_hw_encode_d3d11_tex(
+			e.handle,
+			C.uintptr_t(texPtr),
+			pts100ns,
+			fk,
+			&outPtr,
+			&outLen,
+			&outKey,
+		)
+		if rc == 0 {
+			C.mf_hw_last_sample_info(e.handle, &diag)
+			if outLen > 0 && outPtr != nil {
+				data = C.GoBytes(unsafe.Pointer(outPtr), outLen)
+			}
+		}
+	})
 	if rc != 0 {
+		if wantKey {
+			e.forceKeyNext.Store(true)
+		}
 		return nil, fmt.Errorf("mf_hw_encode_d3d11_tex falhou: %d", int(rc))
 	}
-	e.logSampleDiag()
-	if outLen <= 0 || outPtr == nil {
+	e.logSampleDiag(&diag)
+	if outLen <= 0 || len(data) == 0 {
+		if wantKey {
+			e.forceKeyNext.Store(true)
+		}
 		return nil, nil
 	}
-	data := C.GoBytes(unsafe.Pointer(outPtr), outLen)
+	dur := computeFrameDuration(pts, e.lastPTS, e.hasLastPTS, e.fps)
+	e.lastPTS = pts
+	e.hasLastPTS = true
 	return &EncodedSample{
 		Data:       data,
-		Duration:   time.Second / time.Duration(max(1, e.fps)),
+		Duration:   dur,
 		IsKeyframe: outKey != 0,
 	}, nil
 }
@@ -248,8 +345,15 @@ func (e *mfHWEncoder) Close() error {
 	}
 	e.closed = true
 	if e.handle != nil {
-		C.mf_hw_destroy(e.handle)
+		e.runOnCOMThread(func() {
+			C.mf_hw_destroy(e.handle)
+		})
 		e.handle = nil
+	}
+	if e.tasks != nil {
+		close(e.tasks)
+		<-e.workerDone
+		e.tasks = nil
 	}
 	return nil
 }

@@ -775,6 +775,9 @@ async function runAction(action, id, displayID) {
 }
 
 async function runUpgradeAll() {
+  if (updatesBusy()) return;
+  isUpgradingAll = true;
+  updateUpdateControls();
   try {
     showFeedback('Atualizando todos os apps...');
     var output = await appApi().UpgradeAll();
@@ -782,8 +785,28 @@ async function runUpgradeAll() {
     if (installedOutputEl) {
       installedOutputEl.textContent = output || translate('common.noOutput');
     }
+    try {
+      var api = appApi();
+      await loadPackageActions(api);
+      if (typeof api.GetCatalog === 'function') {
+        var refreshed = await api.GetCatalog();
+        if (refreshed && Array.isArray(refreshed.packages)) {
+          state.allPackages = prepareCatalogPackages(refreshed.packages);
+        }
+      }
+      renderStoreFilterBar();
+      applyFilter();
+    } catch (_) {
+      // best effort
+    }
   } catch (error) {
     showFeedback(String(error), true);
+  } finally {
+    isUpgradingAll = false;
+    updateUpdateControls();
+  }
+  if (typeof checkPendingUpdates === 'function' && typeof updatesProgressEl !== 'undefined' && updatesProgressEl) {
+    try { await checkPendingUpdates(); } catch (_) {}
   }
 }
 
@@ -809,6 +832,7 @@ var updateFailures = Object.create(null);
 var activeUpdateRun = null;
 var lastUpdateSummary = null;
 var isCheckingPendingUpdates = false;
+var isUpgradingAll = false;
 var ignoreUpdateListEventsUntilManualCheck = false; // compatibilidade com evento sem scanStartedAt
 var updatesListNotBefore = 0;
 var currentCheckAcceptedViaEvent = false;
@@ -875,7 +899,7 @@ function isUpdateRunActive() {
 }
 
 function updatesBusy() {
-  return isUpdateRunActive() || isCheckingPendingUpdates;
+  return isUpdateRunActive() || isCheckingPendingUpdates || isUpgradingAll;
 }
 
 async function checkPendingUpdates() {

@@ -193,6 +193,8 @@ func TestParseCLIArgs(t *testing.T) {
 		{name: "slash enroll", args: []string{"/ENROLL=clitok@https://cli.example.com"}, wantToken: "clitok", wantServer: "https://cli.example.com", wantSource: "code"},
 		{name: "double dash", args: []string{"--startup-minimized", "--enroll=clitok@https://cli.example.com"}, wantToken: "clitok", wantServer: "https://cli.example.com", wantSource: "code"},
 		{name: "enroll-file", args: []string{"--enroll-file=" + p}, wantToken: "filetok", wantServer: "https://file.example.com", wantSource: "file", wantFile: p},
+		{name: "enroll-file spaced", args: []string{"--enroll-file", p}, wantToken: "filetok", wantServer: "https://file.example.com", wantSource: "file", wantFile: p},
+		{name: "enroll-uri spaced", args: []string{"--enroll-uri", "discovery-agent://enroll?v=1&code=uritok%40https%3A%2F%2Furi.example.com"}, wantToken: "uritok", wantServer: "https://uri.example.com", wantSource: "uri"},
 		{name: "positional dagent", args: []string{p}, wantToken: "filetok", wantServer: "https://file.example.com", wantSource: "file", wantFile: p},
 		{name: "uri", args: []string{"discovery-agent://enroll?v=1&code=uritok%40https%3A%2F%2Furi.example.com"}, wantToken: "uritok", wantServer: "https://uri.example.com", wantSource: "uri"},
 	}

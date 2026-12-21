@@ -1632,6 +1632,23 @@ func (s *Service) AdoptExternalConfig(cfg Config) {
 	s.logf("[debug] config adotada de processo externo (memória, sem persistir)")
 }
 
+func newHTTPClientWithInsecureTLS(timeout time.Duration, allowInsecureTLS bool) *http.Client {
+	var base *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		base = dt.Clone()
+	} else {
+		base = &http.Transport{}
+	}
+	base.TLSClientConfig = &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: allowInsecureTLS,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: base,
+	}
+}
+
 // TestConnection tests connectivity to configured servers and returns diagnostic info.
 func (s *Service) TestConnection(cfg Config) (string, error) {
 	cfg.ApiScheme = strings.TrimSpace(strings.ToLower(cfg.ApiScheme))
@@ -1643,9 +1660,6 @@ func (s *Service) TestConnection(cfg Config) (string, error) {
 	}
 	cfg.AgentID = strings.TrimSpace(cfg.AgentID)
 	cfg.AuthToken = strings.TrimSpace(cfg.AuthToken)
-	previousAllowInsecureTLS := tlsutil.ConfigAllowInsecureTLS()
-	tlsutil.SetConfigAllowInsecureTLS(cfg.AllowInsecureTLS)
-	defer tlsutil.SetConfigAllowInsecureTLS(previousAllowInsecureTLS)
 
 	var results []string
 
@@ -1656,7 +1670,8 @@ func (s *Service) TestConnection(cfg Config) (string, error) {
 			return "", fmt.Errorf("authToken/agentId obrigatorios para testar endpoint /api/v1/agent-auth")
 		}
 		target := scheme + "://" + cfg.ApiServer + "/api/v1/agent-auth/me/configuration"
-		client := tlsutil.NewHTTPClient(10 * time.Second)
+		client := newHTTPClientWithInsecureTLS(10*time.Second, cfg.AllowInsecureTLS)
+		defer client.CloseIdleConnections()
 		req, err := http.NewRequest(http.MethodGet, target, nil)
 		if err != nil {
 			return "", fmt.Errorf("URL invalida para API: %w", err)

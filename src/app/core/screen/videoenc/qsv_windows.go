@@ -2,19 +2,10 @@
 
 package videoenc
 
-import (
-	"fmt"
-	"syscall"
-)
+import "fmt"
 
-// newQSVEncoder sonda Intel oneVPL (libvpl.dll) ou Media SDK (libmfxhw64.dll).
-func newQSVEncoder(cfg Config) (VideoEncoder, error) {
-	for _, dll := range []string{"libvpl.dll", "libmfxhw64.dll"} {
-		h, err := syscall.LoadLibrary(dll)
-		if err == nil && h != 0 {
-			_ = syscall.FreeLibrary(h)
-			return nil, fmt.Errorf("qsv (%s) delegado ao mf-hw-qsv", dll)
-		}
-	}
-	return nil, fmt.Errorf("runtime Intel QSV/oneVPL indisponível")
+// newQSVEncoder delega diretamente ao Media Foundation HW MFT (mf-hw-qsv) sem
+// carregar/descarregar libvpl.dll/libmfxhw64.dll a cada NewEncoder().
+func newQSVEncoder(_ Config) (VideoEncoder, error) {
+	return nil, fmt.Errorf("qsv delegado ao mf-hw-qsv")
 }

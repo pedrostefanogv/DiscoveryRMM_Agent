@@ -5,6 +5,8 @@ package remotesession
 import (
 	"log"
 	"time"
+
+	"discovery/app/core/screen"
 )
 
 // Guarda do caminho de vídeo RTP.
@@ -76,6 +78,13 @@ func (s *SessionScreen) SuspendVideo(reason string) {
 	// O próximo frame precisa ir COMPLETO: o canvas do viewer está com o último
 	// quadro recebido e não tem base para aplicar deltas. Só forceKeyFrame
 	// (atômico) — NÃO tocar em useDirtyRect, que pertence à goroutine produtora.
+	// Também força cópia integral no capturer DXGI para evitar partialCopy sobre
+	// frameBuf obsoleto após sair do modo zero-copy.
+	if cap := s.currentCapturer(); cap != nil {
+		if ff, ok := cap.(screen.FullFrameForcer); ok {
+			ff.ForceFullFrame()
+		}
+	}
 	s.forceKeyFrame.Store(true)
 
 	s.videoEncMu.Lock()

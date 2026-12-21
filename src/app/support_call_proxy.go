@@ -68,6 +68,18 @@ func supportCallProxyTargetFor(httpMethod, requestPath string) (supportCallProxy
 	}
 }
 
+func (a *App) supportCallProxyClient() *http.Client {
+	insecure := tlsutil.AllowInsecureTLS()
+	a.supportCallMu.Lock()
+	defer a.supportCallMu.Unlock()
+	if a.supportCallProxyHTTP != nil && a.supportCallProxyHTTPInsecure == insecure {
+		return a.supportCallProxyHTTP
+	}
+	a.supportCallProxyHTTP = tlsutil.NewHTTPClient(supportcall.DefaultHTTPTimeout)
+	a.supportCallProxyHTTPInsecure = insecure
+	return a.supportCallProxyHTTP
+}
+
 // ipcRPCSupportCallRequest executa NO SERVIÇO a requisição HTTP permitida,
 // com a configuração completa (inclusive AuthToken) de getDebugConfigInternal().
 // A resposta é SEMPRE status+body (inclusive 4xx/5xx) para a UI aplicar apiError
@@ -118,7 +130,7 @@ func (a *App) ipcRPCSupportCallRequest(ctx context.Context, payload map[string]a
 	if err := netutil.SetAgentAuthHeadersWithAgentID(req, strings.TrimSpace(cfg.AuthToken), strings.TrimSpace(cfg.AgentID)); err != nil {
 		return supportCallProxyRPCError(&supportcall.CodedError{Code: "config_unavailable", Message: "Não foi possível autenticar a requisição da chamada."})
 	}
-	resp, err := tlsutil.NewHTTPClient(supportcall.DefaultHTTPTimeout).Do(req)
+	resp, err := a.supportCallProxyClient().Do(req)
 	if err != nil {
 		return map[string]any{"ok": false, "code": "network_error", "error": "Não foi possível falar com o servidor da chamada."}
 	}
