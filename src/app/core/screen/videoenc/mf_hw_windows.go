@@ -140,6 +140,11 @@ func newMFHWEncoder(cfg Config) (VideoEncoder, error) {
 	if name == "" {
 		name = "mf-hw"
 	}
+	deviceKind := "próprio com VIDEO_SUPPORT"
+	if shared {
+		deviceKind = "compartilhado com o capturer"
+	}
+	log.Printf("videoenc/mf-hw(%s): device=%s", name, deviceKind)
 	return &mfHWEncoder{
 		tasks:        tasks,
 		workerDone:   workerDone,

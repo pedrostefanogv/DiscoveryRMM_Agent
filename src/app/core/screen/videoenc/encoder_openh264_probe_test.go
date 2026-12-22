@@ -29,7 +29,11 @@ func TestRateProbe_OpenH264RespondsToDynamicBitrate(t *testing.T) {
 	measure := func(n0, count int) (avg int, samples int, keys int) {
 		for i := 0; i < count; i++ {
 			fillRateProbeFrame(frame, w, h, n0+i)
-			s, e := enc.EncodeBGRA(frame, w*4, time.Duration(n0+i)*33*time.Millisecond)
+			// Captura por dirty-rect é VFR: arrancada periódica de 80 ms para
+			// exercitar o mesmo warning de framerate visto nos logs reais.
+			pts := time.Duration(n0+i) * 33 * time.Millisecond
+			if (n0+i)%3 == 0 { pts += 80 * time.Millisecond }
+			s, e := enc.EncodeBGRA(frame, w*4, pts)
 			if e != nil {
 				t.Fatalf("encode: %v", e)
 			}

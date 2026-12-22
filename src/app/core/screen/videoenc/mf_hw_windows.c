@@ -289,6 +289,67 @@ static int d3d11_supports_video_device(ID3D11Device* dev) {
     return 1;
 }
 
+// Devolve o adaptador DXGI do device (AddRef). Usar o MESMO adaptador ao
+// criar o device com VIDEO_SUPPORT evita cair no adaptador default de uma
+// sessão remota/serviço, que pode não expor ID3D11VideoDevice.
+static IDXGIAdapter* d3d11_get_adapter(ID3D11Device* dev) {
+    if (!dev) return NULL;
+    IDXGIDevice* dxgi_dev = NULL;
+    HRESULT hr = ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void**)&dxgi_dev);
+    if (FAILED(hr) || !dxgi_dev) return NULL;
+    IDXGIAdapter* adapter = NULL;
+    hr = IDXGIDevice_GetAdapter(dxgi_dev, &adapter);
+    IDXGIDevice_Release(dxgi_dev);
+    return SUCCEEDED(hr) ? adapter : NULL;
+}
+
+static HRESULT try_create_video_support_device(IDXGIAdapter* adapter, ID3D11Device** out_dev, ID3D11DeviceContext** out_ctx) {
+    UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    D3D_FEATURE_LEVEL fl;
+    D3D_DRIVER_TYPE driver = adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+    HRESULT hr = D3D11CreateDevice((IDXGIAdapter*)adapter, driver, NULL, flags, NULL, 0, D3D11_SDK_VERSION, out_dev, &fl, out_ctx);
+    if (FAILED(hr)) return hr;
+    if (d3d11_supports_video_device(*out_dev)) return S_OK;
+    if (*out_ctx) { ID3D11DeviceContext_Release(*out_ctx); *out_ctx = NULL; }
+    if (*out_dev) { ID3D11Device_Release(*out_dev); *out_dev = NULL; }
+    return E_NOINTERFACE;
+}
+
+// Ordem: adaptador do capturer, device default e, por fim, todos os adaptadores
+// hardware. Só aceitamos um device que responda ID3D11VideoDevice; antes o
+// primeiro D3D11CreateDevice podia "ter sucesso" sem a interface e o MF morria.
+static HRESULT create_video_support_device(IDXGIAdapter* preferred, ID3D11Device** out_dev, ID3D11DeviceContext** out_ctx) {
+    *out_dev = NULL; *out_ctx = NULL;
+    HRESULT last = E_NOINTERFACE;
+    if (preferred) {
+        HRESULT hr = try_create_video_support_device(preferred, out_dev, out_ctx);
+        if (SUCCEEDED(hr)) return hr;
+        last = hr;
+    }
+    HRESULT hr = try_create_video_support_device(NULL, out_dev, out_ctx);
+    if (SUCCEEDED(hr)) return hr;
+    last = hr;
+
+    IDXGIFactory1* factory = NULL;
+    hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&factory);
+    if (FAILED(hr) || !factory) return FAILED(last) ? last : hr;
+    for (UINT i = 0; ; i++) {
+        IDXGIAdapter1* adapter = NULL;
+        hr = IDXGIFactory1_EnumAdapters1(factory, i, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND || !adapter) break;
+        if (FAILED(hr)) { last = hr; break; }
+        DXGI_ADAPTER_DESC1 desc;
+        if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            hr = try_create_video_support_device((IDXGIAdapter*)adapter, out_dev, out_ctx);
+            if (SUCCEEDED(hr)) { IDXGIAdapter1_Release(adapter); IDXGIFactory1_Release(factory); return hr; }
+            last = hr;
+        }
+        IDXGIAdapter1_Release(adapter);
+    }
+    IDXGIFactory1_Release(factory);
+    return last;
+}
+
 static HRESULT init_video_processor(MFHWEncoder* enc, const char** stage) {
     if (stage) *stage = "QueryInterface(ID3D11VideoDevice)";
     HRESULT hr = ID3D11Device_QueryInterface(enc->d3d_dev, &DISC_IID_ID3D11VideoDevice, (void**)&enc->vid_dev);
@@ -417,25 +478,24 @@ MFHWEncoder* mf_hw_create(
         ID3D11Device_GetImmediateContext(enc->d3d_dev, &enc->d3d_ctx);
         enc->device_shared = 1;
     } else {
-        D3D_FEATURE_LEVEL fl;
-        UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, NULL, 0, D3D11_SDK_VERSION, &enc->d3d_dev, &fl, &enc->d3d_ctx);
+        // Sem device do capturer: tenta default e adaptadores hardware, sempre
+        // validando ID3D11VideoDevice antes de seguir.
+        hr = create_video_support_device(NULL, &enc->d3d_dev, &enc->d3d_ctx);
         if (FAILED(hr)) {
-            set_err(out_err, out_err_cap, "D3D11CreateDevice failed", hr);
+            set_err(out_err, out_err_cap, "D3D11CreateDevice(VIDEO_SUPPORT) falhou em todos os adaptadores", hr);
             mf_hw_destroy(enc);
             return NULL;
         }
+        enc->device_shared = 0;
     }
 
-    // BUG DE HARDWARE (2026-12-18): o device do capturer go-d3d é criado com
-    // flags=0 (sem D3D11_CREATE_DEVICE_VIDEO_SUPPORT). O QueryInterface de
-    // ID3D11VideoDevice devolvia E_NOINTERFACE (0x80004002) e o MF falhava
-    // ANTES de enumerar o MFT — mesmo havendo encoder de hardware no host, o
-    // agent caía para o OpenH264 (software). Se o device recebido não expõe a
-    // interface de vídeo, criamos um DEVICE PRÓPRIO com VIDEO_SUPPORT|BGRA só
-    // para o VideoProcessor/encode (o caminho por BGRA usa staging +
-    // UpdateSubresource e funciona nesse device).
+    // O device do capturer go-d3d é criado com flags=0 (sem VIDEO_SUPPORT) e
+    // não responde ID3D11VideoDevice. Se isso acontecer, recriamos um device
+    // próprio COM SUPORTE A VÍDEO, no MESMO adaptador DXGI do capturer. Criar
+    // em NULL podia escolher outro adaptador (típico em sessão de serviço) e
+    // continuar sem ID3D11VideoDevice (0x80004002).
     if (!d3d11_supports_video_device(enc->d3d_dev)) {
+        IDXGIAdapter* preferred = d3d11_get_adapter(enc->d3d_dev);
         if (enc->d3d_ctx) {
             ID3D11DeviceContext_Release(enc->d3d_ctx);
             enc->d3d_ctx = NULL;
@@ -444,11 +504,10 @@ MFHWEncoder* mf_hw_create(
             ID3D11Device_Release(enc->d3d_dev);
             enc->d3d_dev = NULL;
         }
-        D3D_FEATURE_LEVEL fl2;
-        UINT flags2 = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags2, NULL, 0, D3D11_SDK_VERSION, &enc->d3d_dev, &fl2, &enc->d3d_ctx);
+        hr = create_video_support_device(preferred, &enc->d3d_dev, &enc->d3d_ctx);
+        if (preferred) IDXGIAdapter_Release(preferred);
         if (FAILED(hr)) {
-            set_err(out_err, out_err_cap, "D3D11CreateDevice(VIDEO_SUPPORT) failed", hr);
+            set_err(out_err, out_err_cap, "D3D11CreateDevice(VIDEO_SUPPORT) falhou nos adaptadores", hr);
             mf_hw_destroy(enc);
             return NULL;
         }

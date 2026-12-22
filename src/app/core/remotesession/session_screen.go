@@ -368,6 +368,8 @@ func (s *SessionScreen) applyVideoRate() {
 		s.videoRateTelemetry.Pending = false
 	}
 	s.videoRateTelemetryMu.Unlock()
+	log.Printf("[remote-session-screen] bitrate de vídeo aplicado: %d kbps (desejado=%d, tetoDuro=%d, remb=%d, limitador=%s)\n",
+		d.TargetKbps, d.DesiredKbps, d.HardCapKbps, d.RTCPCapKbps, d.Limiter)
 }
 
 func (s *SessionScreen) hasVideoEncoder() bool {

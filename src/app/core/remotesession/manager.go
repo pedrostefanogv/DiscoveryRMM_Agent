@@ -775,8 +775,13 @@ func (m *Manager) handleBandwidth(payload map[string]any) (bool, string) {
 		ServerMaxKbps: serverMax,
 	})
 
-	log.Printf("[remote-session] bandwidth: sessionId=%s mode=%s ceilingKbps=%.0f",
-		sessionID, mode, screen.BandwidthSnapshot().CeilingKbps)
+	snap := screen.BandwidthSnapshot()
+	hardCap := 0
+	if screen.bandwidthGate != nil {
+		hardCap = screen.bandwidthGate.HardCapKbps()
+	}
+	log.Printf("[remote-session] bandwidth: sessionId=%s mode=%s tetoAutoLegadoKbps=%.0f tetoDuroKbps=%d",
+		sessionID, mode, snap.CeilingKbps, hardCap)
 	return true, ""
 }
 
@@ -1310,8 +1315,12 @@ func applyBandwidthPolicy(screenSession *SessionScreen, session *Session) {
 	screenSession.ConfigureBandwidth(cfg)
 
 	snap := screenSession.BandwidthSnapshot()
-	log.Printf("[remote-session] bandwidth aplicado: mode=%s ceilingKbps=%.0f serverMax=%.0f\n",
-		snap.Mode, snap.CeilingKbps, cfg.ServerMaxKbps)
+	hardCap := 0
+	if screenSession.bandwidthGate != nil {
+		hardCap = screenSession.bandwidthGate.HardCapKbps()
+	}
+	log.Printf("[remote-session] bandwidth aplicado: mode=%s tetoAutoLegadoKbps=%.0f tetoDuroKbps=%d serverMax=%.0f\n",
+		snap.Mode, snap.CeilingKbps, hardCap, cfg.ServerMaxKbps)
 }
 
 func (m *Manager) runScreenSession(ctx context.Context, session *Session) {

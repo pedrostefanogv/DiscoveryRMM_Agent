@@ -4,8 +4,12 @@ package videoenc
 
 import (
 	"os"
+	"runtime"
 	"testing"
 	"time"
+	"unsafe"
+
+	"github.com/kirides/go-d3d/d3d11"
 )
 
 // Sonda diagnóstica do MFT real. Não faz parte do CI comum; rodar com
@@ -63,6 +67,39 @@ func TestRateProbe_HardwareH264RespondsToDynamicBitrate(t *testing.T) {
 	if low <= 0 || highDynamic < low*2 || high < low*2 {
 		t.Fatalf("90%% não produziu taxa substancialmente maior: low=%d dinâmico=%d recriado=%d", low, highDynamic, high)
 	}
+}
+
+// Reproduz o capturer go-d3d compartilhando o device criado por ele (flags=0).
+// Em drivers que não expõem ID3D11VideoDevice nesse device, o encoder precisa
+// recriar em um adaptador com vídeo em vez de falhar com E_NOINTERFACE.
+func TestRateProbe_HardwareH264WithGoD3DDevice(t *testing.T) {
+	if os.Getenv("DISCOVERY_RATE_PROBE") != "1" {
+		t.Skip("sonda de taxa: defina DISCOVERY_RATE_PROBE=1")
+	}
+	if !ProbeCapabilities().H264HW {
+		t.Skip("sem H.264 HW neste host")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	dev, devCtx, err := d3d11.NewD3D11Device()
+	if err != nil || dev == nil {
+		t.Skipf("D3D11CreateDevice go-d3d: %v", err)
+	}
+	defer dev.Release()
+	if devCtx != nil {
+		defer devCtx.Release()
+	}
+	enc, err := NewEncoder(Config{Codec: CodecH264, Width: 1280, Height: 720, FPS: 30, BitrateKbps: 4000, LowLatency: true, D3D11DevicePtr: uintptr(unsafe.Pointer(dev))}, SelectOptions{Mode: "h264", HardwareEncodeEnabled: true, OpenH264FallbackEnabled: false})
+	if err != nil {
+		t.Fatalf("device go-d3d não inicializou o encoder (fallback falhou): %v", err)
+	}
+	defer enc.Close()
+	frame := make([]byte, 1280*720*4)
+	fillRateProbeFrame(frame, 1280, 720, 0)
+	if got, err := enc.EncodeBGRA(frame, 1280*4, 0); err != nil || got == nil {
+		t.Fatalf("encode após fallback: sample=%v err=%v", got, err)
+	}
+	t.Logf("fallback com device do capturer funcionou: backend=%s", enc.Name())
 }
 
 // Conteúdo tipo tela: gradiente + linhas de "texto" e uma janela que se move.

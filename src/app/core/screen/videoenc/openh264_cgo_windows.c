@@ -217,7 +217,12 @@ static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps
     param.iPicWidth = w;
     param.iPicHeight = h;
     param.iTargetBitrate = bitrate_kbps * 1000;
-    param.iRCMode = DISC_OH264_RC_BITRATE_MODE;
+    // A captura usa dirty-rects: a taxa de entrada é variável (os logs reais
+    // mostraram 7–22 FPS com o encoder configurado em 30). No modo BITRATE o
+    // RC do OpenH264 reclama e dimensiona o orçamento por quadro como se todo
+    // quadro chegasse; o modo TIMESTAMP usa o intervalo real e aproveita o
+    // alvo também nos quadros alterados. Era o warning "Actual input framerate".
+    param.iRCMode = DISC_OH264_RC_TIMESTAMP_MODE;
     param.fMaxFrameRate = (float)(fps > 0 ? fps : 30);
 
     if (enc->lpVtbl->Initialize(enc, &param) != 0) {
