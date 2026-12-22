@@ -31,6 +31,7 @@ type SessionScreen struct {
 	encoderMu  sync.RWMutex // protege troca de encoder (SetCodec)
 	natsStream *NatsStreamHandler
 	quality    *QualityManager
+	videoRate  *VideoRateController
 	codecSel   CodecSelector
 	recording  *RecordingSource
 	inputCtrl  *InputController
@@ -135,16 +136,20 @@ type SessionScreen struct {
 	gpuZeroCopyDisabled   atomic.Bool
 	encodeInFlight        atomic.Int32
 	lastPLIKeyFrameUnixMs atomic.Int64
-	lastVideoBitrateKbps atomic.Int64
-	lastRecvKbps         atomic.Int64
-	netProfileMu         sync.Mutex
-	lowBitrateWindows    int
-	highBitrateWindows   int
-	preferAV1LowBitrate  atomic.Bool
-	activeVideoCodec     atomic.Value
-	activeVideoBackend   atomic.Value
-	activeVideoPath      atomic.Value
-	activeVideoHW        atomic.Bool
+	lastVideoBitrateKbps  atomic.Int64
+	videoRateTelemetryMu  sync.RWMutex
+	videoRateTelemetry    VideoRateTelemetry
+	videoRateRetry        atomic.Bool
+	videoRateLogAt        atomic.Int64
+	lastRecvKbps          atomic.Int64
+	netProfileMu          sync.Mutex
+	lowBitrateWindows     int
+	highBitrateWindows    int
+	preferAV1LowBitrate   atomic.Bool
+	activeVideoCodec      atomic.Value
+	activeVideoBackend    atomic.Value
+	activeVideoPath       atomic.Value
+	activeVideoHW         atomic.Bool
 
 	// forceVideoIDR: intenção de IDR no PRÓXIMO sample do encoder de vídeo.
 	// É separado de forceKeyFrame DE PROPÓSITO: aquele diz "o próximo frame
@@ -303,22 +308,93 @@ func (s *SessionScreen) VideoTelemetry() (codec, backend string, hw bool, path s
 	return codec, backend, hw, path
 }
 
-// SetVideoBitrate ajusta o bitrate do encoder de vídeo ativo de forma thread-safe.
-func (s *SessionScreen) SetVideoBitrate(kbps int) {
+// SetVideoBitrate fala diretamente com o encoder ativo. O alvo NUNCA é
+// decidido aqui: quem chama deve ser o controlador de taxa. O lock cobre a
+// chamada para o encoder não ser fechado/trocado durante a atualização.
+func (s *SessionScreen) SetVideoBitrate(kbps int) error {
 	if s == nil {
+		return nil
+	}
+	kbps = clampInt(kbps, videoBitrateMinKbps, videoBitrateMaxKbps)
+	s.videoEncMu.Lock()
+	defer s.videoEncMu.Unlock()
+	if s.videoEnc == nil {
+		return nil // ainda nasce com o alvo corrente; não é falha
+	}
+	return s.videoEnc.SetBitrate(kbps)
+}
+
+// applyVideoRate aplica a decisão única do controlador ao encoder existente.
+// Sem encoder, guarda o alvo para a criação; falha de SetBitrate arma uma
+// única recriação, pois alguns MFTs de hardware não aceitam mudança dinâmica.
+func (s *SessionScreen) applyVideoRate() {
+	if s == nil || s.videoRate == nil {
 		return
 	}
-	if kbps < 300 {
-		kbps = 300
-	} else if kbps > 25000 {
-		kbps = 25000
+	d := s.videoRate.Decision()
+	s.videoRateTelemetryMu.Lock()
+	prevTarget, prevApplied := s.videoRateTelemetry.TargetKbps, s.videoRateTelemetry.AppliedKbps
+	s.videoRateTelemetry.VideoRateDecision = d
+	s.videoRateTelemetry.Pending = s.videoRateRetry.Load() || prevApplied != d.TargetKbps
+	s.videoRateTelemetryMu.Unlock()
+	if d.TargetKbps == prevTarget && d.TargetKbps == prevApplied {
+		return
 	}
+	if !s.hasVideoEncoder() {
+		s.videoRateTelemetryMu.Lock()
+		s.videoRateTelemetry.Pending = true
+		s.videoRateTelemetry.AppliedKbps = 0
+		s.videoRateTelemetryMu.Unlock()
+		return
+	}
+	if err := s.SetVideoBitrate(d.TargetKbps); err != nil {
+		_ = s.videoRateRetry.Swap(true)
+		s.videoRateTelemetryMu.Lock()
+		s.videoRateTelemetry.LastError = err.Error()
+		s.videoRateTelemetry.Pending = true
+		s.videoRateTelemetryMu.Unlock()
+		now := time.Now().UnixMilli()
+		if last := s.videoRateLogAt.Load(); now-last >= 3000 && s.videoRateLogAt.CompareAndSwap(last, now) {
+			log.Printf("[remote-session-screen] SetBitrate(%d) falhou (%s): %v — encoder será recriado no próximo quadro\n", d.TargetKbps, d.Limiter, err)
+		}
+		return
+	}
+	s.videoRateRetry.Store(false)
+	s.lastVideoBitrateKbps.Store(int64(d.TargetKbps))
+	s.videoRateTelemetryMu.Lock()
+	if s.videoRateTelemetry.TargetKbps == d.TargetKbps {
+		s.videoRateTelemetry.AppliedKbps = d.TargetKbps
+		s.videoRateTelemetry.LastError = ""
+		s.videoRateTelemetry.Pending = false
+	}
+	s.videoRateTelemetryMu.Unlock()
+}
+
+func (s *SessionScreen) hasVideoEncoder() bool {
 	s.videoEncMu.Lock()
-	enc := s.videoEnc
-	s.videoEncMu.Unlock()
-	if enc != nil {
-		_ = enc.SetBitrate(kbps)
+	defer s.videoEncMu.Unlock()
+	return s.videoEnc != nil
+}
+
+// syncVideoRateSettings relê qualidade/FPS efetivos depois de qualquer setter.
+func (s *SessionScreen) syncVideoRateSettings() {
+	if s == nil || s.quality == nil || s.videoRate == nil {
+		return
 	}
+	q := s.quality.Current()
+	s.videoRate.SetQuality(q.EffectiveJpegQuality())
+	s.videoRate.SetFrame(0, 0, q.EffectiveFps(), "")
+	s.syncVideoBitrateFromGate()
+}
+
+// VideoRateTelemetrySnapshot expõe o último alvo calculado e o resultado real.
+func (s *SessionScreen) VideoRateTelemetrySnapshot() VideoRateTelemetry {
+	if s == nil {
+		return VideoRateTelemetry{}
+	}
+	s.videoRateTelemetryMu.RLock()
+	defer s.videoRateTelemetryMu.RUnlock()
+	return s.videoRateTelemetry
 }
 
 // NewSessionScreen cria uma nova sessao de screen capture.
@@ -404,6 +480,7 @@ func NewSessionScreenMonitor(sessionID string, natsStream *NatsStreamHandler, mo
 		encoder:           encoder,
 		natsStream:        natsStream,
 		quality:           &quality,
+		videoRate:         NewVideoRateController(),
 		codecSel:          codecSel,
 		recording:         recording,
 		inputCtrl:         inputCtrl,
@@ -2049,6 +2126,7 @@ func (s *SessionScreen) getEncoder() screen.Encoder {
 // SetQuality atualiza o perfil de qualidade.
 func (s *SessionScreen) SetQuality(profile string) {
 	s.quality.SetProfile(profile)
+	s.syncVideoRateSettings()
 }
 
 // SetCodec configura o codec preferencial (auto/jpeg/webp/h264).
@@ -2089,6 +2167,7 @@ func (s *SessionScreen) SetCursorSeparate(enabled bool) {
 func (s *SessionScreen) SetImageQuality(q int) {
 	if q >= 1 && q <= 100 {
 		s.quality.SetImageQuality(q)
+		s.syncVideoRateSettings()
 	}
 }
 
@@ -2097,24 +2176,28 @@ func (s *SessionScreen) SetImageQuality(q int) {
 func (s *SessionScreen) SetImageQualityAuto(q int) {
 	if q >= 1 && q <= 100 {
 		s.quality.SetImageQualityAuto(q)
+		s.syncVideoRateSettings()
 	}
 }
 
 // ClearImageQuality remove o override de imagem (volta ao perfil).
 func (s *SessionScreen) ClearImageQuality() {
 	s.quality.ClearImageQuality()
+	s.syncVideoRateSettings()
 }
 
 // SetMaxFps define a taxa máxima de quadros por segundo. Sobrescreve o perfil.
 func (s *SessionScreen) SetMaxFps(fps int) {
 	if fps >= 1 && fps <= 60 {
 		s.quality.SetMaxFps(fps)
+		s.syncVideoRateSettings()
 	}
 }
 
 // ClearMaxFps remove o override de FPS (volta ao perfil).
 func (s *SessionScreen) ClearMaxFps() {
 	s.quality.ClearMaxFps()
+	s.syncVideoRateSettings()
 }
 
 // SetManualMode liga/desliga o modo manual (desabilita a adaptação automática).
@@ -2123,24 +2206,33 @@ func (s *SessionScreen) SetManualMode(manual bool) {
 	s.quality.SetManualMode(manual)
 }
 
-// UpdateNetworkMetrics recebe as métricas de rede medidas no VIEWER
-// (netstats via .input) e alimenta a escada adaptativa do modo auto.
-func (s *SessionScreen) UpdateNetworkMetrics(rttMs, recvKbps float64, recvFrames int) {
-	s.quality.UpdateNetworkMetrics(rttMs, recvKbps, recvFrames)
-
-	// Alimenta o teto de banda. É um controle SEPARADO da qualidade: a escada
-	// reduz a compressão, o gate PAUSA a produção quando o link não escoa.
-	if s.bandwidthGate != nil {
-		s.bandwidthGate.Observe(recvKbps, recvFrames)
+// UpdateNetworkMetrics recebe o feedback do VIEWER. Bitrate de conteúdo não
+// é congestão: a escada e o teto Auto usam apenas evidência explícita. O gate
+// continua observando apenas os limites manuais/do servidor.
+func (s *SessionScreen) UpdateNetworkMetrics(fb NetworkFeedback) {
+	s.quality.UpdateNetworkMetrics(fb, time.Now())
+	if s.bandwidthGate != nil && s.bandwidthGate.Mode() != BandwidthAuto {
+		s.bandwidthGate.Observe(fb.RecvKbps, fb.RecvFrames)
 	}
-	s.observeNetworkProfile(recvKbps, recvFrames)
+	s.observeNetworkProfile(fb.RecvKbps, fb.RecvFrames)
 	s.syncVideoBitrateFromGate()
+}
+
+// SetRTCPBitrateEstimate é a única entrada do REMB: um teto de transporte
+// entra no controlador em vez de sobrescrever o bitrate do encoder.
+func (s *SessionScreen) SetRTCPBitrateEstimate(kbps int) {
+	if s == nil || s.videoRate == nil {
+		return
+	}
+	s.videoRate.SetRTCPEstimate(kbps)
+	s.applyVideoRate()
 }
 
 // ResetAutoToProfile volta à qualidade do perfil e re-semeia a escada
 // automática (usado quando o viewer retorna ao modo auto sem override).
 func (s *SessionScreen) ResetAutoToProfile() {
 	s.quality.ResetAutoToProfile()
+	s.syncVideoRateSettings()
 }
 
 // ConfigureBandwidth aplica a política de teto de banda em runtime (comando
@@ -2162,34 +2254,22 @@ func (s *SessionScreen) ConfigureBandwidth(cfg BandwidthGateConfig) {
 	s.syncVideoBitrateFromGate()
 }
 
-// syncVideoBitrateFromGate conecta o teto corrente do BandwidthGate ao encoder
-// de vídeo (85% de folga para cabeçalhos RTP/NATS e histerese de 10%).
+// syncVideoBitrateFromGate recalcula o alvo ÚNICO. Teto zero agora significa
+// “sem limite”, não retorno antecipado: em HD o alvo de qualidade continua
+// valendo. O controlador aplica a folga de transporte e combina com o REMB.
 func (s *SessionScreen) syncVideoBitrateFromGate() {
-	if s == nil {
+	if s == nil || s.videoRate == nil || s.quality == nil {
 		return
 	}
-	snap := s.BandwidthSnapshot()
-	if snap.CeilingKbps <= 0 {
-		return
+	q := s.quality.Current()
+	s.videoRate.SetQuality(q.EffectiveJpegQuality())
+	s.videoRate.SetFrame(0, 0, q.EffectiveFps(), "")
+	hard := 0
+	if s.bandwidthGate != nil {
+		hard = s.bandwidthGate.HardCapKbps()
 	}
-	target := int(snap.CeilingKbps * 0.85)
-	if target < 400 {
-		target = 400
-	} else if target > 20000 {
-		target = 20000
-	}
-	last := int(s.lastVideoBitrateKbps.Load())
-	if last > 0 {
-		diff := target - last
-		if diff < 0 {
-			diff = -diff
-		}
-		if diff*10 < last {
-			return
-		}
-	}
-	s.lastVideoBitrateKbps.Store(int64(target))
-	s.SetVideoBitrate(target)
+	s.videoRate.SetHardCap(hard)
+	s.applyVideoRate()
 }
 
 // observeNetworkProfile detecta links lentos (< 1,5 Mbps) com histerese para
@@ -2316,6 +2396,14 @@ func (s *SessionScreen) publishMetrics(width, height int, framesSent, framesSkip
 		"capturerHW":      s.hwDirtyRects,
 		"tileMode":        s.tileMode.Load(),
 	}
+	// O percentual imageQuality é do encoder de imagem/fallback. O vídeo tem
+	// alvo e valor aplicado próprios; a UI não deve chamar um de outro.
+	videoRate := s.VideoRateTelemetrySnapshot()
+	metrics["videoRate"] = videoRate
+	metrics["videoBitrateTargetKbps"] = videoRate.TargetKbps
+	metrics["videoBitrateAppliedKbps"] = videoRate.AppliedKbps
+	metrics["videoRateLimiter"] = videoRate.Limiter
+	metrics["videoRateError"] = videoRate.LastError
 	if framesSent > 0 {
 		metrics["frameBytesAvg"] = encBytes / framesSent
 	}
@@ -2429,6 +2517,9 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 	if enc == nil || !enc.IsHardware() || s.videoEncW != ew || s.videoEncH != eh || s.videoEncCodec != targetCodec {
 		return nil, false, false
 	}
+	if s.videoRateRetry.Load() {
+		return nil, false, false // o caminho BGRA recria com o alvo novo
+	}
 
 	if s.forceVideoIDR.Swap(false) {
 		enc.ForceKeyframe()
@@ -2488,7 +2579,7 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 	ew, eh := videoenc.AlignEvenDimensions(width, height)
 	s.videoEncMu.Lock()
 	enc := s.videoEnc
-	needInit := enc == nil || s.videoEncW != ew || s.videoEncH != eh || s.videoEncCodec != targetCodec
+	needInit := enc == nil || s.videoEncW != ew || s.videoEncH != eh || s.videoEncCodec != targetCodec || s.videoRateRetry.Load()
 	if needInit {
 		// SuspendVideo pode ter rodado entre o gate do produtor e aqui: não criar
 		// encoder depois de suspenso (o caminho GPU zero-copy voltaria a mandar
@@ -2512,15 +2603,10 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 		if fps <= 0 {
 			fps = 30
 		}
-		bitrateKbps := 4000
-		if snap := s.BandwidthSnapshot(); snap.CeilingKbps > 0 {
-			bitrateKbps = int(snap.CeilingKbps)
-			if bitrateKbps < 500 {
-				bitrateKbps = 500
-			} else if bitrateKbps > 20000 {
-				bitrateKbps = 20000
-			}
-		}
+		// A qualidade efetiva (inclusive a escada Auto) e os limites de transporte
+		// entram pelo MESMO controlador; o teto bruto do gate não é bitrate.
+		decision := s.videoRate.SetFrame(ew, eh, fps, string(targetCodec))
+		bitrateKbps := decision.TargetKbps
 		created, err := videoenc.NewEncoder(videoenc.Config{
 			Codec:          targetCodec,
 			Width:          ew,
@@ -2549,6 +2635,14 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 		s.videoEncH = eh
 		s.videoEncCodec = targetCodec
 		s.videoEncStart = time.Now()
+		s.videoRateRetry.Store(false)
+		s.lastVideoBitrateKbps.Store(int64(bitrateKbps))
+		s.videoRateTelemetryMu.Lock()
+		s.videoRateTelemetry.VideoRateDecision = decision
+		s.videoRateTelemetry.AppliedKbps = bitrateKbps
+		s.videoRateTelemetry.LastError = ""
+		s.videoRateTelemetry.Pending = false
+		s.videoRateTelemetryMu.Unlock()
 		enc.ForceKeyframe()
 
 		s.activeVideoCodec.Store(string(enc.Codec()))

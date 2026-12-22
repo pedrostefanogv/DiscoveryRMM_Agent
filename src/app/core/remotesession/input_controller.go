@@ -133,7 +133,7 @@ type InputController struct {
 	// netstatsHandler recebe as métricas de rede medidas no VIEWER (type
 	// "netstats" via .input, a cada 2s) — alimenta a escada adaptativa do
 	// QualityManager. Opcional: nil = métricas ignoradas.
-	netstatsHandler func(rttMs, recvKbps float64, recvFrames int)
+	netstatsHandler func(NetworkFeedback)
 
 	// specialKeyHandler recebe o resultado das combinações de teclas especiais
 	// (type "keycombo"): combo, método usado ("sequence"/"sas"/"lock") e erro.
@@ -164,7 +164,7 @@ func (c *InputController) logInputFailure(op string, err error) {
 }
 
 // SetNetstatsHandler registra o receptor das métricas de rede do viewer.
-func (c *InputController) SetNetstatsHandler(fn func(rttMs, recvKbps float64, recvFrames int)) {
+func (c *InputController) SetNetstatsHandler(fn func(NetworkFeedback)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.netstatsHandler = fn
@@ -743,10 +743,19 @@ func (c *InputController) handleLegacyInput(data []byte) {
 
 	// Métricas de rede do viewer → escada adaptativa de qualidade (modo auto).
 	if typ == "netstats" && c.netstatsHandler != nil {
-		rttMs, _ := toFloat64(raw["rttMs"])
-		recvKbps, _ := toFloat64(raw["recvKbps"])
-		recvFrames, _ := toFloat64(raw["recvFrames"])
-		c.netstatsHandler(rttMs, recvKbps, int(recvFrames))
+		var fb NetworkFeedback
+		fb.RTTMs, _ = toFloat64(raw["rttMs"])
+		fb.RecvKbps, _ = toFloat64(raw["recvKbps"])
+		rf, _ := toFloat64(raw["recvFrames"])
+		fb.RecvFrames = int(rf)
+		fb.LossPct, _ = toFloat64(raw["lossPct"])
+		fb.JitterMs, _ = toFloat64(raw["jitterMs"])
+		fb.FrameAgeMs, _ = toFloat64(raw["frameAgeMs"])
+		fv, _ := toFloat64(raw["feedbackVersion"])
+		fb.FeedbackVersion = int(fv)
+		sv, _ := toFloat64(raw["samples"])
+		fb.Samples = int(sv)
+		c.netstatsHandler(fb)
 		return
 	}
 

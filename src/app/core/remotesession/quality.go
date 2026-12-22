@@ -62,9 +62,8 @@ type QualityManager struct {
 	// Escada adaptativa do modo AUTO (fix 17/09): qualidade de imagem em
 	// múltiplos de 10 dentro de [10, 90] — "variando de 10 em 10". A escada
 	// ajusta APENAS a compressão (overrideImageQ); FPS/codec continuam do
-	// perfil. Alimentada pelas métricas de rede que o VIEWER reporta a cada 2s
-	// (netstats via .input: rttMs, recvKbps, recvFrames). Sem netstats (viewer
-	// antigo/sem feedback), NÃO adapta às cegas — mantém o perfil.
+	// perfil. Alimentada pelas evidências de congestão da versão 2 do netstats
+	// (perda, jitter, fila e RTT). Sem essas evidências, NÃO adapta às cegas.
 	autoImageQ int
 	goodStreak int
 
@@ -75,6 +74,10 @@ type QualityManager struct {
 	rttMs          float64
 	recvKbps       float64
 	recvFrames     int
+	lossPct        float64
+	jitterMs       float64
+	frameAgeMs     float64
+	feedbackVer    int
 	netstatsSeen   bool
 	lastNetstatsAt time.Time
 
@@ -130,10 +133,13 @@ func NewQualityManager(cfg QualityConfig) QualityManager {
 // MÁQUINA: uso de CPU no momento + memória disponível + nº de núcleos.
 // Chamado no start da sessão (fix card 75%: antes a sessão nascia em modo
 // manual com o override do perfil, ex. unlimited=75, e a escada 10-90 de 10
-// em 10 nunca rodava). Retorna 0 quando não consegue medir nada.
+// em 10 nunca rodava). O piso da semente é 30%; 10/20% exigem congestão.
 func SeedAutoImageQuality() int {
-	return SeedAutoImageQualityFrom(runtime.NumCPU(), platform.SampleCPUPercent(), platform.SampleMemoryPercent())
+	return SeedAutoImageQualityFrom(runtime.NumCPU(), sampleCPUPercent(), platform.SampleMemoryPercent())
 }
+
+// Seam de teste: a política não deve depender da carga acidental do host de CI.
+var sampleCPUPercent = platform.SampleCPUPercent
 
 // SeedAutoImageQualityFrom é a versão testável do cálculo da semente.
 // cores: nº de núcleos (proxy do poder de processamento) · cpu: uso atual
@@ -169,6 +175,11 @@ func SeedAutoImageQualityFrom(cores int, cpu, mem float64) int {
 		case mem <= 40:
 			score += 10
 		}
+	}
+	// 10/20% são reservados para congestão comprovada (ou escolha manual).
+	// Uma máquina ocupada não deve já nascer no mínimo da escada.
+	if score < 30 {
+		score = 30
 	}
 	return clampQualityLadder(score)
 }
@@ -216,20 +227,19 @@ const (
 )
 
 // ── Parâmetros da escada adaptativa (modo auto) ──
-// A fonte de verdade é o VIEWER (netstats via .input a cada 2s): recvKbps é o
-// bitrate EFETIVAMENTE recebido (fim-a-fim) e recvFrames detecta tela ociosa.
-// RTT absoluto NÃO é usado para subir/descer (relógios de máquinas diferentes
-// têm skew — Date.now()-frame.ts não é latência real); só um teto extremo
-// (>3s) derruba a qualidade, imune a skew razoável.
+// Somente evidência de congestão (versão 2 do netstats) move a escada.
+// Bitrate recebido baixo é consequência de conteúdo leve e não prova nada.
 const (
-	// Abaixo disso com frames chegando → link não sustenta → desce 10.
-	adaptiveMinRecvKbps = 800
-	// Sustentado por >=2 janelas de 2s → sobe 10 (recuperação gradual).
-	adaptiveGoodRecvKbps = 4000
-	// RTT extremo (skew-imune) → desce.
-	adaptiveRttDownMs = 3000
-	// Janela sem netstats → consideramos o feedback stale (não adapta).
-	netstatsStaleAfter = 8 * time.Second
+	adaptiveLossDownPct    = 3.0
+	adaptiveJitterDownMs   = 40.0
+	adaptiveFrameAgeDownMs = 250.0
+	adaptiveRTTDownMs      = 250.0
+	adaptiveLossGoodPct    = 1.0
+	adaptiveJitterGoodMs   = 20.0
+	adaptiveFrameAgeGoodMs = 120.0
+	adaptiveRTTGoodMs      = 180.0
+	adaptiveGoodWindows    = 3
+	netstatsStaleAfter     = 8 * time.Second
 )
 
 // clampQualityLadder aproxima q para a grade da escada (múltiplos de 10) e
@@ -362,13 +372,6 @@ func (qm *QualityManager) RecordFrame(bytes int, ts time.Time) {
 	}
 	qm.sentQuality = qm.current.EffectiveJpegQuality()
 
-	// Adapta a cada 2 segundos
-	if ts.Sub(qm.lastAdaptTime) >= 2*time.Second {
-		qm.adapt()
-		qm.frameCount = 0
-		qm.bytesLastSec = 0
-		qm.lastAdaptTime = ts
-	}
 }
 
 // ConsumeRecoveryFrame informa se um frame de RECUPERAÇÃO deve ser enviado
@@ -404,56 +407,48 @@ func (qm *QualityManager) ConsumeRecoveryFrame() bool {
 	return true
 }
 
-// UpdateNetworkMetrics recebe as métricas de rede medidas no VIEWER
-// (mensagem netstats via .input a cada 2s): rttMs = latência heurística
-// (Date.now()-frame.ts — contém skew de relógio entre máquinas; usar apenas
-// para extremos), recvKbps = bitrate recebido fim-a-fim, recvFrames = quadros
-// recebidos na janela (0 = tela ociosa — NÃO é congestionamento).
-func (qm *QualityManager) UpdateNetworkMetrics(rttMs, recvKbps float64, recvFrames int) {
+// UpdateNetworkMetrics recebe o feedback do VIEWER (netstats a cada 2s). O
+// bitrate recebido fica para telemetria, mas só perda, jitter, fila/RTT da
+// versão 2 movem a qualidade. A adaptação é feita aqui, na janela de rede, e
+// não depende de um frame nosso ser enviado no instante do feedback.
+func (qm *QualityManager) UpdateNetworkMetrics(fb NetworkFeedback, now time.Time) {
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
-	qm.rttMs = rttMs
-	qm.recvKbps = recvKbps
-	qm.recvFrames = recvFrames
+	qm.rttMs = fb.RTTMs
+	qm.recvKbps = fb.RecvKbps
+	qm.recvFrames = fb.RecvFrames
+	qm.lossPct = fb.LossPct
+	qm.jitterMs = fb.JitterMs
+	qm.frameAgeMs = fb.FrameAgeMs
+	qm.feedbackVer = fb.FeedbackVersion
 	qm.netstatsSeen = true
-	qm.lastNetstatsAt = time.Now()
+	qm.lastNetstatsAt = now
+	if now.Sub(qm.lastAdaptTime) >= 2*time.Second {
+		qm.adaptLocked(fb)
+		qm.frameCount = 0
+		qm.bytesLastSec = 0
+		qm.lastAdaptTime = now
+	}
 }
 
 // adapt roda a cada 2s (RecordFrame) e move a escada de qualidade do modo
 // AUTO em passos de 10: degrada rápido (1 janela ruim = -10) e recupera
-// devagar (2 janelas boas consecutivas = +10), evitando oscilação.
-func (qm *QualityManager) adapt() {
-	// NUNCA adapta automaticamente quando o usuário está em modo manual.
-	if qm.manualMode {
+// devagar (3 janelas boas consecutivas = +10), evitando oscilação.
+func (qm *QualityManager) adaptLocked(fb NetworkFeedback) {
+	if qm.manualMode || !qm.netstatsSeen || time.Since(qm.lastNetstatsAt) > netstatsStaleAfter {
 		return
 	}
-
-	// Sem feedback do viewer (nunca chegou netstats ou está stale): NÃO adapta
-	// às cegas — mantém a qualidade do perfil. O antigo "adapt por banda
-	// medida no agent" trocava o perfil inteiro (FPS junto) em degraus grosseiros
-	// (75/60/40/25) e nunca subia de volta.
-	now := time.Now()
-	if !qm.netstatsSeen || now.Sub(qm.lastNetstatsAt) > netstatsStaleAfter {
-		return
+	if qm.recvFrames <= 0 || !fb.HasCongestionEvidence() {
+		return // tela ociosa ou viewer antigo: manter, nunca adivinhar
 	}
-
-	// Tela ociosa (nenhum frame chegou ao viewer): não é congestionamento —
-	// bitrate baixo com tela estática é esperado. Mantém.
-	if qm.recvFrames <= 0 {
-		return
-	}
-
-	// ── Dimensão máquina (carga local): CPU alta no momento força degrau
-	// extra para baixo — a sessão não deve engasgar o host. Medição nativa
-	// (GetSystemTimes, janela de 2s); falha (-1) é ignorada.
 	hostHeavy := false
-	if cpu := platform.SampleCPUPercent(); cpu >= 85 {
+	if cpu := sampleCPUPercent(); cpu >= 85 {
 		hostHeavy = true
 	}
-
-	down := qm.recvKbps < adaptiveMinRecvKbps || qm.rttMs > adaptiveRttDownMs || hostHeavy
-	good := qm.recvKbps > adaptiveGoodRecvKbps && !hostHeavy
-
+	down := fb.LossPct >= adaptiveLossDownPct || fb.JitterMs >= adaptiveJitterDownMs ||
+		fb.FrameAgeMs >= adaptiveFrameAgeDownMs || fb.RTTMs >= adaptiveRTTDownMs || hostHeavy
+	good := !hostHeavy && fb.LossPct < adaptiveLossGoodPct && fb.JitterMs < adaptiveJitterGoodMs &&
+		fb.FrameAgeMs < adaptiveFrameAgeGoodMs && fb.RTTMs < adaptiveRTTGoodMs
 	switch {
 	case down:
 		if qm.autoImageQ > imageQualityMin {
@@ -462,13 +457,12 @@ func (qm *QualityManager) adapt() {
 		qm.goodStreak = 0
 	case good:
 		qm.goodStreak++
-		if qm.goodStreak >= 2 && qm.autoImageQ < imageQualityMax {
+		if qm.goodStreak >= adaptiveGoodWindows && qm.autoImageQ < imageQualityMax {
 			qm.autoImageQ += 10
 			qm.goodStreak = 0
 		}
 	default:
 		qm.goodStreak = 0
 	}
-
 	qm.current.overrideImageQ = qm.autoImageQ
 }

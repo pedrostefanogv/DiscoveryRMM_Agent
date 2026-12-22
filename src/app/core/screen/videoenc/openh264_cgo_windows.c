@@ -208,7 +208,12 @@ static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps
 
     DiscSEncParamBase param;
     memset(&param, 0, sizeof(param));
-    param.iUsageType = DISC_OH264_SCREEN_CONTENT_REAL_TIME;
+    // Câmera (0), não SCREEN_CONTENT_REAL_TIME (1). No OpenH264 2.4.1 o modo
+    // de tela emite IDR em TODO quadro mesmo com ENCODER_OPTION_IDR_INTERVAL
+    // configurado (sonda 2026-12-22: 36/36 e 48/48 keyframes). Isso torna
+    // iTargetBitrate/SetBitrate quase inócuo. O modo câmera gera P-frames
+    // (~2s de GOP) e respondeu 2,46x entre 622 e 9331 kbps na mesma sonda.
+    param.iUsageType = DISC_OH264_CAMERA_VIDEO_REAL_TIME;
     param.iPicWidth = w;
     param.iPicHeight = h;
     param.iTargetBitrate = bitrate_kbps * 1000;

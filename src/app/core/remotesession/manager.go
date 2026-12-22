@@ -1415,8 +1415,8 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 	log.Printf("[remote-session-screen] cursor-separate=%v para sessao %s\n", cursorSeparate, session.ID)
 
 	// Subscreve input do viewer (mouse/teclado + netstats + frame_ack p/ adaptação)
-	screenSession.inputCtrl.SetNetstatsHandler(func(rttMs, recvKbps float64, recvFrames int) {
-		screenSession.UpdateNetworkMetrics(rttMs, recvKbps, recvFrames)
+	screenSession.inputCtrl.SetNetstatsHandler(func(fb NetworkFeedback) {
+		screenSession.UpdateNetworkMetrics(fb)
 	})
 	screenSession.inputCtrl.SetFrameAckHandler(func(seq uint32) {
 		screenSession.ObserveFrameAck(seq)
@@ -1492,7 +1492,7 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 					screenSession.ResetVideoProof()
 				}
 				lastCallbacksStack = stack
-				stack.SetVideoCallbacks(func() { screenSession.RequestKeyFrameFromRTCP() }, screenSession.SetVideoBitrate)
+				stack.SetVideoCallbacks(func() { screenSession.RequestKeyFrameFromRTCP() }, screenSession.SetRTCPBitrateEstimate)
 				// RTCP Receiver Report do browser = prova de que ele está RECEBENDO
 				// o vídeo. É o que mantém o caminho RTP vivo no watchdog de egresso.
 				stack.SetOnVideoRR(func() { screenSession.NoteVideoReceived("rtcp-rr") })

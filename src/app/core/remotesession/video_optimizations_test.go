@@ -3,6 +3,7 @@
 package remotesession
 
 import (
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,31 +32,62 @@ func (f *fakeBitrateVideoEnc) SetBitrate(kbps int) error {
 func (f *fakeBitrateVideoEnc) ForceKeyframe() {}
 func (f *fakeBitrateVideoEnc) Close() error   { return nil }
 
-func TestSyncVideoBitrateFromGate_HeadroomClampAndHysteresis(t *testing.T) {
+type rejectingBitrateEnc struct{ fakeBitrateVideoEnc }
+
+func (f *rejectingBitrateEnc) SetBitrate(int) error {
+	return errors.New("MFT recusou ajuste dinâmico")
+}
+
+func TestSyncVideoBitrateFromGate_QualityAndCapsShareOneTarget(t *testing.T) {
 	enc := &fakeBitrateVideoEnc{hw: true}
-	q := NewQualityManager(QualityConfig{})
+	q := NewQualityManager(QualityConfig{JpegQuality: 50, Fps: 30})
+	q.SetManualMode(true)
 	s := &SessionScreen{
 		quality:       &q,
+		videoRate:     NewVideoRateController(),
 		bandwidthGate: NewBandwidthGate(defaultBandwidthGateConfig()),
 		videoEnc:      enc,
 	}
+	s.videoRate.SetFrame(1920, 1080, 30, "h264")
+	s.syncVideoBitrateFromGate()
+	if len(enc.bitrates) == 0 || enc.bitrates[len(enc.bitrates)-1] != 4977 {
+		t.Fatalf("50%% 1080p30 deveria aplicar 4977 kbps, obteve %v", enc.bitrates)
+	}
 
-	// Teto manual 10000 kbps -> alvo 8500 kbps (85%)
+	s.SetImageQuality(90)
+	if got := enc.bitrates[len(enc.bitrates)-1]; got != 9331 {
+		t.Fatalf("90%% deveria aplicar 9331 kbps, obteve %d", got)
+	}
+
+	// Teto manual menor que a qualidade limita, mas não redefine a qualidade.
 	s.ConfigureBandwidth(BandwidthGateConfig{Mode: BandwidthManual, CeilingKbps: 10000})
-	if len(enc.bitrates) != 1 || enc.bitrates[0] != 8500 {
-		t.Fatalf("esperado [8500], obteve %v", enc.bitrates)
+	if got := enc.bitrates[len(enc.bitrates)-1]; got != 8500 {
+		t.Fatalf("teto 10000 -> 8500, obteve %d", got)
 	}
-
-	// Mudança < 10% (9500 * 0.85 = 8075, diff=425 < 850) -> não reconfigura
 	s.ConfigureBandwidth(BandwidthGateConfig{Mode: BandwidthManual, CeilingKbps: 9500})
-	if len(enc.bitrates) != 1 {
-		t.Fatalf("histerese de 10%% deveria evitar ajuste; bitrates=%v", enc.bitrates)
+	if got := enc.bitrates[len(enc.bitrates)-1]; got != 8075 {
+		t.Fatalf("sem histerese de valor, teto 9500 -> 8075, obteve %d", got)
+	}
+	s.ConfigureBandwidth(BandwidthGateConfig{Mode: BandwidthManual, CeilingKbps: 200})
+	if got := enc.bitrates[len(enc.bitrates)-1]; got != videoBitrateMinKbps {
+		t.Fatalf("piso de 300 kbps, obteve %d", got)
 	}
 
-	// Teto muito baixo (200 * 0.85 = 170) -> clampado em 400 kbps
-	s.ConfigureBandwidth(BandwidthGateConfig{Mode: BandwidthManual, CeilingKbps: 200})
-	if len(enc.bitrates) != 2 || enc.bitrates[1] != 400 {
-		t.Fatalf("esperado clamp em 400, obteve %v", enc.bitrates)
+	// HD: teto zero. O alvo de qualidade precisa CONTINUAR sendo aplicado.
+	s.SetImageQuality(90)
+	s.ConfigureBandwidth(BandwidthGateConfig{Mode: BandwidthHD})
+	if got := enc.bitrates[len(enc.bitrates)-1]; got != 9331 {
+		t.Fatalf("HD não pode ficar no bitrate anterior; obteve %d", got)
+	}
+
+	// REMB baixa o efetivo; retirá-lo restaura o desejado, sem perder o HD.
+	s.SetRTCPBitrateEstimate(2000)
+	if got := enc.bitrates[len(enc.bitrates)-1]; got != 1800 {
+		t.Fatalf("REMB 2000 -> 1800, obteve %d", got)
+	}
+	s.SetRTCPBitrateEstimate(0)
+	if got := enc.bitrates[len(enc.bitrates)-1]; got != 9331 {
+		t.Fatalf("sem REMB volta a 9331, obteve %d", got)
 	}
 }
 
@@ -119,5 +151,21 @@ func TestSelectTargetVideoCodec_ModesAndRTP(t *testing.T) {
 	s.viewerWebCodecs = atomic.Bool{}
 	if got := s.selectTargetVideoCodec(""); got != "" {
 		t.Fatalf("sem decoders esperava vazio, obteve %q", got)
+	}
+}
+
+func TestApplyVideoRate_BackendFailureIsVisibleAndRequestsReinit(t *testing.T) {
+	enc := &rejectingBitrateEnc{}
+	q := NewQualityManager(QualityConfig{JpegQuality: 50, Fps: 30})
+	q.SetManualMode(true)
+	s := &SessionScreen{quality: &q, videoRate: NewVideoRateController(), videoEnc: enc}
+	s.videoRate.SetFrame(1920, 1080, 30, "h264")
+	s.syncVideoBitrateFromGate()
+	tel := s.VideoRateTelemetrySnapshot()
+	if tel.AppliedKbps != 0 || tel.LastError == "" || !tel.Pending {
+		t.Fatalf("falha de SetBitrate deve ser visível e pendente: %+v", tel)
+	}
+	if !s.videoRateRetry.Load() {
+		t.Fatal("próximo quadro deve recriar o encoder com o alvo novo")
 	}
 }

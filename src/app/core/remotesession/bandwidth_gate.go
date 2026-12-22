@@ -528,6 +528,19 @@ func (g *BandwidthGate) CeilingKbps() float64 {
 	return g.cfg.CeilingKbps
 }
 
+// HardCapKbps é o limite que o controlador de taxa pode usar. No Auto, o teto
+// corrente (semente/etapas por recvKbps) NÃO é um limite de transporte: só o
+// ServerMaxKbps é duro. O Auto é controlado pelo alvo de bitrate e pelo
+// feedback de congestão, não pelo consumo de conteúdo.
+func (g *BandwidthGate) HardCapKbps() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cfg.Mode == BandwidthAuto {
+		return int(applyServerCap(0, g.cfg))
+	}
+	return int(g.cfg.CeilingKbps)
+}
+
 // adjustAuto move o teto automático uma vez, com base no bitrate recebido.
 // Deve ser chamado com g.mu travado.
 //
