@@ -6,10 +6,10 @@ func TestVideoQualityBitrate_H264CurveIsSubstantialAndClamped(t *testing.T) {
 	if got := videoQualityBitrateKbps(10, 1920, 1080, 30, "h264"); got != 622 {
 		t.Fatalf("10%% 1080p30 = %d, esperado 622", got)
 	}
-	if got := videoQualityBitrateKbps(90, 1920, 1080, 30, "h264"); got != 9331 {
-		t.Fatalf("90%% 1080p30 = %d, esperado 9331", got)
+	if got := videoQualityBitrateKbps(90, 1920, 1080, 30, "h264"); got != 4977 {
+		t.Fatalf("90%% 1080p30 = %d, esperado 4977", got)
 	}
-	if got := videoQualityBitrateKbps(90, 1920, 1080, 30, "av1"); got != 6998 {
+	if got := videoQualityBitrateKbps(90, 1920, 1080, 30, "av1"); got != 3732 {
 		t.Fatalf("AV1 deveria usar 75%% do orçamento, obteve %d", got)
 	}
 	if got := videoQualityBitrateKbps(10, 320, 180, 2, "h264"); got != videoBitrateMinKbps {
@@ -36,21 +36,21 @@ func TestVideoRateController_QualityWinsAndCapsOnlyReduce(t *testing.T) {
 		t.Fatalf("10%%: %+v", d)
 	}
 	d = c.SetQuality(90)
-	if d.TargetKbps != 9331 || d.Limiter != "quality" {
+	if d.TargetKbps != 4977 || d.Limiter != "quality" {
 		t.Fatalf("90%%: %+v", d)
 	}
 
 	// Teto zero = sem limite. Deve continuar valendo o desejado, não retornar.
 	d = c.SetHardCap(0)
-	if d.TargetKbps != 9331 {
+	if d.TargetKbps != 4977 {
 		t.Fatalf("HD sem teto deveria manter o alvo de 90%%: %+v", d)
 	}
-	d = c.SetHardCap(10000)
-	if d.TargetKbps != 8500 || d.Limiter != "bandwidth" {
+	d = c.SetHardCap(5000)
+	if d.TargetKbps != 4250 || d.Limiter != "bandwidth" {
 		t.Fatalf("85%% do teto: %+v", d)
 	}
-	d = c.SetRTCPEstimate(5000)
-	if d.TargetKbps != 4500 || d.Limiter != "remb" {
+	d = c.SetRTCPEstimate(4000)
+	if d.TargetKbps != 3600 || d.Limiter != "remb" {
 		t.Fatalf("90%% do REMB: %+v", d)
 	}
 
@@ -68,15 +68,15 @@ func TestVideoRateController_QualityWinsAndCapsOnlyReduce(t *testing.T) {
 		t.Fatalf("segunda confirmação não deve subir: %+v", d)
 	}
 	d = c.SetRTCPEstimate(7000)
-	if d.TargetKbps != 6300 {
-		t.Fatalf("terceira confirmação deveria subir para 6300: %+v", d)
+	if d.TargetKbps != 4250 || d.Limiter != "bandwidth" {
+		t.Fatalf("o REMB subiu, mas o teto manual de 4250 ainda deve mandar: %+v", d)
 	}
 	d = c.SetRTCPEstimate(0)
-	if d.TargetKbps != 8500 {
+	if d.TargetKbps != 4250 {
 		t.Fatalf("sem REMB o teto manual volta a mandar: %+v", d)
 	}
 	d = c.SetHardCap(0)
-	if d.TargetKbps != 9331 {
+	if d.TargetKbps != 4977 {
 		t.Fatalf("sem cap algum volta ao desejado: %+v", d)
 	}
 }
@@ -84,16 +84,16 @@ func TestVideoRateController_QualityWinsAndCapsOnlyReduce(t *testing.T) {
 func TestVideoRateController_FrameChangeRecalculates(t *testing.T) {
 	c := NewVideoRateController()
 	c.SetQuality(90)
-	if got := c.SetFrame(1280, 720, 30, "h264").TargetKbps; got != 4147 {
+	if got := c.SetFrame(1280, 720, 30, "h264").TargetKbps; got != 2212 {
 		t.Fatalf("720p=%d", got)
 	}
-	if got := c.SetFrame(0, 0, 15, "").TargetKbps; got != 2074 {
+	if got := c.SetFrame(0, 0, 15, "").TargetKbps; got != 1106 {
 		t.Fatalf("metade do FPS=%d", got)
 	}
-	if got := c.SetFrame(0, 0, 15, "av1").TargetKbps; got != 1555 {
+	if got := c.SetFrame(0, 0, 15, "av1").TargetKbps; got != 829 {
 		t.Fatalf("AV1=%d", got)
 	}
-	if got := c.SetFrame(0, 0, 0, "h264").TargetKbps; got != 4147 {
+	if got := c.SetFrame(0, 0, 0, "h264").TargetKbps; got != 2212 {
 		t.Fatalf("FPS ilimitado deve usar nominal de 30, não o FPS anterior: %d", got)
 	}
 }

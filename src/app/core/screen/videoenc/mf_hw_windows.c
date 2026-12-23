@@ -116,6 +116,7 @@ struct MFHWEncoder {
     int last_sample_start_code_len;
     int last_sample_inband_sps_pps;
     char last_sample_msg[160];
+    HRESULT last_input_drain_hr;
 };
 
 static inline UINT64 pack_u32_pair(UINT32 hi, UINT32 lo) {
@@ -271,6 +272,32 @@ void mf_hw_probe(MFHWCapabilities* out_caps) {
         }
         for (UINT32 i = 0; i < count; i++) IMFActivate_Release(acts[i]);
         CoTaskMemFree(acts);
+    }
+
+    // A enumeração chegava a anunciar AV1 da AMD que devolvia MF_E_NOTACCEPTING
+    // no PRIMEIRO ProcessInput (c00d36b5) e deixava a sessão sem vídeo. Só
+    // anunciamos AV1 após um encode real de um quadro; se falhar, o seletor
+    // continua em H.264. O custo é pago uma vez (resultado fica em cache).
+    if (out_caps->has_av1_hw) {
+        const int sw = 640, sh = 360;
+        char smoke_name[64] = {0}, smoke_err[160] = {0};
+        MFHWEncoder* smoke = mf_hw_create(2, sw, sh, 30, 1000, 0, smoke_name, sizeof(smoke_name), smoke_err, sizeof(smoke_err));
+        int ok = 0;
+        if (smoke) {
+            uint8_t* frame = (uint8_t*)calloc((size_t)sw * (size_t)sh * 4, 1);
+            if (frame) {
+                uint8_t* out = NULL;
+                int out_len = 0, out_key = 0;
+                int rc = mf_hw_encode_bgra(smoke, frame, sw * 4, 0, 1, &out, &out_len, &out_key);
+                ok = (rc == 0 && out != NULL && out_len > 0);
+                free(frame);
+            }
+            mf_hw_destroy(smoke);
+        }
+        if (!ok) {
+            fprintf(stderr, "[mf-hw] AV1 enumerado mas falhou no smoke encode; AV1HW desativado (%s)\n", smoke_err[0] ? smoke_err : "sem sample");
+            out_caps->has_av1_hw = 0;
+        }
     }
 
     if (hr_com == S_OK || hr_com == S_FALSE) CoUninitialize();
@@ -708,7 +735,7 @@ static MediaEventType wait_transform_event(MFHWEncoder* enc, int max_ms) {
 
 // Drena um sample de saída pendente quando um MFT assíncrono retorna
 // MF_E_NOTACCEPTING por estar com a fila de saída cheia.
-static void drain_discard_one_output(MFHWEncoder* enc) {
+static HRESULT drain_discard_one_output(MFHWEncoder* enc) {
     MFT_OUTPUT_STREAM_INFO osi;
     memset(&osi, 0, sizeof(osi));
     IMFTransform_GetOutputStreamInfo(enc->mft, 0, &osi);
@@ -720,10 +747,10 @@ static void drain_discard_one_output(MFHWEncoder* enc) {
         IMFSample* out_sample = NULL;
         IMFMediaBuffer* out_mbuf = NULL;
         UINT32 sz = osi.cbSize > 0 ? osi.cbSize : (UINT32)(enc->width * enc->height);
-        if (FAILED(MFCreateMemoryBuffer(sz, &out_mbuf))) return;
+        if (FAILED(MFCreateMemoryBuffer(sz, &out_mbuf))) return E_OUTOFMEMORY;
         if (FAILED(MFCreateSample(&out_sample))) {
             IMFMediaBuffer_Release(out_mbuf);
-            return;
+            return E_OUTOFMEMORY;
         }
         IMFSample_AddBuffer(out_sample, out_mbuf);
         IMFMediaBuffer_Release(out_mbuf);
@@ -732,6 +759,15 @@ static void drain_discard_one_output(MFHWEncoder* enc) {
 
     DWORD status = 0;
     HRESULT hr = IMFTransform_ProcessOutput(enc->mft, 0, 1, &odb, &status);
+    // O AV1 da AMD também devolve E_UNEXPECTED quando ProcessOutput é chamado
+    // imediatamente depois do ProcessInput/NeedMoreInput. Espera curta antes de
+    // concluir que não há saída drenável (o laço de retry de ProcessInput
+    // precisa desta saída para aceitar o próximo quadro).
+    for (int retry = 0; retry < 20 && hr == E_UNEXPECTED; retry++) {
+        Sleep(1);
+        status = 0;
+        hr = IMFTransform_ProcessOutput(enc->mft, 0, 1, &odb, &status);
+    }
     if (odb.pEvents) IMFCollection_Release(odb.pEvents);
     if (odb.pSample) IMFSample_Release(odb.pSample);
     if (hr == DISC_MF_E_TRANSFORM_STREAM_CHANGE) {
@@ -753,6 +789,7 @@ static void drain_discard_one_output(MFHWEncoder* enc) {
     if (enc->pending_outputs > 0) {
         enc->pending_outputs--;
     }
+    return hr;
 }
 
 static int encode_nv12_surface(
@@ -833,30 +870,49 @@ static int encode_nv12_surface(
     }
 
     hr = IMFTransform_ProcessInput(enc->mft, 0, sample, 0);
-    if (hr == DISC_MF_E_NOTACCEPTING && enc->is_async && enc->event_gen) {
-        // Intel QSV/async: se a entrada anterior ainda não foi consumida ou há
-        // saída pendente bloqueando o pipeline, drena ProcessOutput / espera
-        // NeedInput e tenta novamente.
-        for (int attempt = 0; attempt < 20 && hr == DISC_MF_E_NOTACCEPTING; attempt++) {
-            if (enc->pending_outputs > 0) {
-                drain_discard_one_output(enc);
-                hr = IMFTransform_ProcessInput(enc->mft, 0, sample, 0);
-                continue;
+    if (hr == DISC_MF_E_NOTACCEPTING) {
+        // Intel QSV/AMD AV1: a entrada anterior pode ainda ocupar a fila.
+        // No MFT assíncrono esperamos NeedInput/HaveOutput. O AV1 da AMD se
+        // declara SÍNCRONO (async=0), mas devolve NOTACCEPTING no 2º quadro
+        // porque há saída pendente; sem drenar, todo encode caía em -2.
+        if (enc->is_async && enc->event_gen) {
+            for (int attempt = 0; attempt < 20 && hr == DISC_MF_E_NOTACCEPTING; attempt++) {
+                if (enc->pending_outputs > 0) {
+                    drain_discard_one_output(enc);
+                    hr = IMFTransform_ProcessInput(enc->mft, 0, sample, 0);
+                    continue;
+                }
+                MediaEventType met = wait_transform_event(enc, 50);
+                if (met == DISC_METransformNeedInput) {
+                    hr = IMFTransform_ProcessInput(enc->mft, 0, sample, 0);
+                } else if (met == DISC_METransformHaveOutput) {
+                    enc->pending_outputs++;
+                    drain_discard_one_output(enc);
+                    hr = IMFTransform_ProcessInput(enc->mft, 0, sample, 0);
+                } else if (met == 0) {
+                    break;
+                }
             }
-            MediaEventType met = wait_transform_event(enc, 50);
-            if (met == DISC_METransformNeedInput) {
+        } else {
+            HRESULT drain_hr = S_OK;
+            for (int attempt = 0; attempt < 4 && hr == DISC_MF_E_NOTACCEPTING; attempt++) {
+                drain_hr = drain_discard_one_output(enc);
                 hr = IMFTransform_ProcessInput(enc->mft, 0, sample, 0);
-            } else if (met == DISC_METransformHaveOutput) {
-                enc->pending_outputs++;
-                drain_discard_one_output(enc);
-                hr = IMFTransform_ProcessInput(enc->mft, 0, sample, 0);
-            } else if (met == 0) {
-                break;
+            }
+            if (hr == DISC_MF_E_NOTACCEPTING) {
+                enc->last_input_drain_hr = drain_hr;
             }
         }
     }
     IMFSample_Release(sample);
-    if (FAILED(hr)) return -2;
+    if (FAILED(hr)) {
+        enc->last_sample_valid = 1;
+        snprintf(enc->last_sample_msg, sizeof(enc->last_sample_msg),
+            "ProcessInput falhou codec=%s hr=0x%08lx async=%d event=%d d3d=%d drain=0x%08lx",
+            enc->codec_id == 2 ? "av1" : "h264", (unsigned long)hr,
+            enc->is_async, enc->event_gen != NULL, enc->use_d3d_manager, (unsigned long)enc->last_input_drain_hr);
+        return -2;
+    }
     enc->need_input_ready = 0;
 
     if (enc->is_async && enc->event_gen) {

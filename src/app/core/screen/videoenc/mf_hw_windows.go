@@ -248,8 +248,8 @@ func (e *mfHWEncoder) EncodeBGRA(bgra []byte, stride int, pts time.Duration) (*E
 			&outLen,
 			&outKey,
 		)
+		C.mf_hw_last_sample_info(e.handle, &diag)
 		if rc == 0 {
-			C.mf_hw_last_sample_info(e.handle, &diag)
 			if outLen > 0 && outPtr != nil {
 				data = C.GoBytes(unsafe.Pointer(outPtr), outLen)
 			}
@@ -258,6 +258,9 @@ func (e *mfHWEncoder) EncodeBGRA(bgra []byte, stride int, pts time.Duration) (*E
 	if rc != 0 {
 		if wantKey {
 			e.forceKeyNext.Store(true)
+		}
+		if diag.valid != 0 && diag.msg[0] != 0 {
+			return nil, fmt.Errorf("mf_hw_encode_bgra falhou: %d (%s)", int(rc), C.GoString(&diag.msg[0]))
 		}
 		return nil, fmt.Errorf("mf_hw_encode_bgra falhou: %d", int(rc))
 	}

@@ -383,10 +383,24 @@ func (s *SessionScreen) syncVideoRateSettings() {
 	if s == nil || s.quality == nil || s.videoRate == nil {
 		return
 	}
+	before := s.videoRate.Decision().TargetKbps
 	q := s.quality.Current()
 	s.videoRate.SetQuality(q.EffectiveJpegQuality())
 	s.videoRate.SetFrame(0, 0, q.EffectiveFps(), "")
 	s.syncVideoBitrateFromGate()
+	if s.videoRate.Decision().TargetKbps == before {
+		return
+	}
+	// O OpenH264 leva muitos quadros (e em VFR pode demorar segundos) para o
+	// RC convergir após um aumento dinâmico. Numa troca explícita (HD/Manual),
+	// recriar o encoder de software aplica o novo alvo desde o primeiro IDR. O
+	// caminho Auto continua sem recriar a cada degrau de 10%.
+	s.videoEncMu.Lock()
+	enc := s.videoEnc
+	s.videoEncMu.Unlock()
+	if enc != nil && !enc.IsHardware() {
+		s.videoRateRetry.Store(true)
+	}
 }
 
 // VideoRateTelemetrySnapshot expõe o último alvo calculado e o resultado real.

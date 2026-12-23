@@ -152,7 +152,7 @@ func videoTransportCap(kbps, percent int) int {
 }
 
 // videoQualityBitrateKbps dá um alvo determinístico ao H.264. A curva vai de
-// 0,010 bit/pixel/quadro em 10% a 0,150 em 90%; o H.264 é a referência e AV1
+// 0,010 bit/pixel/quadro em 10% a 0,080 em 90%; o H.264 é a referência e AV1
 // usa 75% do orçamento. O alvo é teto de taxa — conteúdo simples pode consumir
 // menos, sem que isso seja interpretado como falta de qualidade.
 func videoQualityBitrateKbps(q, width, height, fps int, codec string) int {
@@ -166,7 +166,10 @@ func videoQualityBitrateKbps(q, width, height, fps int, codec string) int {
 	if fps <= 0 {
 		fps = 30
 	}
-	bpp := 0.010 + float64(q-10)*(0.150-0.010)/80.0
+	// Topo em 0,080: em 1400×1050/30 o HD fica em 3,53 Mbps (contra 6,6 no
+	// orçamento inicial). É um teto para conteúdo que exige detalhe; telas
+	// estáticas continuam usando muito menos.
+	bpp := 0.010 + float64(q-10)*(0.080-0.010)/80.0
 	if strings.EqualFold(codec, "av1") {
 		bpp *= 0.75
 	}
