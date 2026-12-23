@@ -3860,7 +3860,7 @@ var A2uiChat = (() => {
       ...processCreateParams(params)
     });
   };
-  var BRAND = Symbol("zod_brand");
+  var BRAND = /* @__PURE__ */ Symbol("zod_brand");
   var ZodBranded = class extends ZodType {
     _parse(input) {
       const { ctx } = this._processInputParams(input);
@@ -4062,14 +4062,14 @@ var A2uiChat = (() => {
   var onumber = () => numberType().optional();
   var oboolean = () => booleanType().optional();
   var coerce = {
-    string: (arg) => ZodString.create({ ...arg, coerce: true }),
-    number: (arg) => ZodNumber.create({ ...arg, coerce: true }),
-    boolean: (arg) => ZodBoolean.create({
+    string: ((arg) => ZodString.create({ ...arg, coerce: true })),
+    number: ((arg) => ZodNumber.create({ ...arg, coerce: true })),
+    boolean: ((arg) => ZodBoolean.create({
       ...arg,
       coerce: true
-    }),
-    bigint: (arg) => ZodBigInt.create({ ...arg, coerce: true }),
-    date: (arg) => ZodDate.create({ ...arg, coerce: true })
+    })),
+    bigint: ((arg) => ZodBigInt.create({ ...arg, coerce: true })),
+    date: ((arg) => ZodDate.create({ ...arg, coerce: true }))
   };
   var NEVER = INVALID;
 
@@ -4193,11 +4193,11 @@ var A2uiChat = (() => {
   };
 
   // node_modules/@preact/signals-core/dist/signals-core.module.js
-  var i = Symbol.for("preact-signals");
+  var i = /* @__PURE__ */ Symbol.for("preact-signals");
   function t() {
-    if (!(v > 1)) {
+    if (!(e > 1)) {
       var i8, t6 = false;
-      !function() {
+      !(function() {
         var i9 = c;
         c = void 0;
         while (void 0 !== i9) {
@@ -4207,11 +4207,11 @@ var A2uiChat = (() => {
           }
           i9 = i9.o;
         }
-      }();
-      while (void 0 !== h) {
-        var n8 = h;
-        h = void 0;
-        s++;
+      })();
+      while (void 0 !== v) {
+        var n8 = v;
+        v = void 0;
+        h++;
         while (void 0 !== n8) {
           var r7 = n8.u;
           n8.u = void 0;
@@ -4227,15 +4227,15 @@ var A2uiChat = (() => {
           n8 = r7;
         }
       }
-      s = 0;
-      v--;
+      h = 0;
+      e--;
       if (t6) throw i8;
-    } else v--;
+    } else e--;
   }
   function n(i8) {
-    if (v > 0) return i8();
-    e = ++u;
-    v++;
+    if (e > 0) return i8();
+    u = ++s;
+    e++;
     try {
       return i8();
     } finally {
@@ -4255,14 +4255,14 @@ var A2uiChat = (() => {
       r = n8;
     }
   }
-  var h = void 0;
-  var v = 0;
+  var v = void 0;
+  var e = 0;
+  var h = 0;
   var s = 0;
   var u = 0;
-  var e = 0;
   var c = void 0;
-  var d = 0;
-  function a(i8) {
+  var a = 0;
+  function d(i8) {
     if (void 0 !== o) {
       var t6 = i8.n;
       if (void 0 === t6 || t6.t !== o) {
@@ -4335,7 +4335,7 @@ var A2uiChat = (() => {
   };
   l.prototype.subscribe = function(i8) {
     var t6 = this;
-    return j(function() {
+    return x(function() {
       var n8 = t6.value;
       f(function() {
         return i8(n8);
@@ -4358,24 +4358,24 @@ var A2uiChat = (() => {
     });
   };
   Object.defineProperty(l.prototype, "value", { get: function() {
-    var i8 = a(this);
+    var i8 = d(this);
     if (void 0 !== i8) i8.i = this.i;
     return this.v;
   }, set: function(i8) {
     if (i8 !== this.v) {
-      if (s > 100) throw new Error("Cycle detected");
-      !function(i9) {
-        if (0 !== v && 0 === s) {
-          if (i9.l !== e) {
-            i9.l = e;
+      if (h > 100) throw new Error("Cycle detected");
+      !(function(i9) {
+        if (0 !== e && 0 === h) {
+          if (i9.l !== u) {
+            i9.l = u;
             c = { S: i9, v: i9.v, i: i9.i, o: c };
           }
         }
-      }(this);
+      })(this);
       this.v = i8;
       this.i++;
-      d++;
-      v++;
+      a++;
+      e++;
       try {
         for (var n8 = this.t; void 0 !== n8; n8 = n8.x) n8.t.N();
       } finally {
@@ -4390,7 +4390,7 @@ var A2uiChat = (() => {
     for (var t6 = i8.s; void 0 !== t6; t6 = t6.n) if (t6.S.i !== t6.i || !t6.S.h() || t6.S.i !== t6.i) return true;
     return false;
   }
-  function _(i8) {
+  function b(i8) {
     for (var t6 = i8.s; void 0 !== t6; t6 = t6.n) {
       var n8 = t6.S.n;
       if (void 0 !== n8) t6.r = n8;
@@ -4402,7 +4402,7 @@ var A2uiChat = (() => {
       }
     }
   }
-  function b(i8) {
+  function _(i8) {
     var t6 = i8.s, n8 = void 0;
     while (void 0 !== t6) {
       var r7 = t6.p;
@@ -4417,21 +4417,21 @@ var A2uiChat = (() => {
     }
     i8.s = n8;
   }
-  function p(i8, t6) {
+  function j(i8, t6) {
     l.call(this, void 0, t6);
     this.x = i8;
     this.s = void 0;
-    this.g = d - 1;
+    this.g = a - 1;
     this.f = 4;
   }
-  p.prototype = new l();
-  p.prototype.h = function() {
+  j.prototype = new l();
+  j.prototype.h = function() {
     this.f &= -3;
     if (1 & this.f) return false;
     if (32 == (36 & this.f)) return true;
     this.f &= -5;
-    if (this.g === d) return true;
-    this.g = d;
+    if (this.g === a) return true;
+    this.g = a;
     this.f |= 1;
     if (this.i > 0 && !w(this)) {
       this.f &= -2;
@@ -4439,7 +4439,7 @@ var A2uiChat = (() => {
     }
     var i8 = o;
     try {
-      _(this);
+      b(this);
       o = this;
       var t6 = this.x();
       if (16 & this.f || this.v !== t6 || 0 === this.i) {
@@ -4453,18 +4453,18 @@ var A2uiChat = (() => {
       this.i++;
     }
     o = i8;
-    b(this);
+    _(this);
     this.f &= -2;
     return true;
   };
-  p.prototype.S = function(i8) {
+  j.prototype.S = function(i8) {
     if (void 0 === this.t) {
       this.f |= 36;
       for (var t6 = this.s; void 0 !== t6; t6 = t6.n) t6.S.S(t6);
     }
     l.prototype.S.call(this, i8);
   };
-  p.prototype.U = function(i8) {
+  j.prototype.U = function(i8) {
     if (void 0 !== this.t) {
       l.prototype.U.call(this, i8);
       if (void 0 === this.t) {
@@ -4473,33 +4473,34 @@ var A2uiChat = (() => {
       }
     }
   };
-  p.prototype.N = function() {
+  j.prototype.N = function() {
     if (!(2 & this.f)) {
       this.f |= 6;
       for (var i8 = this.t; void 0 !== i8; i8 = i8.x) i8.t.N();
     }
   };
-  Object.defineProperty(p.prototype, "value", { get: function() {
+  Object.defineProperty(j.prototype, "value", { get: function() {
     if (1 & this.f) throw new Error("Cycle detected");
-    var i8 = a(this);
+    var i8 = d(this);
     this.h();
     if (void 0 !== i8) i8.i = this.i;
     if (16 & this.f) throw this.v;
     return this.v;
   } });
-  function g(i8, t6) {
-    return new p(i8, t6);
+  function p(i8, t6) {
+    return new j(i8, t6);
   }
-  function S(i8) {
-    var n8 = i8.m;
-    i8.m = void 0;
+  function O(i8) {
+    var n8 = i8.j;
+    i8.j = void 0;
     if ("function" == typeof n8) {
-      v++;
+      e++;
       var r7 = o;
       o = void 0;
       try {
         n8();
       } catch (t6) {
+        i8.x = void 0;
         i8.f &= -2;
         i8.f |= 8;
         m(i8);
@@ -4512,65 +4513,68 @@ var A2uiChat = (() => {
   }
   function m(i8) {
     for (var t6 = i8.s; void 0 !== t6; t6 = t6.n) t6.S.U(t6);
-    i8.x = void 0;
     i8.s = void 0;
-    S(i8);
+    O(i8);
   }
-  function x(i8) {
+  function g(i8) {
     if (o !== this) throw new Error("Out-of-order effect");
-    b(this);
+    _(this);
     o = i8;
     this.f &= -2;
-    if (8 & this.f) m(this);
-    t();
+    try {
+      if (8 & this.f) m(this);
+    } finally {
+      t();
+    }
   }
-  function E(i8, t6) {
+  function S(i8, t6) {
     this.x = i8;
-    this.m = void 0;
+    this.j = void 0;
     this.s = void 0;
     this.u = void 0;
     this.f = 32;
     this.name = null == t6 ? void 0 : t6.name;
     if (r) r.push(this);
   }
-  E.prototype.c = function() {
+  S.prototype.c = function() {
     var i8 = this.S();
     try {
       if (8 & this.f) return;
       if (void 0 === this.x) return;
       var t6 = this.x();
-      if ("function" == typeof t6) this.m = t6;
+      if ("function" == typeof t6) this.j = t6;
     } finally {
       i8();
     }
   };
-  E.prototype.S = function() {
+  S.prototype.S = function() {
     if (1 & this.f) throw new Error("Cycle detected");
     this.f |= 1;
     this.f &= -9;
-    S(this);
-    _(this);
-    v++;
+    O(this);
+    b(this);
+    e++;
     var i8 = o;
     o = this;
-    return x.bind(this, i8);
+    return g.bind(this, i8);
   };
-  E.prototype.N = function() {
+  S.prototype.N = function() {
     if (!(2 & this.f)) {
       this.f |= 2;
-      this.u = h;
-      h = this;
+      this.u = v;
+      v = this;
     }
   };
-  E.prototype.d = function() {
+  S.prototype.d = function() {
+    this.x = void 0;
     this.f |= 8;
     if (!(1 & this.f)) m(this);
   };
-  E.prototype.dispose = function() {
+  S.prototype.dispose = function() {
     this.d();
   };
-  function j(i8, t6) {
-    var n8 = new E(i8, t6);
+  function x(i8, t6) {
+    var n8 = new S(i8, t6);
     try {
       n8.c();
     } catch (i9) {
@@ -4704,7 +4708,7 @@ var A2uiChat = (() => {
       const sig = this.getSignal(path);
       let isSync = true;
       let currentValue = sig.peek();
-      const dispose = j(() => {
+      const dispose = x(() => {
         const val = sig.value;
         currentValue = val;
         if (!isSync) {
@@ -5077,7 +5081,7 @@ var A2uiChat = (() => {
   };
 
   // node_modules/zod-to-json-schema/dist/esm/Options.js
-  var ignoreOverride = Symbol("Let zodToJsonSchema decide on which parser to use");
+  var ignoreOverride = /* @__PURE__ */ Symbol("Let zodToJsonSchema decide on which parser to use");
   var defaultOptions = {
     name: void 0,
     $refStrategy: "root",
@@ -6692,7 +6696,7 @@ var A2uiChat = (() => {
       const sig = this.resolveSignal(value);
       let isSync = true;
       let currentValue = sig.peek();
-      const dispose = j(() => {
+      const dispose = x(() => {
         const val = sig.value;
         currentValue = val;
         if (!isSync) {
@@ -6747,14 +6751,14 @@ var A2uiChat = (() => {
         const resultSig = y(void 0);
         let abortController;
         let innerUnsubscribe;
-        const argsSig = g(() => {
+        const argsSig = p(() => {
           const argsRecord = {};
           for (let i8 = 0; i8 < keys.length; i8++) {
             argsRecord[keys[i8]] = argSignals[keys[i8]].value;
           }
           return argsRecord;
         });
-        const stopper = j(() => {
+        const stopper = x(() => {
           try {
             const args = argsSig.value;
             if (abortController)
@@ -6766,7 +6770,7 @@ var A2uiChat = (() => {
             abortController = new AbortController();
             const res = this.evaluateFunctionReactive(call.call, args, abortController.signal);
             if (isSignal(res)) {
-              innerUnsubscribe = j(() => {
+              innerUnsubscribe = x(() => {
                 resultSig.value = res.value;
               });
             } else {
@@ -7274,7 +7278,7 @@ var A2uiChat = (() => {
   // node_modules/@lit/reactive-element/css-tag.js
   var t2 = globalThis;
   var e2 = t2.ShadowRoot && (void 0 === t2.ShadyCSS || t2.ShadyCSS.nativeShadow) && "adoptedStyleSheets" in Document.prototype && "replace" in CSSStyleSheet.prototype;
-  var s2 = Symbol();
+  var s2 = /* @__PURE__ */ Symbol();
   var o2 = /* @__PURE__ */ new WeakMap();
   var n2 = class {
     constructor(t6, e9, o10) {
@@ -7346,7 +7350,7 @@ var A2uiChat = (() => {
   } };
   var f2 = (t6, s6) => !i3(t6, s6);
   var b2 = { attribute: true, type: String, converter: u2, reflect: false, useDefault: false, hasChanged: f2 };
-  Symbol.metadata ?? (Symbol.metadata = Symbol("metadata")), a2.litPropertyMetadata ?? (a2.litPropertyMetadata = /* @__PURE__ */ new WeakMap());
+  Symbol.metadata ?? (Symbol.metadata = /* @__PURE__ */ Symbol("metadata")), a2.litPropertyMetadata ?? (a2.litPropertyMetadata = /* @__PURE__ */ new WeakMap());
   var y2 = class extends HTMLElement {
     static addInitializer(t6) {
       this._$Ei(), (this.l ?? (this.l = [])).push(t6);
@@ -7356,7 +7360,7 @@ var A2uiChat = (() => {
     }
     static createProperty(t6, s6 = b2) {
       if (s6.state && (s6.attribute = false), this._$Ei(), this.prototype.hasOwnProperty(t6) && ((s6 = Object.create(s6)).wrapped = true), this.elementProperties.set(t6, s6), !s6.noAccessor) {
-        const i8 = Symbol(), h4 = this.getPropertyDescriptor(t6, i8, s6);
+        const i8 = /* @__PURE__ */ Symbol(), h4 = this.getPropertyDescriptor(t6, i8, s6);
         void 0 !== h4 && e3(this.prototype, t6, h4);
       }
     }
@@ -7557,8 +7561,8 @@ var A2uiChat = (() => {
   var b3 = x2(1);
   var w2 = x2(2);
   var T = x2(3);
-  var E2 = Symbol.for("lit-noChange");
-  var A = Symbol.for("lit-nothing");
+  var E = /* @__PURE__ */ Symbol.for("lit-noChange");
+  var A = /* @__PURE__ */ Symbol.for("lit-nothing");
   var C = /* @__PURE__ */ new WeakMap();
   var P = l3.createTreeWalker(l3, 129);
   function V(t6, i8) {
@@ -7615,7 +7619,7 @@ var A2uiChat = (() => {
     }
   };
   function M(t6, i8, s6 = t6, e9) {
-    if (i8 === E2) return i8;
+    if (i8 === E) return i8;
     let h4 = void 0 !== e9 ? s6._$Co?.[e9] : s6._$Cl;
     const o10 = a3(i8) ? void 0 : i8._$litDirective$;
     return h4?.constructor !== o10 && (h4?._$AO?.(false), void 0 === o10 ? h4 = void 0 : (h4 = new o10(t6), h4._$AT(t6, s6, e9)), void 0 !== e9 ? (s6._$Co ?? (s6._$Co = []))[e9] = h4 : s6._$Cl = h4), void 0 !== h4 && (i8 = M(t6, h4._$AS(t6, i8.values), h4, e9)), i8;
@@ -7667,7 +7671,7 @@ var A2uiChat = (() => {
       return this._$AB;
     }
     _$AI(t6, i8 = this) {
-      t6 = M(this, t6, i8), a3(t6) ? t6 === A || null == t6 || "" === t6 ? (this._$AH !== A && this._$AR(), this._$AH = A) : t6 !== this._$AH && t6 !== E2 && this._(t6) : void 0 !== t6._$litType$ ? this.$(t6) : void 0 !== t6.nodeType ? this.T(t6) : d3(t6) ? this.k(t6) : this._(t6);
+      t6 = M(this, t6, i8), a3(t6) ? t6 === A || null == t6 || "" === t6 ? (this._$AH !== A && this._$AR(), this._$AH = A) : t6 !== this._$AH && t6 !== E && this._(t6) : void 0 !== t6._$litType$ ? this.$(t6) : void 0 !== t6.nodeType ? this.T(t6) : d3(t6) ? this.k(t6) : this._(t6);
     }
     O(t6) {
       return this._$AA.parentNode.insertBefore(t6, this._$AB);
@@ -7720,11 +7724,11 @@ var A2uiChat = (() => {
     _$AI(t6, i8 = this, s6, e9) {
       const h4 = this.strings;
       let o10 = false;
-      if (void 0 === h4) t6 = M(this, t6, i8, 0), o10 = !a3(t6) || t6 !== this._$AH && t6 !== E2, o10 && (this._$AH = t6);
+      if (void 0 === h4) t6 = M(this, t6, i8, 0), o10 = !a3(t6) || t6 !== this._$AH && t6 !== E, o10 && (this._$AH = t6);
       else {
         const e10 = t6;
         let n8, r7;
-        for (t6 = h4[0], n8 = 0; n8 < h4.length - 1; n8++) r7 = M(this, e10[s6 + n8], i8, n8), r7 === E2 && (r7 = this._$AH[n8]), o10 || (o10 = !a3(r7) || r7 !== this._$AH[n8]), r7 === A ? t6 = A : t6 !== A && (t6 += (r7 ?? "") + h4[n8 + 1]), this._$AH[n8] = r7;
+        for (t6 = h4[0], n8 = 0; n8 < h4.length - 1; n8++) r7 = M(this, e10[s6 + n8], i8, n8), r7 === E && (r7 = this._$AH[n8]), o10 || (o10 = !a3(r7) || r7 !== this._$AH[n8]), r7 === A ? t6 = A : t6 !== A && (t6 += (r7 ?? "") + h4[n8 + 1]), this._$AH[n8] = r7;
       }
       o10 && !e9 && this.j(t6);
     }
@@ -7753,7 +7757,7 @@ var A2uiChat = (() => {
       super(t6, i8, s6, e9, h4), this.type = 5;
     }
     _$AI(t6, i8 = this) {
-      if ((t6 = M(this, t6, i8, 0) ?? A) === E2) return;
+      if ((t6 = M(this, t6, i8, 0) ?? A) === E) return;
       const s6 = this._$AH, e9 = t6 === A && s6 !== A || t6.capture !== s6.capture || t6.once !== s6.once || t6.passive !== s6.passive, h4 = t6 !== A && (s6 === A || e9);
       e9 && this.element.removeEventListener(this.name, this, s6), h4 && this.element.addEventListener(this.name, this, t6), this._$AH = t6;
     }
@@ -7806,7 +7810,7 @@ var A2uiChat = (() => {
       super.disconnectedCallback(), this._$Do?.setConnected(false);
     }
     render() {
-      return E2;
+      return E;
     }
   };
   i5._$litElement$ = true, i5["finalized"] = true, s4.litElementHydrateSupport?.({ LitElement: i5 });
@@ -7864,8 +7868,8 @@ var A2uiChat = (() => {
     return (n8, s6, i8) => {
       const o10 = (t6) => t6.renderRoot?.querySelector(e9) ?? null;
       if (r7) {
-        const { get: e10, set: r8 } = "object" == typeof s6 ? n8 : i8 ?? (() => {
-          const t6 = Symbol();
+        const { get: e10, set: r8 } = "object" == typeof s6 ? n8 : i8 ?? /* @__PURE__ */ (() => {
+          const t6 = /* @__PURE__ */ Symbol();
           return { get() {
             return this[t6];
           }, set(e11) {
@@ -7884,7 +7888,7 @@ var A2uiChat = (() => {
   }
 
   // node_modules/lit-html/static.js
-  var a4 = Symbol.for("");
+  var a4 = /* @__PURE__ */ Symbol.for("");
   var o7 = (t6) => {
     if (t6?.r === a4) return t6?._$litStatic$;
   };
@@ -8455,7 +8459,7 @@ var A2uiChat = (() => {
   var secondsInYear = secondsInDay * daysInYear;
   var secondsInMonth = secondsInYear / 12;
   var secondsInQuarter = secondsInMonth * 3;
-  var constructFromSymbol = Symbol.for("constructDateFrom");
+  var constructFromSymbol = /* @__PURE__ */ Symbol.for("constructDateFrom");
 
   // node_modules/date-fns/constructFrom.js
   function constructFrom(date, value) {
@@ -10308,7 +10312,7 @@ var A2uiChat = (() => {
       }
       return context.resolveSignal(part);
     });
-    return g(() => {
+    return p(() => {
       return dynamicParts.map((p4) => {
         if (isSignal(p4)) {
           return p4.value;
@@ -10794,7 +10798,7 @@ var A2uiChat = (() => {
         const s7 = !!i8[t6];
         s7 === this.st.has(t6) || this.nt?.has(t6) || (s7 ? (r7.add(t6), this.st.add(t6)) : (r7.remove(t6), this.st.delete(t6)));
       }
-      return E2;
+      return E;
     }
   });
 
@@ -11027,7 +11031,7 @@ var A2uiChat = (() => {
           t6.includes("-") || r8 ? s6.setProperty(t6, r8 ? e10.slice(0, -11) : e10, r8 ? n7 : "") : s6[t6] = e10;
         }
       }
-      return E2;
+      return E;
     }
   });
 
@@ -12852,7 +12856,12 @@ var A2uiChat = (() => {
       ).describe("The list of available options.")
     }).strict().describe("A dropdown that lets the user pick a single option from a list.")
   };
+  var nextSelectId = 0;
   var A2uiSelectElement = class extends A2uiLitElement {
+    constructor() {
+      super();
+      this._inputId = `a2ui-select-input-${++nextSelectId}`;
+    }
     createController() {
       return new A2uiController(this, SelectApi);
     }
@@ -12862,12 +12871,15 @@ var A2uiChat = (() => {
       const raw = props.value;
       const current = Array.isArray(raw) ? String(raw[0] ?? "") : typeof raw === "string" ? raw : "";
       const options = Array.isArray(props.options) ? props.options : [];
+      const ariaLabel = props.accessibility?.label || props.label || "Sele\xE7\xE3o";
       return b3`
       <div class="a2ui-select">
-        ${props.label ? b3`<label for="a2ui-select-input">${props.label}</label>` : A}
+        ${props.label ? b3`<label for=${this._inputId}>${props.label}</label>` : A}
         <select
-          id="a2ui-select-input"
+          id=${this._inputId}
           class="a2ui-select-input"
+          aria-label=${ariaLabel}
+          ?disabled=${Boolean(props.disabled)}
           .value=${current}
           @change=${(e9) => props.setValue && props.setValue(e9.target.value)}
         >
@@ -12948,6 +12960,7 @@ var A2uiChat = (() => {
         }
       },
       destroy() {
+        userActionHandlers.length = 0;
         try {
           processor.processMessages([
             { version: "v0.9", deleteSurface: { surfaceId: surfaceIdFinal } }
@@ -12970,20 +12983,18 @@ var A2uiChat = (() => {
    *)
 
 @lit/reactive-element/reactive-element.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
 lit-html/lit-html.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
 lit-element/lit-element.js:
+@lit/reactive-element/decorators/custom-element.js:
+@lit/reactive-element/decorators/property.js:
+@lit/reactive-element/decorators/state.js:
+@lit/reactive-element/decorators/event-options.js:
+@lit/reactive-element/decorators/base.js:
+@lit/reactive-element/decorators/query.js:
+@lit/reactive-element/decorators/query-all.js:
+@lit/reactive-element/decorators/query-async.js:
+@lit/reactive-element/decorators/query-assigned-nodes.js:
+lit-html/directive.js:
   (**
    * @license
    * Copyright 2017 Google LLC
@@ -12997,73 +13008,11 @@ lit-html/is-server.js:
    * SPDX-License-Identifier: BSD-3-Clause
    *)
 
-@lit/reactive-element/decorators/custom-element.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
-@lit/reactive-element/decorators/property.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
-@lit/reactive-element/decorators/state.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
-@lit/reactive-element/decorators/event-options.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
-@lit/reactive-element/decorators/base.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
-@lit/reactive-element/decorators/query.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
-@lit/reactive-element/decorators/query-all.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
-@lit/reactive-element/decorators/query-async.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
 @lit/reactive-element/decorators/query-assigned-elements.js:
+lit-html/directives/map.js:
   (**
    * @license
    * Copyright 2021 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
-@lit/reactive-element/decorators/query-assigned-nodes.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
    * SPDX-License-Identifier: BSD-3-Clause
    *)
 
@@ -13074,27 +13023,7 @@ lit-html/static.js:
    * SPDX-License-Identifier: BSD-3-Clause
    *)
 
-lit-html/directive.js:
-  (**
-   * @license
-   * Copyright 2017 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
 lit-html/directives/class-map.js:
-  (**
-   * @license
-   * Copyright 2018 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
-lit-html/directives/map.js:
-  (**
-   * @license
-   * Copyright 2021 Google LLC
-   * SPDX-License-Identifier: BSD-3-Clause
-   *)
-
 lit-html/directives/style-map.js:
   (**
    * @license
