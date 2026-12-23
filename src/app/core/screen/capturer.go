@@ -57,6 +57,11 @@ type Frame struct {
 	// Quando HDR (scRGB float), o frame.Data é R16G16B16A16_FLOAT (8 bytes/px)
 	// e precisa de tone mapping antes do encode. Valores: DXGI_COLOR_SPACE_*.
 	ColorSpace uint32
+
+	// SDRWhiteLevel é o DISPLAYCONFIG_SDR_WHITE_LEVEL do monitor no momento da
+	// captura (multiplicador de 80 nits × 1000; 2000 = 160 nits = scRGB 2.0).
+	// Zero = indisponível/desconhecido → o tone mapper assume 80 nits.
+	SDRWhiteLevel uint32
 }
 
 // FullFrameForcer permite solicitar que o próximo AcquireNextFrame copie o

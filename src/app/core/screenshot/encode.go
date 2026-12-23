@@ -77,6 +77,7 @@ func CropFrame(src *screen.Frame, x, y, w, h int) (*screen.Frame, error) {
 	// perde a marca seria tratado como BGRA 8-bit e o tone mapping deixaria de
 	// rodar — o print sairia corrompido (bytes float interpretados como cor).
 	dst.ColorSpace = src.ColorSpace
+	dst.SDRWhiteLevel = src.SDRWhiteLevel
 	return dst, nil
 }
 

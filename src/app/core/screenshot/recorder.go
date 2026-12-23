@@ -161,13 +161,14 @@ func RecordScreen(ctx context.Context, opts RecordOptions) (*RecordResult, error
 		}
 		capturedFirst = true
 		copyFrame := &screen.Frame{
-			Data:       append([]byte(nil), frame.Data...),
-			Width:      frame.Width,
-			Height:     frame.Height,
-			Stride:     frame.Stride,
-			OriginX:    frame.OriginX,
-			OriginY:    frame.OriginY,
-			ColorSpace: frame.ColorSpace,
+			Data:          append([]byte(nil), frame.Data...),
+			Width:         frame.Width,
+			Height:        frame.Height,
+			Stride:        frame.Stride,
+			OriginX:       frame.OriginX,
+			OriginY:       frame.OriginY,
+			ColorSpace:    frame.ColorSpace,
+			SDRWhiteLevel: frame.SDRWhiteLevel,
 		}
 		if copyFrame.Stride <= 0 {
 			copyFrame.Stride = copyFrame.Width * 4

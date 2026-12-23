@@ -4,6 +4,7 @@ package screen
 
 import (
 	"fmt"
+	"log"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -230,6 +231,9 @@ type dxgiCapturer struct {
 	hdr           bool
 	colorSpace    uint32
 	bytesPerPixel int
+	// sdrWhiteLevel é o DISPLAYCONFIG_SDR_WHITE_LEVEL do output (×1000 de 80 nits).
+	// Vai no Frame para o tone mapping normalizar o conteúdo SDR corretamente.
+	sdrWhiteLevel uint32
 
 	lastResource  unsafe.Pointer
 	stagingTex    unsafe.Pointer
@@ -391,6 +395,14 @@ func NewDXGICapturer(monitorIndex int) (Capturer, error) {
 	if c.hdr {
 		c.colorSpace = ac.ColorSpace
 		c.bytesPerPixel = 8
+		c.sdrWhiteLevel = ac.SDRWhiteLevel
+		if c.sdrWhiteLevel > 0 {
+			log.Printf("[screen] HDR ativo no monitor %d: %s; SDRWhiteLevel=%d (%.0f nits)",
+				monitorIndex, ac.ColorSpaceName, c.sdrWhiteLevel, float64(c.sdrWhiteLevel)*80.0/1000.0)
+		} else {
+			log.Printf("[screen] HDR ativo no monitor %d: %s; SDR white level indisponível — tone map usa 80 nits",
+				monitorIndex, ac.ColorSpaceName)
+		}
 	}
 
 	// 6. D3D11CreateDevice no MESMO adaptador do output (pAdapter != nil exige
@@ -685,13 +697,14 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 	c.stagingMapped = false
 
 	frame := &Frame{
-		Data:       frameData,
-		Width:      c.width,
-		Height:     c.height,
-		Stride:     c.width * bpp,
-		OriginX:    c.originX,
-		OriginY:    c.originY,
-		ColorSpace: c.colorSpace,
+		Data:          frameData,
+		Width:         c.width,
+		Height:        c.height,
+		Stride:        c.width * bpp,
+		OriginX:       c.originX,
+		OriginY:       c.originY,
+		ColorSpace:    c.colorSpace,
+		SDRWhiteLevel: c.sdrWhiteLevel,
 	}
 	if !partialCopy {
 		// Normaliza a ordem de canais para BGRA (contrato dos encoders). Quando o

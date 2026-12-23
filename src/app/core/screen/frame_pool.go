@@ -49,6 +49,7 @@ func GetPooledFrame(width, height, stride int) *Frame {
 	f.Height = height
 	f.Stride = stride
 	f.ColorSpace = 0
+	f.SDRWhiteLevel = 0
 	return f
 }
 
@@ -60,6 +61,6 @@ func PutPooledFrame(f *Frame) {
 	}
 	// Preserva a capacidade integral para o próximo reuso.
 	f.Data = f.Data[:cap(f.Data)]
-	f.Width, f.Height, f.Stride, f.ColorSpace = 0, 0, 0, 0
+	f.Width, f.Height, f.Stride, f.ColorSpace, f.SDRWhiteLevel = 0, 0, 0, 0, 0
 	framePool.Put(f)
 }

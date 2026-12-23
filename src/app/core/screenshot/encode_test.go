@@ -253,10 +253,11 @@ func TestAttachThumbnailFrame(t *testing.T) {
 // de color space, senão o tone mapping é pulado e os bytes float do scRGB são
 // interpretados como BGRA 8-bit (print corrompido).
 func TestCropFrameKeepsColorSpace(t *testing.T) {
-	const scRGB = uint32(0x0c) // DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+	const scRGB = screen.DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
 	src := solidFrame(40, 30, 10, 20, 30, 255)
 	src.OriginX, src.OriginY = 100, 200
 	src.ColorSpace = scRGB
+	src.SDRWhiteLevel = 2000
 	crop, err := CropFrame(src, 5, 4, 10, 8)
 	if err != nil {
 		t.Fatalf("CropFrame: %v", err)
@@ -266,5 +267,8 @@ func TestCropFrameKeepsColorSpace(t *testing.T) {
 	}
 	if crop.OriginX != 105 || crop.OriginY != 204 {
 		t.Fatalf("origem do recorte = %d,%d, want 105,204", crop.OriginX, crop.OriginY)
+	}
+	if crop.SDRWhiteLevel != 2000 {
+		t.Fatalf("SDRWhiteLevel do recorte = %d, want 2000", crop.SDRWhiteLevel)
 	}
 }

@@ -101,13 +101,14 @@ func captureWithCapturer(c screen.Capturer) (*screen.Frame, error) {
 		stride = frame.Width * 4
 	}
 	copyFrame := &screen.Frame{
-		Data:       append([]byte(nil), frame.Data...),
-		Width:      frame.Width,
-		Height:     frame.Height,
-		Stride:     stride,
-		OriginX:    frame.OriginX,
-		OriginY:    frame.OriginY,
-		ColorSpace: frame.ColorSpace,
+		Data:          append([]byte(nil), frame.Data...),
+		Width:         frame.Width,
+		Height:        frame.Height,
+		Stride:        stride,
+		OriginX:       frame.OriginX,
+		OriginY:       frame.OriginY,
+		ColorSpace:    frame.ColorSpace,
+		SDRWhiteLevel: frame.SDRWhiteLevel,
 	}
 	c.ReleaseFrame()
 	// Print de tela também não pode mostrar o banner/aviso da sessão remota: o
@@ -317,6 +318,12 @@ func captureRegionFrameHDR(x, y, w, h int) (*screen.Frame, bool) {
 	if err != nil || frame == nil {
 		return nil, false
 	}
+	// CropFrame opera em BGRA (4 bytes/px). O frame HDR cru é FP16 scRGB (8
+	// bytes/px): tone-mapa ANTES do recorte para não fatiar os halfs no meio.
+	// ToneMapHDRToSDR recria o Frame e zera OriginX/OriginY — preserva os dois.
+	rawOriginX, rawOriginY := frame.OriginX, frame.OriginY
+	frame = toneMapIfHDR(frame)
+	frame.OriginX, frame.OriginY = rawOriginX, rawOriginY
 	offsetX, offsetY := x-frame.OriginX, y-frame.OriginY
 	// Guarda: o recorte só vale se o retângulo pedido estiver inteiro dentro do
 	// frame capturado — assim uma origem inesperada nunca devolve região errada.

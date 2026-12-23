@@ -33,13 +33,14 @@ func ResizeBGRABox(src *Frame, scaleFactor float64) *Frame {
 	}
 	newStride := newW * 4
 	dst := &Frame{
-		Data:       make([]byte, newStride*newH),
-		Width:      newW,
-		Height:     newH,
-		Stride:     newStride,
-		OriginX:    src.OriginX,
-		OriginY:    src.OriginY,
-		ColorSpace: src.ColorSpace,
+		Data:          make([]byte, newStride*newH),
+		Width:         newW,
+		Height:        newH,
+		Stride:        newStride,
+		OriginX:       src.OriginX,
+		OriginY:       src.OriginY,
+		ColorSpace:    src.ColorSpace,
+		SDRWhiteLevel: src.SDRWhiteLevel,
 	}
 
 	for y := 0; y < newH; y++ {

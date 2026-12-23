@@ -303,13 +303,14 @@ func copyFrameRows(f *screen.Frame, fromY, count int) *screen.Frame {
 		copy(data[y*stride:(y+1)*stride], row)
 	}
 	return &screen.Frame{
-		Data:       data,
-		Width:      width,
-		Height:     count,
-		Stride:     stride,
-		OriginX:    f.OriginX,
-		OriginY:    f.OriginY,
-		ColorSpace: f.ColorSpace,
+		Data:          data,
+		Width:         width,
+		Height:        count,
+		Stride:        stride,
+		OriginX:       f.OriginX,
+		OriginY:       f.OriginY,
+		ColorSpace:    f.ColorSpace,
+		SDRWhiteLevel: f.SDRWhiteLevel,
 	}
 }
 
@@ -354,13 +355,14 @@ func appendFrameRows(dst, src *screen.Frame, fromY, count int) *screen.Frame {
 		copy(data[(dst.Height+y)*stride:(dst.Height+y+1)*stride], row)
 	}
 	return &screen.Frame{
-		Data:       data,
-		Width:      width,
-		Height:     newHeight,
-		Stride:     stride,
-		OriginX:    dst.OriginX,
-		OriginY:    dst.OriginY,
-		ColorSpace: dst.ColorSpace,
+		Data:          data,
+		Width:         width,
+		Height:        newHeight,
+		Stride:        stride,
+		OriginX:       dst.OriginX,
+		OriginY:       dst.OriginY,
+		ColorSpace:    dst.ColorSpace,
+		SDRWhiteLevel: dst.SDRWhiteLevel,
 	}
 }
 

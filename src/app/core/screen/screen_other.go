@@ -34,6 +34,9 @@ type Frame struct {
 
 	// ColorSpace indica o color space do frame (0 = SDR BGRA 8-bit).
 	ColorSpace uint32
+
+	// SDRWhiteLevel: análogo ao campo Windows (0 = indisponível).
+	SDRWhiteLevel uint32
 }
 
 // Monitor representa um monitor conectado.

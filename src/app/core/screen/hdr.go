@@ -86,6 +86,11 @@ type AdvancedColorInfo struct {
 	MaxLuminance          float64
 	MinLuminance          float64
 	MaxFullFrameLuminance float64
+
+	// SDRWhiteLevel é o valor cru de DISPLAYCONFIG_SDR_WHITE_LEVEL: multiplicador
+	// do branco SDR em relação aos 80 nits nominais do scRGB, vezes 1000
+	// (2000 = 160 nits = scRGB 2.0). Zero = indisponível; usar 80 nits.
+	SDRWhiteLevel uint32
 }
 
 func colorSpaceName(cs uint32) string {
@@ -179,10 +184,36 @@ func DetectAdvancedColor(monitorIndex int) (*AdvancedColorInfo, error) {
 		MaxFullFrameLuminance: float64(desc.MaxFullFrameLuminance),
 	}
 	info.IsHDR = isHDRColorSpace(desc.ColorSpace)
+	if info.IsHDR {
+		// O DWM compõe conteúdo SDR no nível de brilho escolhido pelo usuário.
+		// Sem normalizar por ele, sRGB branco chega como 2.0 em vez de 1.0 e o
+		// tone mapping clareia/lava toda a imagem.
+		info.SDRWhiteLevel = querySDRWhiteLevel(syscall.UTF16ToString(desc.DeviceName[:]))
+	}
 	return info, nil
 }
 
 // ── Tone mapping HDR→SDR ──
+
+// hdrToneKnee é o ponto (em luz linear já normalizada pelo branco SDR) onde
+// começa a compressão de destaques. Abaixo dele o conteúdo SDR fica 1:1.
+const hdrToneKnee = 0.75
+
+// O half-float não representa todos os níveis de branco exatamente (ex.: 2400 →
+// 2.40039/2.4 = 1.00016). Esse resíduo não é HDR: só ativa o ombro acima de
+// 0.05% do branco SDR.
+const hdrHighlightThreshold = 1.0005
+
+// sdrWhiteScale converte o valor cru de DISPLAYCONFIG_SDR_WHITE_LEVEL para o
+// multiplicador scRGB do branco SDR. A API devolve um multiplicador de 80 nits
+// vezes 1000 (1000 = 80 nits; 2000 = 160 nits = scRGB 2.0). Sem valor (0),
+// assume 80 nits (scRGB 1.0), o fallback seguro.
+func sdrWhiteScale(level uint32) float32 {
+	if level == 0 {
+		return 1
+	}
+	return float32(level) / 1000
+}
 
 // halfToFloat converte um half-float (IEEE 754 binary16) para float32.
 func halfToFloat(h uint16) float32 {
@@ -212,20 +243,47 @@ func halfToFloat(h uint16) float32 {
 	return math.Float32frombits(bits)
 }
 
-// toneMapLinear comprime o range HDR (valores > 1.0) preservando o SDR.
-// Em scRGB, 1.0 = branco SDR (80 nits). Valores > 1.0 são destaques HDR.
-// Mantém o range SDR linear e aplica um "shoulder" suave (Reinhard-like)
-// apenas nos destaques, evitando o aspecto lavado do clamp simples.
-func toneMapLinear(c float32) float32 {
-	if c <= 0 {
-		return 0
+// A conversão half→float é o custo dominante do tone mapping (3 por pixel).
+// A tabela de 65536 entradas (256 KiB) evita aritmética de bits por canal.
+var (
+	halfToFloatLUTOnce sync.Once
+	halfToFloatLUT     [65536]float32
+)
+
+func initHalfToFloatLUT() {
+	for i := 0; i < 65536; i++ {
+		halfToFloatLUT[i] = halfToFloat(uint16(i))
 	}
-	if c <= 1.0 {
-		return c // range SDR preservado
+}
+
+// compressHighlight é o ombro dos destaques: até hdrToneKnee o valor fica
+// intacto; de hdrToneKnee a peak, comprime de forma monotônica, com derivada 1
+// na junção (C1), até 1.0 (Reinhard estendido com ponto branco em peak).
+func compressHighlight(x, peak float32) float32 {
+	if x <= hdrToneKnee {
+		return x
 	}
-	const k = 2.0 // largura do shoulder (quanto maior, mais suave)
-	d := c - 1.0
-	return 1.0 + d/(1.0+d/k)
+	if x >= peak {
+		return 1
+	}
+	headroom := float32(1 - hdrToneKnee)
+	a := (x - hdrToneKnee) / headroom
+	aPeak := (peak - hdrToneKnee) / headroom
+	return hdrToneKnee + headroom*(a*(1+a/(aPeak*aPeak))/(1+a))
+}
+
+func maxChannel3(r, g, b float32) float32 {
+	m := float32(0) // NaN não entra: comparação falsa
+	if r > m {
+		m = r
+	}
+	if g > m {
+		m = g
+	}
+	if b > m {
+		m = b
+	}
+	return m
 }
 
 // linearToSRGB aplica a curva de codificação sRGB (gamma 2.2).
@@ -260,7 +318,7 @@ func initSRGBLUT() {
 }
 
 func linearToSRGBByte(v float32) byte {
-	if v <= 0 {
+	if !(v > 0) { // também pega NaN
 		return 0
 	}
 	if v >= 1 {
@@ -273,25 +331,74 @@ func linearToSRGBByte(v float32) byte {
 // ToneMapHDRToSDR converte um frame scRGB (R16G16B16A16_FLOAT, 8 bytes/pixel)
 // para SDR 8-bit BGRA com tone mapping. Retorna um novo Frame; o original
 // não é alterado. O frame de entrada deve ter Stride = Width*8.
+//
+// O scRGB do Windows tem branco nominal de 80 nits (1.0), mas o DWM compõe
+// conteúdo SDR no nível configurado em "Brilho do conteúdo SDR"
+// (DISPLAYCONFIG_SDR_WHITE_LEVEL): com 160 nits, um #FFFFFF SDR chega como 2.0.
+// Normalizar por frame.SDRWhiteLevel (÷ 1000) restaura o SDR 1:1. Se a
+// consulta falhou, SDRWhiteLevel==0 ⇒ 80 nits (escala 1.0).
+//
+// Depois da normalização, se a cena tem conteúdo acima do branco SDR (peak>1),
+// um ombro comprime por max(R,G,B) — preserva o matiz. Sem HDR na cena
+// (peak<=1), a conversão é somente a OETF sRGB.
 func ToneMapHDRToSDR(frame *Frame) *Frame {
-	w, h := frame.Width, frame.Height
-	stride := frame.Stride
-	out := GetPooledFrame(w, h, w*4)
+	if frame == nil {
+		return nil
+	}
+	w, h, stride := frame.Width, frame.Height, frame.Stride
+	if w <= 0 || h <= 0 || stride < w*8 || len(frame.Data) < stride*h {
+		return frame
+	}
+	halfToFloatLUTOnce.Do(initHalfToFloatLUT)
+	invWhite := 1 / sdrWhiteScale(frame.SDRWhiteLevel)
 	src := frame.Data
+
+	// Pico normalizado da cena: decide entre restauração exata do SDR (peak<=1)
+	// e o ombro de destaques. NaN é ignorado (comparação falsa).
+	peak := float32(0)
+	for y := 0; y < h; y++ {
+		row := y * stride
+		for x := 0; x < w; x++ {
+			off := row + x*8
+			r := halfToFloatLUT[uint16(src[off])|uint16(src[off+1])<<8] * invWhite
+			g := halfToFloatLUT[uint16(src[off+2])|uint16(src[off+3])<<8] * invWhite
+			b := halfToFloatLUT[uint16(src[off+4])|uint16(src[off+5])<<8] * invWhite
+			if m := maxChannel3(r, g, b); m > peak {
+				peak = m
+			}
+		}
+	}
+
+	out := GetPooledFrame(w, h, w*4)
 	dst := out.Data
+	compress := peak > hdrHighlightThreshold
 	for y := 0; y < h; y++ {
 		rowSrc := y * stride
 		rowDst := y * w * 4
 		for x := 0; x < w; x++ {
-			off := rowSrc + x*8 // R16G16B16A16 = 8 bytes
-			r := halfToFloat(uint16(src[off]) | uint16(src[off+1])<<8)
-			g := halfToFloat(uint16(src[off+2]) | uint16(src[off+3])<<8)
-			b := halfToFloat(uint16(src[off+4]) | uint16(src[off+5])<<8)
+			off := rowSrc + x*8
+			r := halfToFloatLUT[uint16(src[off])|uint16(src[off+1])<<8] * invWhite
+			g := halfToFloatLUT[uint16(src[off+2])|uint16(src[off+3])<<8] * invWhite
+			b := halfToFloatLUT[uint16(src[off+4])|uint16(src[off+5])<<8] * invWhite
+
+			if compress {
+				m := maxChannel3(r, g, b)
+				if m > hdrToneKnee {
+					if math.IsInf(float64(m), 1) {
+						r, g, b = 1, 1, 1
+					} else {
+						scale := compressHighlight(m, peak) / m
+						r *= scale
+						g *= scale
+						b *= scale
+					}
+				}
+			}
 
 			do := rowDst + x*4
-			dst[do] = linearToSRGBByte(toneMapLinear(b))
-			dst[do+1] = linearToSRGBByte(toneMapLinear(g))
-			dst[do+2] = linearToSRGBByte(toneMapLinear(r))
+			dst[do] = linearToSRGBByte(b)
+			dst[do+1] = linearToSRGBByte(g)
+			dst[do+2] = linearToSRGBByte(r)
 			dst[do+3] = 0xff
 		}
 	}
