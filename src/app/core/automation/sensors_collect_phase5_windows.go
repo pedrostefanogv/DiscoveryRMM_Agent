@@ -88,6 +88,17 @@ func sensorSampleWindowMs(cfg *SensorConfig) int {
 	return window
 }
 
+// sensorTargetOption resolve o alvo de sensores que aceitam uma opção específica
+// (options.disk/drive/...) e caem para Policy.Target quando ela está vazia. A
+// opção explícita continua vencendo por compatibilidade; devolve "" quando
+// nenhum dos dois define o alvo — aí o chamador aplica o default do coletor.
+func sensorTargetOption(cfg *SensorConfig, names ...string) string {
+	if raw := strings.TrimSpace(cfg.Options.String(names...)); raw != "" {
+		return raw
+	}
+	return strings.TrimSpace(cfg.Policy.Target)
+}
+
 // sensorWaitContext espera a janela respeitando o cancelamento da coleta.
 func sensorWaitContext(ctx context.Context, milliseconds int) bool {
 	if milliseconds <= 0 {
@@ -395,7 +406,8 @@ func collectBandwidthSample(ctx context.Context, cfg *SensorConfig) sensorCollec
 // dão as taxas, o percentual de ocupação (100 - idle) e a latência média por
 // transferência.
 //
-// Alvo (options.disk, default = disco do sistema):
+// Alvo (options.disk vence Policy.Target; sem nenhum dos dois, default = disco
+// do sistema):
 //   - vazio            → %SystemDrive% (ex.: "C:") mapeado ao disco físico;
 //   - "C:", "C"        → letra de volume mapeada via Get-Partition/Get-Disk;
 //   - \\.\PhysicalDrive0, "PhysicalDrive0", "0" → número direto;
@@ -577,34 +589,68 @@ func sensorVolumeLetterToDiskNumber(letter string) (uint32, bool) {
 	return diskNumber, true
 }
 
-// resolveSensorDiskTarget devolve (número do disco físico, targetKey, erro).
-func resolveSensorDiskTarget(ctx context.Context, cfg *SensorConfig) (uint32, string, error) {
-	raw := strings.TrimSpace(cfg.Options.String("disk", "drive", "device", "physicalDrive"))
+// sensorDiskTargetRaw resolve o alvo textual do DiskIo: options.disk (aliases)
+// vence Policy.Target; sem nenhum dos dois, mantém o default %SystemDrive%.
+func sensorDiskTargetRaw(cfg *SensorConfig) string {
+	raw := sensorTargetOption(cfg, "disk", "drive", "device", "physicalDrive")
 	if raw == "" {
 		raw = strings.TrimSpace(os.Getenv("SystemDrive"))
 		if raw == "" {
 			raw = "C:"
 		}
 	}
+	return raw
+}
+
+// sensorResolveVolumeDiskNumber resolve uma letra de volume ("C") para o número
+// do disco físico: tenta o IOCTL nativo (sem PowerShell) e, se falhar, usa o
+// mesmo Get-Partition/Get-Disk do DiskIo. lookup e run são injetáveis nos testes.
+func sensorResolveVolumeDiskNumber(
+	ctx context.Context,
+	cfg *SensorConfig,
+	letter, raw string,
+	lookup func(string) (uint32, bool),
+	run func(context.Context, time.Duration, string) (string, error),
+) (uint32, error) {
+	upper := strings.ToUpper(strings.TrimSpace(letter))
+	if strings.TrimSpace(raw) == "" {
+		raw = upper + ":"
+	}
+	if lookup == nil {
+		lookup = sensorVolumeLetterToDiskNumber
+	}
+	if run == nil {
+		run = runSensorPowerShell
+	}
+	// Caminho nativo (IOCTL) — zero PowerShell.
+	if number, ok := lookup(upper); ok {
+		return number, nil
+	}
+	script := fmt.Sprintf(`try { $p = Get-Partition -DriveLetter '%s' -ErrorAction Stop | Select-Object -First 1; if (-not $p) { throw 'particao nao encontrada' }; [int]((Get-Disk -Number $p.DiskNumber -ErrorAction Stop).Number) } catch { throw }`, upper)
+	output, err := run(ctx, sensorCommandTimeout(cfg, sensorPowershellTimeout), script)
+	if err != nil {
+		return 0, fmt.Errorf("nao foi possivel mapear o volume %s para um disco fisico: %v", raw, err)
+	}
+	number, convErr := strconv.ParseUint(strings.TrimSpace(lastNonEmptyLine(output)), 10, 32)
+	if convErr != nil {
+		return 0, fmt.Errorf("mapeamento do volume %s devolveu %q (esperado numero de disco)", raw, output)
+	}
+	return uint32(number), nil
+}
+
+// resolveSensorDiskTarget devolve (número do disco físico, targetKey, erro).
+func resolveSensorDiskTarget(ctx context.Context, cfg *SensorConfig) (uint32, string, error) {
+	raw := sensorDiskTargetRaw(cfg)
 	if number, ok := parseSensorPhysicalDriveNumber(raw); ok {
 		return number, fmt.Sprintf("PhysicalDrive%d", number), nil
 	}
 	if match := sensorVolumeLetterPattern.FindStringSubmatch(raw); match != nil {
 		letter := strings.ToUpper(match[1])
-		// Caminho nativo (IOCTL) — zero PowerShell.
-		if number, ok := sensorVolumeLetterToDiskNumber(letter); ok {
-			return number, letter + ":", nil
-		}
-		script := fmt.Sprintf(`try { $p = Get-Partition -DriveLetter '%s' -ErrorAction Stop | Select-Object -First 1; if (-not $p) { throw 'particao nao encontrada' }; [int]((Get-Disk -Number $p.DiskNumber -ErrorAction Stop).Number) } catch { throw }`, letter)
-		output, err := runSensorPowerShell(ctx, sensorCommandTimeout(cfg, sensorPowershellTimeout), script)
+		number, err := sensorResolveVolumeDiskNumber(ctx, cfg, letter, raw, sensorVolumeLetterToDiskNumber, runSensorPowerShell)
 		if err != nil {
-			return 0, "", fmt.Errorf("nao foi possivel mapear o volume %s para um disco fisico: %v", raw, err)
+			return 0, "", err
 		}
-		number, convErr := strconv.ParseUint(strings.TrimSpace(lastNonEmptyLine(output)), 10, 32)
-		if convErr != nil {
-			return 0, "", fmt.Errorf("mapeamento do volume %s devolveu %q (esperado numero de disco)", raw, output)
-		}
-		return uint32(number), letter + ":", nil
+		return number, letter + ":", nil
 	}
 	if strings.ContainsAny(raw, `'";|`) {
 		return 0, "", fmt.Errorf("alvo de disco invalido: %q", raw)
@@ -695,9 +741,12 @@ func collectDiskIOFallbackPDH(ctx context.Context, windowMs int, targetKey strin
 // SENDCMDINPARAMS/ATA pass-through que falham justamente nos controladores
 // acima; o WMI cobre o mesmo dado com menos superfície.
 //
-// options.disk vazio = TODOS os discos físicos e o PIOR estado vence. Para as
+// options.disk (ou Policy.Target, quando a opção está vazia) vazio = TODOS os
+// discos físicos e o PIOR estado vence. Para as
 // medidas agregadas usamos o extremo conservador: pior SmartStatus, maior
 // temperatura, mais horas ligadas e mais setores realocados.
+// Alvo com letra de volume (ex.: "C:", "C") é mapeado ao disco físico pelo
+// mesmo caminho do DiskIo (IOCTL nativo + fallback PowerShell).
 // ─────────────────────────────────────────────────────────────────────────────
 
 // sensorPhysicalDiskInfo é um item do Get-PhysicalDisk.
@@ -814,6 +863,39 @@ func selectSmartDisks(disks []sensorPhysicalDiskInfo, target string) []sensorPhy
 	return selected
 }
 
+// sensorSmartVolumeResolver resolve a letra de volume ("C") para o número do
+// disco físico. Injetável nos testes do SmartStatus.
+type sensorSmartVolumeResolver func(ctx context.Context, cfg *SensorConfig, letter string) (uint32, error)
+
+// sensorSmartSelection seleciona os discos do SmartStatus para o alvo:
+//   - vazio → todos (agregado "pior vence");
+//   - letra de volume (ex.: "C:", "C") → disco físico mapeado pelo mesmo
+//     caminho do DiskIo (IOCTL nativo + fallback PowerShell), via resolveVolume;
+//   - número/PhysicalDrive/DeviceID/nome → selectSmartDisks (como antes).
+//
+// resolveVolume nil usa o resolvedor de produção (injetável nos testes).
+func sensorSmartSelection(ctx context.Context, cfg *SensorConfig, disks []sensorPhysicalDiskInfo, target string, resolveVolume sensorSmartVolumeResolver) ([]sensorPhysicalDiskInfo, error) {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return disks, nil
+	}
+	match := sensorVolumeLetterPattern.FindStringSubmatch(trimmed)
+	if match == nil {
+		return selectSmartDisks(disks, trimmed), nil
+	}
+	letter := strings.ToUpper(match[1])
+	if resolveVolume == nil {
+		resolveVolume = func(ctx context.Context, cfg *SensorConfig, letter string) (uint32, error) {
+			return sensorResolveVolumeDiskNumber(ctx, cfg, letter, letter+":", nil, runSensorPowerShell)
+		}
+	}
+	number, err := resolveVolume(ctx, cfg, letter)
+	if err != nil {
+		return nil, err
+	}
+	return selectSmartDisks(disks, strconv.FormatUint(uint64(number), 10)), nil
+}
+
 // sensorSmartDiskNumber extrai o índice do disco do InstanceName do WMI
 // ("IDEDiskST..._0", "SCSI...").
 func sensorSmartDiskNumber(instance string) (uint32, bool) {
@@ -893,9 +975,19 @@ func parseSmartReport(output string) (sensorSmartReport, map[uint32]sensorSmartV
 	return report, byDisk, nil
 }
 
-// buildSmartStatusCollection monta a evidência agregada dos discos selecionados.
+// buildSmartStatusCollection monta a evidência agregada dos discos selecionados
+// pelo alvo (inclusive letra de volume, via resolvedor de produção).
 func buildSmartStatusCollection(disks []sensorPhysicalDiskInfo, smartByDisk map[uint32]sensorSmartVendorData, target string) sensorCollection {
-	selected := selectSmartDisks(disks, target)
+	return buildSmartStatusCollectionWithResolver(context.Background(), nil, disks, smartByDisk, target, nil)
+}
+
+// buildSmartStatusCollectionWithResolver monta a evidência agregada dos discos
+// selecionados; resolveVolume permite injetar o mapeamento letra→disco nos testes.
+func buildSmartStatusCollectionWithResolver(ctx context.Context, cfg *SensorConfig, disks []sensorPhysicalDiskInfo, smartByDisk map[uint32]sensorSmartVendorData, target string, resolveVolume sensorSmartVolumeResolver) sensorCollection {
+	selected, selectionErr := sensorSmartSelection(ctx, cfg, disks, target, resolveVolume)
+	if selectionErr != nil {
+		return sensorCollection{Err: selectionErr.Error()}
+	}
 	if len(selected) == 0 {
 		return sensorCollection{Err: fmt.Sprintf("nenhum disco fisico corresponde ao alvo %q", strings.TrimSpace(target))}
 	}
@@ -969,8 +1061,21 @@ func buildSmartStatusCollection(disks []sensorPhysicalDiskInfo, smartByDisk map[
 // collectSmartStatusSamples lê saúde/SMART dos discos físicos. Devolve UMA
 // amostra (agregado "pior vence" quando não há alvo), conforme o contrato.
 func collectSmartStatusSamples(ctx context.Context, cfg *SensorConfig) []sensorCollection {
-	target := strings.TrimSpace(cfg.Options.String("disk", "drive", "device", "physicalDrive"))
-	output, err := runSensorPowerShell(ctx, sensorCommandTimeout(cfg, sensorPowershellTimeout), sensorSmartScript)
+	return collectSmartStatusSamplesWith(ctx, cfg, runSensorPowerShell, nil)
+}
+
+// sensorSmartTarget resolve o alvo do SmartStatus: options.disk (aliases) vence
+// Policy.Target; sem nenhum dos dois devolve "" (todos os discos, agregado).
+func sensorSmartTarget(cfg *SensorConfig) string {
+	return sensorTargetOption(cfg, "disk", "drive", "device", "physicalDrive")
+}
+
+// collectSmartStatusSamplesWith recebe o executor de PowerShell e o resolvedor
+// de letra de volume como dependências para os testes cobrirem a resolução do
+// alvo sem tocar em WMI/IOCTL. resolveVolume nil usa o resolvedor de produção.
+func collectSmartStatusSamplesWith(ctx context.Context, cfg *SensorConfig, run func(context.Context, time.Duration, string) (string, error), resolveVolume sensorSmartVolumeResolver) []sensorCollection {
+	target := sensorSmartTarget(cfg)
+	output, err := run(ctx, sensorCommandTimeout(cfg, sensorPowershellTimeout), sensorSmartScript)
 	if err != nil && strings.TrimSpace(output) == "" {
 		return []sensorCollection{{Err: fmt.Sprintf("falha ao consultar o SMART via WMI: %v", err)}}
 	}
@@ -981,7 +1086,7 @@ func collectSmartStatusSamples(ctx context.Context, cfg *SensorConfig) []sensorC
 	if len(report.Disks) == 0 {
 		return []sensorCollection{{Err: "nenhum disco fisico reportado pelo WMI"}}
 	}
-	return []sensorCollection{buildSmartStatusCollection(report.Disks, smartByDisk, target)}
+	return []sensorCollection{buildSmartStatusCollectionWithResolver(ctx, cfg, report.Disks, smartByDisk, target, resolveVolume)}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -999,9 +1104,10 @@ func collectSmartStatusSamples(ctx context.Context, cfg *SensorConfig) []sensorC
 // Suspended, resto = Unknown.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// sensorVolumeLetter normaliza a letra do volume alvo (default %SystemDrive%).
+// sensorVolumeLetter normaliza a letra do volume alvo: options.drive (aliases)
+// vence Policy.Target; sem nenhum dos dois, default %SystemDrive%.
 func sensorVolumeLetter(cfg *SensorConfig) (string, error) {
-	raw := strings.TrimSpace(cfg.Options.String("drive", "disk", "volume", "mountPoint"))
+	raw := sensorTargetOption(cfg, "drive", "disk", "volume", "mountPoint")
 	if raw == "" {
 		raw = strings.TrimSpace(os.Getenv("SystemDrive"))
 	}

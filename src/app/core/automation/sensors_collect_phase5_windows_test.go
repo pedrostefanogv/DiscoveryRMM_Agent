@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -197,6 +198,56 @@ func TestComputeDiskIOMetrics(t *testing.T) {
 	})
 }
 
+func TestSensorDiskTargetPrecedence(t *testing.T) {
+	// O default do DiskIo é o %SystemDrive%. O valor sentinela abaixo (número
+	// direto de disco) só é usado quando options.disk e Policy.Target estão
+	// vazios, evitando depender do disco real do host.
+	t.Setenv("SystemDrive", "5")
+	cases := []struct {
+		name       string
+		target     string
+		options    string
+		wantNumber uint32
+		wantKey    string
+	}{
+		{name: "options vencem Policy.Target", target: "3", options: `{"disk":"2"}`, wantNumber: 2, wantKey: "PhysicalDrive2"},
+		{name: "alias drive vence Policy.Target", target: "3", options: `{"drive":"4"}`, wantNumber: 4, wantKey: "PhysicalDrive4"},
+		{name: "Policy.Target quando options vazio", target: "3", options: "", wantNumber: 3, wantKey: "PhysicalDrive3"},
+		{name: "options em branco cai para Policy.Target", target: "PhysicalDrive6", options: `{"disk":"   "}`, wantNumber: 6, wantKey: "PhysicalDrive6"},
+		{name: "default usa SystemDrive sem options nem Target", target: "", options: "", wantNumber: 5, wantKey: "PhysicalDrive5"},
+		{name: "options em branco sem Target usa default", target: "", options: `{"disk":"  "}`, wantNumber: 5, wantKey: "PhysicalDrive5"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			cfg := newSensorCollectConfig(SensorTypeDiskIO, testCase.target, testCase.options, 5*time.Second)
+			number, key, err := resolveSensorDiskTarget(context.Background(), &cfg)
+			if err != nil {
+				t.Fatalf("resolveSensorDiskTarget: %v", err)
+			}
+			if number != testCase.wantNumber || key != testCase.wantKey {
+				t.Fatalf("resolveSensorDiskTarget = (%d, %q), want (%d, %q)", number, key, testCase.wantNumber, testCase.wantKey)
+			}
+		})
+	}
+}
+
+func TestSensorDiskTargetRawDefaults(t *testing.T) {
+	t.Run("SystemDrive", func(t *testing.T) {
+		t.Setenv("SystemDrive", "D:")
+		cfg := newSensorCollectConfig(SensorTypeDiskIO, "", "", 5*time.Second)
+		if got := sensorDiskTargetRaw(&cfg); got != "D:" {
+			t.Fatalf("sensorDiskTargetRaw = %q, want D:", got)
+		}
+	})
+	t.Run("sem SystemDrive usa C:", func(t *testing.T) {
+		t.Setenv("SystemDrive", "")
+		cfg := newSensorCollectConfig(SensorTypeDiskIO, "", "", 5*time.Second)
+		if got := sensorDiskTargetRaw(&cfg); got != "C:" {
+			t.Fatalf("sensorDiskTargetRaw = %q, want C:", got)
+		}
+	})
+}
+
 // ── SMART ──
 
 // buildSmartBlock monta um bloco SMART de 512 bytes com os atributos pedidos.
@@ -323,6 +374,259 @@ func TestBuildSmartStatusCollection(t *testing.T) {
 	})
 }
 
+func TestCollectSmartStatusSamplesTargetPrecedence(t *testing.T) {
+	output := `{"disks":[` +
+		`{"deviceId":"0","name":"Disco A","health":"Healthy","temperature":40,"powerOnHours":100},` +
+		`{"deviceId":"1","name":"Disco B","health":"Warning","temperature":55,"powerOnHours":200}` +
+		`],"smart":[]}`
+	calls := 0
+	run := func(_ context.Context, _ time.Duration, script string) (string, error) {
+		calls++
+		if script != sensorSmartScript {
+			t.Fatalf("script inesperado: %q", script)
+		}
+		return output, nil
+	}
+	cases := []struct {
+		name       string
+		target     string
+		options    string
+		wantKey    string
+		wantStatus string
+		wantTemp   float64
+	}{
+		{name: "options vencem Policy.Target", target: "1", options: `{"disk":"0"}`, wantKey: "Disco A", wantStatus: "Healthy", wantTemp: 40},
+		{name: "Policy.Target quando options vazio", target: "1", options: "", wantKey: "Disco B", wantStatus: "Warning", wantTemp: 55},
+		{name: "default agrega todos e pior vence", target: "", options: "", wantKey: "", wantStatus: "Warning", wantTemp: 55},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			cfg := newSensorCollectConfig(SensorTypeSmartStatus, testCase.target, testCase.options, 5*time.Second)
+			collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, nil)
+			if len(collections) != 1 {
+				t.Fatalf("collections = %d, want 1", len(collections))
+			}
+			collection := collections[0]
+			if collection.Err != "" {
+				t.Fatalf("erro inesperado: %s", collection.Err)
+			}
+			if collection.TargetKey != testCase.wantKey {
+				t.Fatalf("targetKey = %q, want %q", collection.TargetKey, testCase.wantKey)
+			}
+			if collection.Measure.SmartStatus == nil || *collection.Measure.SmartStatus != testCase.wantStatus {
+				t.Fatalf("smartStatus = %v, want %q", collection.Measure.SmartStatus, testCase.wantStatus)
+			}
+			if collection.Measure.TemperatureC == nil || *collection.Measure.TemperatureC != testCase.wantTemp {
+				t.Fatalf("temperatureC = %v, want %v", collection.Measure.TemperatureC, testCase.wantTemp)
+			}
+		})
+	}
+	if calls != len(cases) {
+		t.Fatalf("execucoes do script = %d, want %d", calls, len(cases))
+	}
+}
+
+func TestSensorResolveVolumeDiskNumberInjected(t *testing.T) {
+	cfg := newSensorCollectConfig(SensorTypeSmartStatus, "", "", 5*time.Second)
+
+	t.Run("caminho nativo vence e nao chama PowerShell", func(t *testing.T) {
+		lookupCalls := 0
+		runCalls := 0
+		number, err := sensorResolveVolumeDiskNumber(context.Background(), &cfg, " c ", "", func(letter string) (uint32, bool) {
+			lookupCalls++
+			if letter != "C" {
+				t.Fatalf("letra consultada = %q, want C", letter)
+			}
+			return 2, true
+		}, func(context.Context, time.Duration, string) (string, error) {
+			runCalls++
+			return "", nil
+		})
+		if err != nil || number != 2 {
+			t.Fatalf("sensorResolveVolumeDiskNumber = (%d, %v), want (2, nil)", number, err)
+		}
+		if lookupCalls != 1 || runCalls != 0 {
+			t.Fatalf("lookup=%d run=%d, want 1/0", lookupCalls, runCalls)
+		}
+	})
+
+	t.Run("fallback PowerShell quando o IOCTL falha", func(t *testing.T) {
+		runCalls := 0
+		number, err := sensorResolveVolumeDiskNumber(context.Background(), &cfg, "c", "C:", func(string) (uint32, bool) {
+			return 0, false
+		}, func(_ context.Context, _ time.Duration, script string) (string, error) {
+			runCalls++
+			if !strings.Contains(script, "Get-Partition -DriveLetter 'C'") {
+				t.Fatalf("script sem Get-Partition da letra C: %s", script)
+			}
+			return "aviso\n3\n", nil
+		})
+		if err != nil || number != 3 {
+			t.Fatalf("sensorResolveVolumeDiskNumber = (%d, %v), want (3, nil)", number, err)
+		}
+		if runCalls != 1 {
+			t.Fatalf("PowerShell chamado %d vezes, want 1", runCalls)
+		}
+	})
+
+	t.Run("erro do PowerShell vira erro de mapeamento", func(t *testing.T) {
+		_, err := sensorResolveVolumeDiskNumber(context.Background(), &cfg, "C", "C:", func(string) (uint32, bool) {
+			return 0, false
+		}, func(context.Context, time.Duration, string) (string, error) {
+			return "", errors.New("falha simulada")
+		})
+		if err == nil || !strings.Contains(err.Error(), "nao foi possivel mapear o volume C:") {
+			t.Fatalf("erro = %v, want falha de mapeamento do volume C:", err)
+		}
+	})
+
+	t.Run("saida nao numerica vira erro explicito", func(t *testing.T) {
+		_, err := sensorResolveVolumeDiskNumber(context.Background(), &cfg, "C", "C:", func(string) (uint32, bool) {
+			return 0, false
+		}, func(context.Context, time.Duration, string) (string, error) {
+			return "nao e numero", nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "mapeamento do volume C:") {
+			t.Fatalf("erro = %v, want erro de mapeamento", err)
+		}
+	})
+}
+
+func TestSensorSmartSelectionVolumeLetter(t *testing.T) {
+	disks := []sensorPhysicalDiskInfo{
+		{DeviceID: "0", Name: "Disco A", Health: "Healthy"},
+		{DeviceID: "1", Name: "Disco B", Health: "Warning"},
+	}
+	cases := []struct {
+		name         string
+		target       string
+		resolveTo    uint32
+		wantResolved int
+		wantLetter   string
+		wantIDs      string
+	}{
+		{name: "C: mapeia para o disco 1", target: "C:", resolveTo: 1, wantResolved: 1, wantLetter: "C", wantIDs: "1"},
+		{name: "C sem dois-pontos", target: "C", resolveTo: 1, wantResolved: 1, wantLetter: "C", wantIDs: "1"},
+		{name: "letra minuscula com barra", target: `c:\`, resolveTo: 0, wantResolved: 1, wantLetter: "C", wantIDs: "0"},
+		{name: "numero direto nao chama resolvedor", target: "1", wantResolved: 0, wantIDs: "1"},
+		{name: "PhysicalDrive nao chama resolvedor", target: "PhysicalDrive0", wantResolved: 0, wantIDs: "0"},
+		{name: "DeviceID nao chama resolvedor", target: "0", wantResolved: 0, wantIDs: "0"},
+		{name: "nome nao chama resolvedor", target: "Disco B", wantResolved: 0, wantIDs: "1"},
+		{name: "vazio devolve todos", target: "", wantResolved: 0, wantIDs: "0,1"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			calls := 0
+			letters := ""
+			resolver := func(_ context.Context, _ *SensorConfig, letter string) (uint32, error) {
+				calls++
+				letters = letter
+				return testCase.resolveTo, nil
+			}
+			selected, err := sensorSmartSelection(context.Background(), nil, disks, testCase.target, resolver)
+			if err != nil {
+				t.Fatalf("sensorSmartSelection: %v", err)
+			}
+			if calls != testCase.wantResolved || letters != testCase.wantLetter {
+				t.Fatalf("resolvedor: chamadas=%d letra=%q, want %d/%q", calls, letters, testCase.wantResolved, testCase.wantLetter)
+			}
+			ids := make([]string, 0, len(selected))
+			for _, disk := range selected {
+				ids = append(ids, disk.DeviceID)
+			}
+			if strings.Join(ids, ",") != testCase.wantIDs {
+				t.Fatalf("discos selecionados = %v, want %s", ids, testCase.wantIDs)
+			}
+		})
+	}
+
+	t.Run("erro do resolvedor e propagado", func(t *testing.T) {
+		resolver := func(context.Context, *SensorConfig, string) (uint32, error) {
+			return 0, errors.New("volume Z nao encontrado")
+		}
+		if _, err := sensorSmartSelection(context.Background(), nil, disks, "Z:", resolver); err == nil {
+			t.Fatal("erro do resolvedor deveria ser propagado")
+		}
+	})
+}
+
+func TestCollectSmartStatusSamplesVolumeLetter(t *testing.T) {
+	output := `{"disks":[` +
+		`{"deviceId":"0","name":"Disco A","health":"Healthy","temperature":40,"powerOnHours":100},` +
+		`{"deviceId":"1","name":"Disco B","health":"Warning","temperature":55,"powerOnHours":200}` +
+		`],"smart":[]}`
+	run := func(_ context.Context, _ time.Duration, script string) (string, error) {
+		if script != sensorSmartScript {
+			t.Fatalf("script inesperado: %q", script)
+		}
+		return output, nil
+	}
+	cases := []struct {
+		name         string
+		target       string
+		options      string
+		wantKey      string
+		wantStatus   string
+		wantResolved int
+		wantLetter   string
+	}{
+		{name: "Policy.Target C: seleciona o disco da letra", target: "C:", options: "", wantKey: "Disco B", wantStatus: "Warning", wantResolved: 1, wantLetter: "C"},
+		{name: "Policy.Target C sem dois-pontos", target: "C", options: "", wantKey: "Disco B", wantStatus: "Warning", wantResolved: 1, wantLetter: "C"},
+		{name: "Policy.Target com barra", target: `c:\`, options: "", wantKey: "Disco B", wantStatus: "Warning", wantResolved: 1, wantLetter: "C"},
+		{name: "options.disk com letra vence Target numerico", target: "0", options: `{"disk":"C:"}`, wantKey: "Disco B", wantStatus: "Warning", wantResolved: 1, wantLetter: "C"},
+		{name: "options numerica vence Target com letra", target: "C:", options: `{"disk":"0"}`, wantKey: "Disco A", wantStatus: "Healthy", wantResolved: 0},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			calls := 0
+			letters := ""
+			resolver := func(_ context.Context, _ *SensorConfig, letter string) (uint32, error) {
+				calls++
+				letters = letter
+				return 1, nil
+			}
+			cfg := newSensorCollectConfig(SensorTypeSmartStatus, testCase.target, testCase.options, 5*time.Second)
+			collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, resolver)
+			if len(collections) != 1 {
+				t.Fatalf("collections = %d, want 1", len(collections))
+			}
+			collection := collections[0]
+			if collection.Err != "" {
+				t.Fatalf("erro inesperado: %s", collection.Err)
+			}
+			if collection.TargetKey != testCase.wantKey {
+				t.Fatalf("targetKey = %q, want %q", collection.TargetKey, testCase.wantKey)
+			}
+			if collection.Measure.SmartStatus == nil || *collection.Measure.SmartStatus != testCase.wantStatus {
+				t.Fatalf("smartStatus = %v, want %q", collection.Measure.SmartStatus, testCase.wantStatus)
+			}
+			if calls != testCase.wantResolved || letters != testCase.wantLetter {
+				t.Fatalf("resolvedor: chamadas=%d letra=%q, want %d/%q", calls, letters, testCase.wantResolved, testCase.wantLetter)
+			}
+		})
+	}
+
+	t.Run("letra sem disco correspondente vira erro explicito", func(t *testing.T) {
+		resolver := func(context.Context, *SensorConfig, string) (uint32, error) { return 9, nil }
+		cfg := newSensorCollectConfig(SensorTypeSmartStatus, "C:", "", 5*time.Second)
+		collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, resolver)
+		if len(collections) != 1 || !strings.Contains(collections[0].Err, "nenhum disco fisico corresponde ao alvo") {
+			t.Fatalf("collections = %+v, want erro de alvo sem disco correspondente", collections)
+		}
+	})
+
+	t.Run("erro de mapeamento da letra vira erro de coleta", func(t *testing.T) {
+		resolver := func(context.Context, *SensorConfig, string) (uint32, error) {
+			return 0, errors.New("falha ao mapear C:")
+		}
+		cfg := newSensorCollectConfig(SensorTypeSmartStatus, "C:", "", 5*time.Second)
+		collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, resolver)
+		if len(collections) != 1 || collections[0].Err != "falha ao mapear C:" {
+			t.Fatalf("collections = %+v, want erro de mapeamento", collections)
+		}
+	})
+}
+
 // ── BitLocker ──
 
 func TestMapBitLockerStatus(t *testing.T) {
@@ -411,6 +715,56 @@ func TestSensorVolumeLetter(t *testing.T) {
 			t.Fatalf("options %q = %q, %v; want %q", testCase.options, got, err, testCase.want)
 		}
 	}
+}
+
+func TestSensorVolumeLetterPrecedence(t *testing.T) {
+	cases := []struct {
+		name    string
+		target  string
+		options string
+		want    string
+		wantErr bool
+	}{
+		{name: "options vencem Policy.Target", target: "D:", options: `{"drive":"e:"}`, want: "E:"},
+		{name: "alias disk vence Policy.Target", target: "D:", options: `{"disk":"f"}`, want: "F:"},
+		{name: "Policy.Target quando options vazio", target: "d:", options: "", want: "D:"},
+		{name: "options em branco cai para Policy.Target", target: "D:", options: `{"drive":"  "}`, want: "D:"},
+		{name: "Policy.Target invalido vira erro", target: "Volume{1}", options: "", wantErr: true},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			cfg := newSensorCollectConfig(SensorTypeBitLocker, testCase.target, testCase.options, 5*time.Second)
+			got, err := sensorVolumeLetter(&cfg)
+			if testCase.wantErr {
+				if err == nil {
+					t.Fatalf("alvo %q deveria falhar", testCase.target)
+				}
+				return
+			}
+			if err != nil || got != testCase.want {
+				t.Fatalf("sensorVolumeLetter = %q, %v; want %q", got, err, testCase.want)
+			}
+		})
+	}
+}
+
+func TestSensorVolumeLetterDefaults(t *testing.T) {
+	t.Run("SystemDrive sem options nem Target", func(t *testing.T) {
+		t.Setenv("SystemDrive", "F:")
+		cfg := newSensorCollectConfig(SensorTypeBitLocker, "", "", 5*time.Second)
+		got, err := sensorVolumeLetter(&cfg)
+		if err != nil || got != "F:" {
+			t.Fatalf("sensorVolumeLetter = %q, %v; want F:", got, err)
+		}
+	})
+	t.Run("sem SystemDrive usa C:", func(t *testing.T) {
+		t.Setenv("SystemDrive", "")
+		cfg := newSensorCollectConfig(SensorTypeBitLocker, "", "", 5*time.Second)
+		got, err := sensorVolumeLetter(&cfg)
+		if err != nil || got != "C:" {
+			t.Fatalf("sensorVolumeLetter = %q, %v; want C:", got, err)
+		}
+	})
 }
 
 // ── Event log ──
