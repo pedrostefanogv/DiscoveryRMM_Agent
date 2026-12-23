@@ -402,7 +402,7 @@ func TestCollectSmartStatusSamplesTargetPrecedence(t *testing.T) {
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			cfg := newSensorCollectConfig(SensorTypeSmartStatus, testCase.target, testCase.options, 5*time.Second)
-			collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, nil)
+			collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, nil, nil)
 			if len(collections) != 1 {
 				t.Fatalf("collections = %d, want 1", len(collections))
 			}
@@ -423,6 +423,34 @@ func TestCollectSmartStatusSamplesTargetPrecedence(t *testing.T) {
 	}
 	if calls != len(cases) {
 		t.Fatalf("execucoes do script = %d, want %d", calls, len(cases))
+	}
+}
+
+func TestCollectSmartStatusSamples_FillsMissingNvmeHoursWithoutTouchingWmiValue(t *testing.T) {
+	output := `{"disks":[` +
+		`{"deviceId":"2","name":"Samsung SSD 980","health":"Healthy","temperature":40,"powerOnHours":null},` +
+		`{"deviceId":"0","name":"HDD","health":"Healthy","temperature":30,"powerOnHours":120}` +
+		`],"smart":[]}`
+	run := func(_ context.Context, _ time.Duration, _ string) (string, error) { return output, nil }
+	var readCalls []int
+	reader := func(diskIndex int) (int, bool) {
+		readCalls = append(readCalls, diskIndex)
+		if diskIndex == 2 {
+			return 19746, true
+		}
+		return 0, false
+	}
+	cfg := newSensorCollectConfig(SensorTypeSmartStatus, "", "", 5*time.Second)
+
+	collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, nil, reader)
+	if len(collections) != 1 || collections[0].Err != "" {
+		t.Fatalf("colecao inesperada: %+v", collections)
+	}
+	if collections[0].Measure.PowerOnHours == nil || *collections[0].Measure.PowerOnHours != 19746 {
+		t.Fatalf("powerOnHours = %v, want 19746 (fallback NVMe)", collections[0].Measure.PowerOnHours)
+	}
+	if len(readCalls) != 1 || readCalls[0] != 2 {
+		t.Fatalf("reader chamado para %v, want apenas disco 2 (disco 0 ja tinha horas no WMI)", readCalls)
 	}
 }
 
@@ -586,7 +614,7 @@ func TestCollectSmartStatusSamplesVolumeLetter(t *testing.T) {
 				return 1, nil
 			}
 			cfg := newSensorCollectConfig(SensorTypeSmartStatus, testCase.target, testCase.options, 5*time.Second)
-			collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, resolver)
+			collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, resolver, nil)
 			if len(collections) != 1 {
 				t.Fatalf("collections = %d, want 1", len(collections))
 			}
@@ -609,7 +637,7 @@ func TestCollectSmartStatusSamplesVolumeLetter(t *testing.T) {
 	t.Run("letra sem disco correspondente vira erro explicito", func(t *testing.T) {
 		resolver := func(context.Context, *SensorConfig, string) (uint32, error) { return 9, nil }
 		cfg := newSensorCollectConfig(SensorTypeSmartStatus, "C:", "", 5*time.Second)
-		collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, resolver)
+		collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, resolver, nil)
 		if len(collections) != 1 || !strings.Contains(collections[0].Err, "nenhum disco fisico corresponde ao alvo") {
 			t.Fatalf("collections = %+v, want erro de alvo sem disco correspondente", collections)
 		}
@@ -620,7 +648,7 @@ func TestCollectSmartStatusSamplesVolumeLetter(t *testing.T) {
 			return 0, errors.New("falha ao mapear C:")
 		}
 		cfg := newSensorCollectConfig(SensorTypeSmartStatus, "C:", "", 5*time.Second)
-		collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, resolver)
+		collections := collectSmartStatusSamplesWith(context.Background(), &cfg, run, resolver, nil)
 		if len(collections) != 1 || collections[0].Err != "falha ao mapear C:" {
 			t.Fatalf("collections = %+v, want erro de mapeamento", collections)
 		}

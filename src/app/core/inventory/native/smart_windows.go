@@ -8,6 +8,7 @@ import (
 	"log"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -105,11 +106,10 @@ if ($result.Count -eq 0) { '[]' } else { $result | ConvertTo-Json -Depth 2 -Comp
 		}
 	}
 
-	// Fallback: Get-StorageReliabilityCounter requer privilégios admin/CIM e
-	// falha silenciosamente quando o agente roda sem elevação, deixando
-	// PowerOnHours zerado. Nesse caso, ler o atributo SMART 9 (power-on
-	// hours) diretamente via DeviceIoControl em \\.\PhysicalDriveN, que
-	// funciona sem admin na maioria das configurações.
+	// Fallback: Get-StorageReliabilityCounter pode vir vazio/zero para NVMe
+	// (ex.: Samsung 980) ou falhar silenciosamente sem privilégios. Nesse caso,
+	// ler ATA SMART 9 (SATA) ou o SMART/Health log do NVMe via DeviceIoControl
+	// em \\.\PhysicalDriveN.
 	needIoctlFallback := false
 	for _, sh := range result {
 		if sh.PowerOnHours <= 0 {
@@ -119,29 +119,30 @@ if ($result.Count -eq 0) { '[]' } else { $result | ConvertTo-Json -Depth 2 -Comp
 	}
 	if needIoctlFallback {
 		letterToIndex := driveLetterToDiskIndexWMI()
-		hoursByIndex := collectSmartPowerOnHoursWMICompat()
-		for letter, sh := range result {
-			if sh.PowerOnHours > 0 {
-				continue
-			}
-			if idxStr, ok := letterToIndex[letter]; ok {
-				idx := 0
-				for _, c := range idxStr {
-					if c < '0' || c > '9' {
-						idx = -1
-						break
-					}
-					idx = idx*10 + int(c-'0')
-				}
-				if idx >= 0 {
-					if h, ok := hoursByIndex[idx]; ok && h > 0 {
-						sh.PowerOnHours = h
-						result[letter] = sh
-					}
-				}
-			}
-		}
+		fillMissingSmartPowerOnHours(result, letterToIndex, ReadDiskPowerOnHours)
 	}
 
 	return result
+}
+
+// fillMissingSmartPowerOnHours completa só as letras sem horas com o fallback
+// (ATA/NVMe). Valores positivos já obtidos pelo WMI são preservados.
+func fillMissingSmartPowerOnHours(result map[string]SmartHealth, letterToIndex map[string]string, read func(int) (int, bool)) {
+	for letter, sh := range result {
+		if sh.PowerOnHours > 0 {
+			continue
+		}
+		idxStr, ok := letterToIndex[letter]
+		if !ok {
+			continue
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(idxStr))
+		if err != nil || idx < 0 {
+			continue
+		}
+		if hours, ok := read(idx); ok && hours > 0 {
+			sh.PowerOnHours = hours
+			result[letter] = sh
+		}
+	}
 }

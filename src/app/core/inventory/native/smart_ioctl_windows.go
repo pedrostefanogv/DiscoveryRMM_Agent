@@ -41,14 +41,13 @@ var (
 	procCloseHandle  = modkernel32Smart.NewProc("CloseHandle")
 )
 
-// collectSmartPowerOnHoursWMICompat returns a map of physical disk index -> power-on hours,
-// read directly from ATA SMART data via DeviceIoControl. Returns an empty map when the
-// system/disk does not support it (e.g. NVMe handled elsewhere, USB bridges, etc.).
-func collectSmartPowerOnHoursWMICompat() map[int]int {
+// collectSmartPowerOnHoursFallback returns physical disk index -> power-on hours,
+// read via ATA SMART (attribute 9) or, for NVMe, the SMART/Health log page. Empty
+// when neither protocol supports the read on that disk (e.g. some USB bridges).
+func collectSmartPowerOnHoursFallback() map[int]int {
 	result := make(map[int]int)
 	for idx := 0; idx < 16; idx++ {
-		hours := readSmartPowerOnHours(idx)
-		if hours > 0 {
+		if hours, ok := ReadDiskPowerOnHours(idx); ok && hours > 0 {
 			result[idx] = hours
 		}
 	}

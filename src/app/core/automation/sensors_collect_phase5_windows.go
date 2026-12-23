@@ -38,6 +38,7 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"discovery/app/core/inventory"
+	inventorynative "discovery/app/core/inventory/native"
 )
 
 // ── Defaults / tetos ──
@@ -736,10 +737,10 @@ func collectDiskIOFallbackPDH(ctx context.Context, windowMs int, targetKey strin
 //
 // Limitação: MSStorageDriver_FailurePredictData só existe para discos ATA/SATA
 // atrás de controladora que repassa o SMART; NVMe/RAID podem não expor nada
-// (nesse caso os campos ficam nil — "sem dado", nunca zero inventado). O IOCTL
-// SMART_RCV_DRIVE_DATA não é usado porque depende de structs
-// SENDCMDINPARAMS/ATA pass-through que falham justamente nos controladores
-// acima; o WMI cobre o mesmo dado com menos superfície.
+// nesse WMI. Quando o StorageReliabilityCounter não devolve horas positivas,
+// o fallback usa ATA SMART 9 (SATA) e o SMART/Health log do NVMe via
+// IOCTL_STORAGE_QUERY_PROPERTY. Se nenhum caminho expuser o valor, o campo fica
+// nil — "sem dado", nunca zero inventado.
 //
 // options.disk (ou Policy.Target, quando a opção está vazia) vazio = TODOS os
 // discos físicos e o PIOR estado vence. Para as
@@ -1061,7 +1062,7 @@ func buildSmartStatusCollectionWithResolver(ctx context.Context, cfg *SensorConf
 // collectSmartStatusSamples lê saúde/SMART dos discos físicos. Devolve UMA
 // amostra (agregado "pior vence" quando não há alvo), conforme o contrato.
 func collectSmartStatusSamples(ctx context.Context, cfg *SensorConfig) []sensorCollection {
-	return collectSmartStatusSamplesWith(ctx, cfg, runSensorPowerShell, nil)
+	return collectSmartStatusSamplesWith(ctx, cfg, runSensorPowerShell, nil, inventorynative.ReadDiskPowerOnHours)
 }
 
 // sensorSmartTarget resolve o alvo do SmartStatus: options.disk (aliases) vence
@@ -1070,10 +1071,11 @@ func sensorSmartTarget(cfg *SensorConfig) string {
 	return sensorTargetOption(cfg, "disk", "drive", "device", "physicalDrive")
 }
 
-// collectSmartStatusSamplesWith recebe o executor de PowerShell e o resolvedor
-// de letra de volume como dependências para os testes cobrirem a resolução do
-// alvo sem tocar em WMI/IOCTL. resolveVolume nil usa o resolvedor de produção.
-func collectSmartStatusSamplesWith(ctx context.Context, cfg *SensorConfig, run func(context.Context, time.Duration, string) (string, error), resolveVolume sensorSmartVolumeResolver) []sensorCollection {
+// collectSmartStatusSamplesWith recebe o executor de PowerShell, o resolvedor
+// de letra de volume e o leitor de horas por índice como dependências para os
+// testes cobrirem a coleta sem tocar em WMI/IOCTL. Nil usa o caminho legado
+// (sem fallback extra).
+func collectSmartStatusSamplesWith(ctx context.Context, cfg *SensorConfig, run func(context.Context, time.Duration, string) (string, error), resolveVolume sensorSmartVolumeResolver, readPowerOnHours func(int) (int, bool)) []sensorCollection {
 	target := sensorSmartTarget(cfg)
 	output, err := run(ctx, sensorCommandTimeout(cfg, sensorPowershellTimeout), sensorSmartScript)
 	if err != nil && strings.TrimSpace(output) == "" {
@@ -1085,6 +1087,24 @@ func collectSmartStatusSamplesWith(ctx context.Context, cfg *SensorConfig, run f
 	}
 	if len(report.Disks) == 0 {
 		return []sensorCollection{{Err: "nenhum disco fisico reportado pelo WMI"}}
+	}
+	// StorageReliabilityCounter não devolve PowerOnHours para vários NVMe (ex.:
+	// Samsung 980). O fallback compartilhado cobre ATA SMART 9 e NVMe Health.
+	if readPowerOnHours != nil {
+		for i := range report.Disks {
+			disk := &report.Disks[i]
+			if disk.PowerOnHours != nil && *disk.PowerOnHours > 0 {
+				continue
+			}
+			idx, err := strconv.Atoi(strings.TrimSpace(disk.DeviceID))
+			if err != nil || idx < 0 {
+				continue
+			}
+			if hours, ok := readPowerOnHours(idx); ok && hours > 0 {
+				value := float64(hours)
+				disk.PowerOnHours = &value
+			}
+		}
 	}
 	return []sensorCollection{buildSmartStatusCollectionWithResolver(ctx, cfg, report.Disks, smartByDisk, target, resolveVolume)}
 }
