@@ -1372,7 +1372,14 @@ Function DownloadAndRunStage2
    # Fallback chain:
    #  1. Dynamic: fetch expected hash from $PayloadUrl/sha256 (curl/certutil)
    #  2. Static:  use compile-time embedded hash (backward compat, rare)
-   #  3. None:    skip validation with warning
+   #  3. None:    aborta (fail-closed) — sem hash valido o stage2 nao executa
+   #
+   # ATENCAO ao escaping NSIS: o argumento do nsExec e uma string entre ASPAS
+   # SIMPLES do NSIS. Toda aspa simples do PowerShell precisa ser escrita como
+   # $\' (a string vazia '' vira $\'$\'), e um cifrao literal ($$) seguido
+   # de aspa fecha a regex assim: $$$\'. Sem esse cuidado o NSIS encerra a
+   # string no meio do comando, o PowerShell recebe -Command truncado
+   # ('The string is missing the terminator') e a instalacao cai em hash mismatch.
    # ────────────────────────────────────────────────────────────────────────────
    StrCpy $R8 "$R6\expected.sha256"
    nsExec::ExecToLog /OEM '"$SYSDIR\curl.exe" -f -L --retry 2 --connect-timeout 20 --output "$R8" "$PayloadUrl/sha256"'
@@ -1387,7 +1394,7 @@ Function DownloadAndRunStage2
       # Dynamic fetch failed — fall back to compile-time hash or skip
       ${If} $PayloadSha256 != ""
          DetailPrint "Validando integridade SHA256 do payload (hash estatico)..."
-         nsExec::ExecToLog /OEM '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$e = $\'$PayloadSha256$\'.Trim(); if ($$e -notmatch $\'^[0-9a-fA-F]{64}$$\') { exit 2 }; $$a = (Get-FileHash -LiteralPath $\'$R7$\' -Algorithm SHA256).Hash; if ($$a -ieq $$e) { exit 0 } else { exit 1 }"'
+         nsExec::ExecToLog /OEM '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$e = $\'$PayloadSha256$\'.Trim(); if ($$e -notmatch $\'^[0-9a-fA-F]{64}$$$\') { exit 2 }; $$a = (Get-FileHash -LiteralPath $\'$R7$\' -Algorithm SHA256).Hash; if ($$a -ieq $$e) { exit 0 } else { exit 1 }"'
          Pop $R0
          ${If} $R0 != 0
             MessageBox MB_ICONSTOP "Falha na validacao de integridade do payload (hash mismatch)."
@@ -1401,7 +1408,7 @@ Function DownloadAndRunStage2
       ${EndIf}
    ${Else}
       DetailPrint "Validando integridade SHA256 do payload..."
-      nsExec::ExecToLog /OEM '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$raw = ($\'\' + (Get-Content -LiteralPath $\'$R8$\' -Raw)).Trim(); $$e = ($$raw -split $\'\s+$\')[0]; if ($$e -notmatch $\'^[0-9a-fA-F]{64}$$\') { exit 2 }; $$a = (Get-FileHash -LiteralPath $\'$R7$\' -Algorithm SHA256).Hash; if ($$a -ieq $$e) { exit 0 } else { exit 1 }"'
+      nsExec::ExecToLog /OEM '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$raw = ($\'$\' + (Get-Content -LiteralPath $\'$R8$\' -Raw)).Trim(); $$e = ($$raw -split $\'\s+$\')[0]; if ($$e -notmatch $\'^[0-9a-fA-F]{64}$$$\') { exit 2 }; $$a = (Get-FileHash -LiteralPath $\'$R7$\' -Algorithm SHA256).Hash; if ($$a -ieq $$e) { exit 0 } else { exit 1 }"'
       Pop $R0
       ${If} $R0 != 0
          MessageBox MB_ICONSTOP "Falha na validacao de integridade do payload (hash mismatch)."
