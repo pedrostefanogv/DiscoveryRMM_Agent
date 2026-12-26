@@ -18,6 +18,7 @@ import (
 	"github.com/pion/webrtc/v4/pkg/media"
 
 	"discovery/app/core/netproxy"
+	"discovery/app/core/platform"
 	"discovery/app/core/remotesession/rdcleanpath"
 	"discovery/app/core/safego"
 	"discovery/app/core/screen"
@@ -748,15 +749,9 @@ func (m *Manager) handleBandwidth(payload map[string]any) (bool, string) {
 	defer m.mu.Unlock()
 
 	// Valida que a sessão existe (a política só se aplica a sessão viva).
-	if _, ok := m.sessions[sessionID]; !ok {
-		return false, "sessao nao encontrada"
-	}
-
-	screen, ok := m.screenSessions[sessionID]
+	s, ok := m.sessions[sessionID]
 	if !ok {
-		// Sessão sem stream de tela (terminal/arquivos): a política não se
-		// aplica. Não é erro — o viewer pode enviar antes de a tela subir.
-		return true, "sessao sem stream de tela: politica de banda ignorada"
+		return false, "sessao nao encontrada"
 	}
 
 	// Campos opcionais: -1/ausente = preserva o corrente.
@@ -765,15 +760,52 @@ func (m *Manager) handleBandwidth(payload map[string]any) (bool, string) {
 	autoStep := toFloat(payload["autoStepKbps"], -1)
 	serverMax := toFloat(payload["serverMaxKbps"], -1)
 	ceiling := toFloat(payload["ceilingKbps"], -1)
+	userAutoCap := toFloat(payload["userAutoCapKbps"], -1)
 
-	screen.ConfigureBandwidth(BandwidthGateConfig{
-		Mode:          BandwidthMode(mode),
-		CeilingKbps:   ceiling,
-		AutoMinKbps:   autoMin,
-		AutoMaxKbps:   autoMax,
-		AutoStepKbps:  autoStep,
-		ServerMaxKbps: serverMax,
-	})
+	bwCfg := BandwidthGateConfig{
+		Mode:            BandwidthMode(mode),
+		CeilingKbps:     ceiling,
+		AutoMinKbps:     autoMin,
+		AutoMaxKbps:     autoMax,
+		AutoStepKbps:    autoStep,
+		ServerMaxKbps:   serverMax,
+		UserAutoCapKbps: int(userAutoCap),
+	}
+
+	// Persiste no registro da sessão para evitar corrida quando PUT /bandwidth
+	// chega antes de runScreenSession registrar m.screenSessions[sessionID].
+	if s.Meta == nil {
+		s.Meta = make(map[string]any)
+	}
+	bwMap := map[string]any{"mode": mode}
+	if ceiling >= 0 {
+		bwMap["ceilingKbps"] = ceiling
+	}
+	if autoMin > 0 {
+		bwMap["autoMinKbps"] = autoMin
+	}
+	if autoMax > 0 {
+		bwMap["autoMaxKbps"] = autoMax
+	}
+	if autoStep > 0 {
+		bwMap["autoStepKbps"] = autoStep
+	}
+	if serverMax >= 0 {
+		bwMap["serverMaxKbps"] = serverMax
+	}
+	if userAutoCap >= 0 {
+		bwMap["userAutoCapKbps"] = userAutoCap
+	}
+	s.Meta["bandwidth"] = bwMap
+
+	screen, ok := m.screenSessions[sessionID]
+	if !ok {
+		// Sessão screen ainda inicializando (ou kind sem tela): política salva
+		// em s.Meta["bandwidth"] para aplicação atômica no runScreenSession.
+		return true, "politica de banda salva para aplicacao no inicio da tela"
+	}
+
+	screen.ConfigureBandwidth(bwCfg)
 
 	snap := screen.BandwidthSnapshot()
 	hardCap := 0
@@ -810,57 +842,62 @@ func (m *Manager) handleQuality(_ context.Context, payload map[string]any) (bool
 	if codec != "" {
 		s.Codec = codec
 	}
+	if s.Meta == nil {
+		s.Meta = make(map[string]any)
+	}
+	s.Meta["auto"] = autoMode
+	if autoMode {
+		s.ImageQuality = 0
+		if mf, ok := toFloat64(maxFpsVal); ok {
+			s.MaxFps = int(mf)
+		} else {
+			s.MaxFps = 0
+		}
+	} else {
+		if iq, ok := toFloat64(imageQuality); ok {
+			s.ImageQuality = int(iq)
+		} else {
+			s.ImageQuality = 0
+		}
+		if mf, ok := toFloat64(maxFpsVal); ok {
+			s.MaxFps = int(mf)
+		} else {
+			s.MaxFps = 0
+		}
+	}
 
 	// Propaga mudanca para a sessao ativa (SessionScreen)
 	if screen, ok := m.screenSessions[sessionID]; ok {
+		// Define modo manual/auto ANTES de SetQuality para garantir que SetProfile
+		// nunca sobrescreva a escada aprendida quando autoMode == true.
+		screen.SetManualMode(!autoMode)
 		screen.SetQuality(quality)
 		if codec != "" {
 			screen.SetCodec(codec)
 		}
-		// Fonte da verdade para o modo auto: o viewer envia `auto`. Manual
-		// desabilita a adaptação; auto volta a adaptar. Independente dos
-		// overrides de imagem/FPS (que podem ser aplicados no start).
-		screen.SetManualMode(!autoMode)
-		// Em modo Auto: limpa TODOS os overrides manuais e aplica a qualidade
-		// do perfil SEM o clamp manual (perfis vão de 25 a 92) — a adaptação
-		// automática continua ativa (adapt/downgrade).
-		// Em Manual: aplica overrides explícitos com clamp 10-90.
 		if autoMode {
-			s.ImageQuality = 0
-			// Volta ao AUTO (10-90 de 10 em 10): mantém a escada já aprendida
-			// (rede/host calibrados) ou re-semeia pela POTÊNCIA DA MÁQUINA se
-			// nunca houve adaptação. A imageQuality do payload é do PERFIL
-			// (ex. unlimited=75) e NÃO deve semear a escada automática — era
-			// uma das fontes do card travado em 75%.
 			screen.ResetAutoToProfile()
-			s.MaxFps = 0
 			screen.ClearMaxFps()
-			// FPS do perfil pode ser aplicado (não é a escada de imagem).
 			if mf, ok := toFloat64(maxFpsVal); ok {
 				screen.SetMaxFps(int(mf))
 			}
 		} else {
-			// Só aplica override se o valor veio explicitamente no payload
 			if iq, ok := toFloat64(imageQuality); ok {
-				s.ImageQuality = int(iq)
 				screen.SetImageQuality(int(iq))
 			} else {
-				s.ImageQuality = 0 // reset — volta ao perfil
 				screen.ClearImageQuality()
 			}
 			if mf, ok := toFloat64(maxFpsVal); ok {
-				s.MaxFps = int(mf)
 				screen.SetMaxFps(int(mf))
 			} else {
-				s.MaxFps = 0 // reset — volta ao perfil
 				screen.ClearMaxFps()
 			}
 		}
 		log.Printf("[remote-session] qualidade alterada: sessionId=%s quality=%s codec=%s imageQ=%d maxFps=%d auto=%v\n",
 			sessionID, quality, codec, s.ImageQuality, s.MaxFps, autoMode)
 	} else {
-		log.Printf("[remote-session] qualidade alterada no registro, mas sessao screen nao encontrada: sessionId=%s\n",
-			sessionID)
+		log.Printf("[remote-session] qualidade pendente salva no registro (screen ainda iniciando): sessionId=%s quality=%s codec=%s imageQ=%d maxFps=%d auto=%v\n",
+			sessionID, quality, codec, s.ImageQuality, s.MaxFps, autoMode)
 	}
 
 	m.publishEvent(sessionID, "quality_changed", map[string]string{
@@ -1131,6 +1168,10 @@ func (m *Manager) handleControlFrame(session *Session, data []byte) {
 	switch env.Type {
 	case ControlTypePing:
 		m.sendControl(session, ControlTypePong, nil)
+	case ControlTypeRttPing:
+		if ts, ok := toFloat64(env.Payload["ts"]); ok {
+			m.sendRttPong(session.ID, ts)
+		}
 	case ControlTypeKeyframe:
 		if screenSession := m.screenSessionFor(session.ID); screenSession != nil {
 			screenSession.RequestKeyFrame()
@@ -1218,6 +1259,27 @@ func (m *Manager) handleControlFrame(session *Session, data []byte) {
 	}
 }
 
+// sendRttPong responde a {"type":"rtt-ping","ts":<num>} com {"type":"rtt-pong","ts":<num>}
+// pelo DataChannel "control" (quando aberto) e pelo subject NATS .event, garantindo
+// medição de RTT sem clock skew tanto em WebRTC quanto em NATS.
+func (m *Manager) sendRttPong(sessionID string, ts float64) {
+	raw, err := json.Marshal(map[string]any{
+		"type": "rtt-pong",
+		"ts":   ts,
+	})
+	if err != nil {
+		return
+	}
+	if ws := m.webRtcSessionFor(sessionID); ws != nil {
+		if stack := ws.MediaStack(); stack != nil && stack.IsConnected() {
+			_ = stack.Send(WebRtcChannelControl, raw)
+		}
+	}
+	if m.natsStream != nil {
+		_ = m.natsStream.PublishRawEvent(sessionID, raw)
+	}
+}
+
 // sameSessionID compara ids de sessão tolerando hífens e caixa.
 func sameSessionID(a, b string) bool {
 	norm := func(s string) string {
@@ -1285,9 +1347,8 @@ func (m *Manager) sendControl(session *Session, typ string, payload map[string]a
 //
 // Ausente ou inválido: mantém o default do agent (modo hd, sem teto) e apenas
 // registra no log — uma política malformada não pode derrubar a sessão.
-func applyBandwidthPolicy(screenSession *SessionScreen, session *Session) {
-	raw, ok := session.Meta["bandwidth"]
-	if !ok || raw == nil {
+func applyBandwidthPolicy(screenSession *SessionScreen, raw any) {
+	if raw == nil {
 		return // sem política: default do agent (sem teto)
 	}
 	block, ok := raw.(map[string]any)
@@ -1305,12 +1366,13 @@ func applyBandwidthPolicy(screenSession *SessionScreen, session *Session) {
 	}
 
 	cfg := BandwidthGateConfig{
-		Mode:          BandwidthMode(mode),
-		CeilingKbps:   toFloat(block["ceilingKbps"], -1),
-		AutoMinKbps:   toFloat(block["autoMinKbps"], -1),
-		AutoMaxKbps:   toFloat(block["autoMaxKbps"], -1),
-		AutoStepKbps:  toFloat(block["autoStepKbps"], -1),
-		ServerMaxKbps: toFloat(block["serverMaxKbps"], -1),
+		Mode:            BandwidthMode(mode),
+		CeilingKbps:     toFloat(block["ceilingKbps"], -1),
+		AutoMinKbps:     toFloat(block["autoMinKbps"], -1),
+		AutoMaxKbps:     toFloat(block["autoMaxKbps"], -1),
+		AutoStepKbps:    toFloat(block["autoStepKbps"], -1),
+		ServerMaxKbps:   toFloat(block["serverMaxKbps"], -1),
+		UserAutoCapKbps: int(toFloat(block["userAutoCapKbps"], -1)),
 	}
 	screenSession.ConfigureBandwidth(cfg)
 
@@ -1319,8 +1381,57 @@ func applyBandwidthPolicy(screenSession *SessionScreen, session *Session) {
 	if screenSession.bandwidthGate != nil {
 		hardCap = screenSession.bandwidthGate.HardCapKbps()
 	}
-	log.Printf("[remote-session] bandwidth aplicado: mode=%s tetoAutoLegadoKbps=%.0f tetoDuroKbps=%d serverMax=%.0f\n",
-		snap.Mode, snap.CeilingKbps, hardCap, cfg.ServerMaxKbps)
+	log.Printf("[remote-session] bandwidth aplicado: mode=%s tetoAutoLegadoKbps=%.0f tetoDuroKbps=%d serverMax=%.0f userAutoCap=%d\n",
+		snap.Mode, snap.CeilingKbps, hardCap, cfg.ServerMaxKbps, cfg.UserAutoCapKbps)
+}
+
+// attachAndConfigureScreenSession aplica atomicamente o snapshot de overrides
+// pendentes (qualidade, codec, auto, bandwidth, tileMode, cursorSeparate) e
+// registra screenSession em m.screenSessions sob um único m.mu.Lock(), evitando
+// corrida de mapa em session.Meta e sobrescrita por comandos simultâneos.
+func (m *Manager) attachAndConfigureScreenSession(session *Session, screenSession *SessionScreen) (tileMode, cursorSeparate bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	initQuality := session.Quality
+	initCodec := session.Codec
+	initImageQ := session.ImageQuality
+	initMaxFps := session.MaxFps
+	autoStart := true
+	if a, ok := session.Meta["auto"].(bool); ok {
+		autoStart = a
+	}
+	initBandwidth := session.Meta["bandwidth"]
+	tileMode = true
+	if tm, ok := session.Meta["tileMode"].(bool); ok {
+		tileMode = tm
+	}
+	cursorSeparate = true
+	if cs, ok := session.Meta["cursorSeparate"].(bool); ok {
+		cursorSeparate = cs
+	}
+
+	screenSession.SetManualMode(!autoStart)
+	screenSession.SetQuality(initQuality)
+	screenSession.SetCodec(initCodec)
+	if initImageQ > 0 && !autoStart {
+		screenSession.SetImageQuality(initImageQ)
+	} else if autoStart {
+		screenSession.SetImageQualityAuto(SeedAutoImageQuality())
+	}
+	if initMaxFps > 0 {
+		screenSession.SetMaxFps(initMaxFps)
+	} else if initQuality == "unlimited" {
+		screenSession.SetMaxFps(0)
+	}
+	screenSession.SetTileMode(tileMode)
+	applyBandwidthPolicy(screenSession, initBandwidth)
+	screenSession.SetCursorSeparate(cursorSeparate)
+
+	// Só registra em m.screenSessions DEPOIS de concluir a configuração inicial
+	// para que handleQuality/handleBandwidth concorrentes não sejam sobrescritos.
+	m.screenSessions[session.ID] = screenSession
+	return tileMode, cursorSeparate
 }
 
 func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
@@ -1331,14 +1442,20 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 		return
 	}
 
-	log.Printf("[remote-session-screen] iniciando screen capturer para sessao %s (quality=%s codec=%s)\n",
-		session.ID, session.Quality, session.Codec)
-
-	// Seleção de monitor opcional via payload (Meta["monitorIndex"]). Fallback 0 (primário).
+	m.mu.RLock()
+	logQuality := session.Quality
+	logCodec := session.Codec
 	monitorIndex := 0
 	if idx, ok := session.Meta["monitorIndex"].(float64); ok && int(idx) >= 0 {
 		monitorIndex = int(idx)
 	}
+	m.mu.RUnlock()
+
+	log.Printf("[remote-session-screen] iniciando screen capturer para sessao %s (quality=%s codec=%s)\n",
+		session.ID, logQuality, logCodec)
+
+	// Pré-aquece o sampler de CPU fora de m.mu antes de semear o modo Auto.
+	platform.WarmupCPUSampler(250 * time.Millisecond)
 
 	screenSession, err := NewSessionScreenMonitor(session.ID, m.natsStream, monitorIndex)
 	if err != nil {
@@ -1359,68 +1476,13 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 		}
 	}
 
-	// Registra referencia para permitir handleQuality propagar mudancas
-	m.mu.Lock()
-	m.screenSessions[session.ID] = screenSession
-	m.mu.Unlock()
-
+	tileMode, cursorSeparate := m.attachAndConfigureScreenSession(session, screenSession)
 	defer func() {
 		m.mu.Lock()
 		delete(m.screenSessions, session.ID)
 		m.mu.Unlock()
 	}()
-
-	// Configura qualidade, codec, imagem e FPS.
-	// NOTA (qualidade): o backend NÃO envia "auto" no payload de start
-	// (RemoteSessionCommandHandlers) — tratá-lo como ausente significava
-	// sessão nascendo em MODO MANUAL com override do perfil (ex. unlimited
-	// = 75%) e a escada automática 10→90 nunca rodava: era o card travado
-	// em 75%. Sessão agora nasce em MODO AUTO por padrão: a escada parte da
-	// POTÊNCIA DA MÁQUINA (CPU/memória/núcleos) e refina de 10 em 10 com as
-	// netstats do viewer. Modo manual só via comando quality (auto=false).
-	autoStart := true
-	if a, ok := session.Meta["auto"].(bool); ok {
-		autoStart = a
-	}
-	screenSession.SetQuality(session.Quality)
-	screenSession.SetCodec(session.Codec)
-	screenSession.SetManualMode(!autoStart)
-	if session.ImageQuality > 0 && !autoStart {
-		// Override manual EXPLÍCITO (comando quality auto=false) — clampa 10-90.
-		screenSession.SetImageQuality(session.ImageQuality)
-	} else if autoStart {
-		// Semente automática pelo poder/carga da máquina (10-90, de 10 em 10).
-		screenSession.SetImageQualityAuto(SeedAutoImageQuality())
-	}
-	// FPS: >0 = máximo; 0 = sem limite (perfil "unlimited"). No modo auto o
-	// limite do perfil (payload) é o desejado; 0 = captura sem throttle.
-	if session.MaxFps > 0 {
-		screenSession.SetMaxFps(session.MaxFps)
-	} else if session.Quality == "unlimited" {
-		screenSession.SetMaxFps(0) // sem limite
-	}
-	// Modo tile-based (otimização de banda) — ATIVADO POR PADRÃO.
-	// Pode ser desligado explicitamente via payload Meta["tileMode"]:false.
-	tileMode := true
-	if tm, ok := session.Meta["tileMode"].(bool); ok {
-		tileMode = tm
-	}
-	screenSession.SetTileMode(tileMode)
 	log.Printf("[remote-session-screen] tile-mode=%v para sessao %s\n", tileMode, session.ID)
-
-	// ── Política de TETO DE BANDA (opcional, vinda do servidor no start) ──
-	// Ausente = default do agent (sem teto): preserva o comportamento anterior.
-	// A política pode ser trocada em runtime pelo canal .control (ação
-	// "bandwidth"), que é como a janela do visualizador alterna Auto/HD/Manual.
-	applyBandwidthPolicy(screenSession, session)
-
-	// Cursor separado (P2) — ATIVADO POR PADRÃO: frame sem cursor + subject .cursor.
-	// Desligar via Meta["cursorSeparate"]:false.
-	cursorSeparate := true
-	if cs, ok := session.Meta["cursorSeparate"].(bool); ok {
-		cursorSeparate = cs
-	}
-	screenSession.SetCursorSeparate(cursorSeparate)
 	log.Printf("[remote-session-screen] cursor-separate=%v para sessao %s\n", cursorSeparate, session.ID)
 
 	// Subscreve input do viewer (mouse/teclado + netstats + frame_ack p/ adaptação)
@@ -1429,6 +1491,9 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 	})
 	screenSession.inputCtrl.SetFrameAckHandler(func(seq uint32) {
 		screenSession.ObserveFrameAck(seq)
+	})
+	screenSession.inputCtrl.SetRttPingHandler(func(ts float64) {
+		m.sendRttPong(session.ID, ts)
 	})
 	// Teclas especiais (Ctrl+Alt+Del, Win+L, Alt+Tab...): publica o resultado no
 	// .event para feedback no viewer. Sem isso a SAS recusada pela política
@@ -1481,6 +1546,26 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 			return false
 		}
 		return stack.Send(WebRtcChannelMedia, data)
+	})
+	screenSession.SetWebRtcSendFrameNoSpill(func(data []byte) (bool, bool) {
+		ws := m.webRtcSessionFor(session.ID)
+		if ws == nil {
+			return false, false
+		}
+		stack := ws.MediaStack()
+		if stack == nil || !stack.IsConnected() {
+			return false, false
+		}
+		return stack.SendMediaNoSpill(data)
+	})
+	screenSession.SetWebRtcJitterObserver(func(jitterMs float64) {
+		ws := m.webRtcSessionFor(session.ID)
+		if ws == nil {
+			return
+		}
+		if stack := ws.MediaStack(); stack != nil {
+			stack.UpdatePlayoutDelayForJitter(jitterMs)
+		}
 	})
 	var lastCallbacksStack *WebRtcMediaStack
 	screenSession.SetWebRtcSendVideo(
@@ -2759,6 +2844,17 @@ func (m *Manager) handleWebRtcFrame(sessionID string, _ []byte) {
 // publique pelo data channel NÃO ganha um atalho que contorne essas checagens.
 // (Defesa em profundidade: o data channel não é um canal privilegiado.)
 func (m *Manager) handleWebRtcInput(sessionID string, input []byte) {
+	// Comandos de controle enviados pelo DataChannel "control" (ex.:
+	// {"action":"video-resume"}, {"action":"keyframe"}, {"type":"rtt-ping"})
+	// são roteados para handleControlFrame em vez do InputController.
+	if len(input) > 0 && input[0] == '{' {
+		if _, err := DecodeRemoteSessionControl(input); err == nil {
+			if session := m.sessionFor(sessionID); session != nil {
+				m.handleControlFrame(session, input)
+				return
+			}
+		}
+	}
 	sink := m.dataSinkFor(sessionID)
 	if sink.onInput == nil {
 		log.Printf("[remote-session-webrtc] input recebido sem sessão de tela ativa: session=%s bytes=%d\n",

@@ -5,6 +5,7 @@ package platform
 import (
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -19,6 +20,8 @@ var (
 type CPUSampler struct {
 	mu          sync.Mutex
 	initialized bool
+	hasSample   bool
+	lastPercent float64
 	lastIdle    uint64
 	lastKernel  uint64
 	lastUser    uint64
@@ -27,6 +30,22 @@ type CPUSampler struct {
 // NewCPUSampler cria um sampler com estado isolado.
 func NewCPUSampler() *CPUSampler {
 	return &CPUSampler{}
+}
+
+// Warmup garante que exista uma linha de base válida antes da primeira leitura
+// útil. Se o sampler ainda não foi inicializado, coleta o baseline inicial e,
+// caso wait > 0, aguarda esse intervalo (ex.: 250ms) para que o próximo
+// Sample() devolva um percentual real em vez de -1.
+func (s *CPUSampler) Warmup(wait time.Duration) {
+	s.mu.Lock()
+	alreadyInit := s.initialized
+	s.mu.Unlock()
+	if !alreadyInit {
+		_ = s.Sample()
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+	}
 }
 
 // Sample retorna o percentual de CPU (0-100) desde a última chamada.
@@ -54,6 +73,9 @@ func (s *CPUSampler) Sample() float64 {
 		s.lastKernel = kernelVal
 		s.lastUser = userVal
 		s.initialized = true
+		if s.hasSample {
+			return s.lastPercent
+		}
 		return -1
 	}
 
@@ -65,6 +87,11 @@ func (s *CPUSampler) Sample() float64 {
 	s.lastUser = userVal
 
 	if deltaTotal == 0 {
+		// Chamadas dentro do mesmo tick de clock do Windows (~15.6ms):
+		// preserva a última leitura válida em vez de devolver -1.
+		if s.hasSample {
+			return s.lastPercent
+		}
 		return -1
 	}
 
@@ -75,5 +102,7 @@ func (s *CPUSampler) Sample() float64 {
 	if percent > 100 {
 		percent = 100
 	}
+	s.lastPercent = percent
+	s.hasSample = true
 	return percent
 }

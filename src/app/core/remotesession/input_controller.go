@@ -144,6 +144,10 @@ type InputController struct {
 
 	// frameAckHandler recebe confirmações de pintura de frame do viewer (type "frame_ack").
 	frameAckHandler func(seq uint32)
+
+	// rttPingHandler responde a {"type":"rtt-ping","ts":<num>} recebidos via
+	// DataChannel 'control' ou .input para medição de RTT real sem clock skew.
+	rttPingHandler func(ts float64)
 }
 
 // logInputFailure registra a falha de injeção com agregação (1 linha/3s).
@@ -183,6 +187,13 @@ func (c *InputController) SetFrameAckHandler(fn func(seq uint32)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.frameAckHandler = fn
+}
+
+// SetRttPingHandler registra o receptor de pings de RTT (type "rtt-ping").
+func (c *InputController) SetRttPingHandler(fn func(ts float64)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rttPingHandler = fn
 }
 
 // NewInputController cria um controlador de input.
@@ -728,8 +739,17 @@ func (c *InputController) handleLegacyInput(data []byte) {
 	// hold (auto-repeat ~30/s) e netstats (2s) são silenciosos para não
 	// inundar o log com dezenas de milhares de linhas idênticas por minuto.
 	// O payload completo também é omitido (só o tipo), para reduzir I/O.
-	if typ != "mousemove" && typ != "netstats" && typ != "frame_ack" && typ != "keydown" && typ != "keyup" {
+	if typ != "mousemove" && typ != "netstats" && typ != "frame_ack" && typ != "rtt-ping" && typ != "keydown" && typ != "keyup" {
 		log.Printf("[input-controller] legado: type=%s", typ)
+	}
+
+	if typ == "rtt-ping" {
+		if c.rttPingHandler != nil {
+			if ts, ok := toFloat64(raw["ts"]); ok {
+				c.rttPingHandler(ts)
+			}
+		}
+		return
 	}
 
 	if typ == "frame_ack" {

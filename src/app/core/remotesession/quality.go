@@ -17,8 +17,10 @@ type QualityConfig struct {
 	// Overrides manuais (têm precedência sobre o perfil)
 	// overrideImageQ: 0 = usar perfil; 1-100 = override
 	// overrideMaxFps: -1 = usar perfil; 0 = sem limite; >0 = FPS maximo
+	// adaptiveMaxFps: 0 = sem teto adaptativo; >0 = teto dinâmico sob carga (ex.: 20, 15)
 	overrideImageQ int
 	overrideMaxFps int
+	adaptiveMaxFps int
 }
 
 // EffectiveJpegQuality retorna a qualidade JPEG efetiva (override ou perfil).
@@ -38,13 +40,29 @@ func (qc QualityConfig) EffectiveJpegQuality() int {
 	return q
 }
 
-// EffectiveFps retorna o FPS efetivo (override ou perfil).
+// EffectiveFps retorna o FPS efetivo (override ou perfil), respeitando o teto
+// adaptativo (adaptiveMaxFps) quando ativo sob carga de máquina/REMB.
 // 0 = SEM LIMITE (captura o mais rápido possível, sujeito ao backpressure).
 func (qc QualityConfig) EffectiveFps() int {
+	base := qc.Fps
 	if qc.overrideMaxFps >= 0 {
-		return qc.overrideMaxFps
+		base = qc.overrideMaxFps
 	}
-	return qc.Fps
+	if qc.adaptiveMaxFps > 0 && (base <= 0 || qc.adaptiveMaxFps < base) {
+		return qc.adaptiveMaxFps
+	}
+	return base
+}
+
+// MachinePerfSnapshot carrega os sinais locais de máquina/encode da última janela
+// para que o QualityManager detecte gargalo de SW/CPU mesmo com CPU global < 85%.
+type MachinePerfSnapshot struct {
+	AvgEncodeMs  float64
+	AvgCaptureMs float64
+	VideoSkips   int64
+	IsSW         bool
+	Width        int
+	Height       int
 }
 
 // QualityManager adapta qualidade do stream baseado em metricas.
@@ -80,6 +98,11 @@ type QualityManager struct {
 	feedbackVer    int
 	netstatsSeen   bool
 	lastNetstatsAt time.Time
+
+	// Sinais de máquina e pressão de transporte (REMB) para adaptação real no Auto.
+	machinePerf     MachinePerfSnapshot
+	rembCapKbps     int
+	rembDesiredKbps int
 
 	// ── Recovery frame (padrão ControlR, FrameBasedCapturer.cs) ──
 	// sentQuality: qualidade com que o ÚLTIMO frame foi efetivamente enviado.
@@ -191,22 +214,31 @@ func (qm *QualityManager) Current() QualityConfig {
 	return qm.current
 }
 
-// SetProfile atualiza para um perfil pre-definido, preservando overrides.
+// SetProfile atualiza para um perfil pre-definido, preservando overrides e a
+// escada automática aprendida (não sobrescreve autoImageQ quando já existe
+// escada ativa/aprendida ou no modo auto).
 func (qm *QualityManager) SetProfile(profile string) {
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
 
 	if cfg, ok := defaultProfiles[profile]; ok {
 		qm.profile = profile
-		// Preserva overrides manuais ao trocar de perfil
+		// Preserva overrides manuais e teto adaptativo ao trocar de perfil.
 		oldOverrideQ := qm.current.overrideImageQ
 		oldOverrideFps := qm.current.overrideMaxFps
+		oldAdaptiveFps := qm.current.adaptiveMaxFps
 		qm.current = cfg
 		qm.current.overrideImageQ = oldOverrideQ
 		qm.current.overrideMaxFps = oldOverrideFps
-		// Re-semeia a escada automática a partir do novo perfil.
-		qm.autoImageQ = clampQualityLadder(cfg.JpegQuality)
-		qm.goodStreak = 0
+		qm.current.adaptiveMaxFps = oldAdaptiveFps
+		// Só semeia autoImageQ se ainda não houver valor válido (nunca apaga
+		// a escada aprendida/semeada quando em autoMode ou com netstatsSeen).
+		if qm.autoImageQ <= 0 && !qm.netstatsSeen && qm.manualMode {
+			qm.autoImageQ = clampQualityLadder(cfg.JpegQuality)
+		}
+		if qm.manualMode {
+			qm.goodStreak = 0
+		}
 	}
 }
 
@@ -305,12 +337,17 @@ func (qm *QualityManager) SetImageQualityAuto(q int) {
 func (qm *QualityManager) ResetAutoToProfile() {
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
-	qm.current.overrideImageQ = 0
 	if !qm.netstatsSeen {
 		if seed := SeedAutoImageQuality(); seed > 0 {
 			qm.autoImageQ = clampQualityLadder(seed)
 		}
 	}
+	if qm.autoImageQ > 0 {
+		qm.current.overrideImageQ = qm.autoImageQ
+	} else {
+		qm.current.overrideImageQ = 0
+	}
+	qm.current.adaptiveMaxFps = 0
 	qm.goodStreak = 0
 }
 
@@ -349,6 +386,44 @@ func (qm *QualityManager) SetManualMode(mode bool) {
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
 	qm.manualMode = mode
+	if mode {
+		qm.current.adaptiveMaxFps = 0
+	}
+}
+
+// IsManualMode retorna se o gerenciador está em modo manual (auto desabilitado).
+func (qm *QualityManager) IsManualMode() bool {
+	qm.mu.RLock()
+	defer qm.mu.RUnlock()
+	return qm.manualMode
+}
+
+// UpdateMachinePerf alimenta o QualityManager com métricas locais de captura e
+// encode da janela corrente (avgEncodeMs, avgCaptureMs, videoSkips, isSW, res).
+func (qm *QualityManager) UpdateMachinePerf(perf MachinePerfSnapshot) {
+	qm.mu.Lock()
+	defer qm.mu.Unlock()
+	qm.machinePerf = perf
+}
+
+// NotifyREMBPressure informa o teto REMB corrente e o bitrate desejado para
+// que quedas sustentadas de REMB retroalimentem FPS e escada no modo Auto.
+func (qm *QualityManager) NotifyREMBPressure(rembKbps, desiredKbps int) {
+	qm.mu.Lock()
+	defer qm.mu.Unlock()
+	qm.rembCapKbps = rembKbps
+	qm.rembDesiredKbps = desiredKbps
+}
+
+// SetAdaptiveMaxFps permite ao SessionScreen aplicar um teto adaptativo de FPS
+// (ex.: proteção de carga de máquina/link em modo HD). 0 remove o teto.
+func (qm *QualityManager) SetAdaptiveMaxFps(fps int) {
+	qm.mu.Lock()
+	defer qm.mu.Unlock()
+	if fps < 0 {
+		fps = 0
+	}
+	qm.current.adaptiveMaxFps = fps
 }
 
 // RecordFrame registra metricas de um frame para adaptacao.
@@ -431,9 +506,11 @@ func (qm *QualityManager) UpdateNetworkMetrics(fb NetworkFeedback, now time.Time
 	}
 }
 
-// adapt roda a cada 2s (RecordFrame) e move a escada de qualidade do modo
-// AUTO em passos de 10: degrada rápido (1 janela ruim = -10) e recupera
-// devagar (3 janelas boas consecutivas = +10), evitando oscilação.
+// adapt roda a cada 2s e move a escada de qualidade do modo AUTO em passos de
+// 10, combinando evidências de rede (perda/jitter/fila/RTT/REMB) com carga real
+// da máquina (CPU com histerese 85%/65%, avgEncodeMs vs orçamento do quadro,
+// videoSkips). Em SW sob carga, reduz FPS teto (30 -> 20 -> 15) antes de
+// comprimir bppf abaixo de 0,040 em telas >= 1080p.
 func (qm *QualityManager) adaptLocked(fb NetworkFeedback) {
 	if qm.manualMode || !qm.netstatsSeen || time.Since(qm.lastNetstatsAt) > netstatsStaleAfter {
 		return
@@ -441,28 +518,73 @@ func (qm *QualityManager) adaptLocked(fb NetworkFeedback) {
 	if qm.recvFrames <= 0 || !fb.HasCongestionEvidence() {
 		return // tela ociosa ou viewer antigo: manter, nunca adivinhar
 	}
-	hostHeavy := false
-	if cpu := sampleCPUPercent(); cpu >= 85 {
-		hostHeavy = true
+
+	nominalFps := qm.current.EffectiveFps()
+	if nominalFps <= 0 {
+		nominalFps = 30
 	}
-	down := fb.LossPct >= adaptiveLossDownPct || fb.JitterMs >= adaptiveJitterDownMs ||
-		fb.FrameAgeMs >= adaptiveFrameAgeDownMs || fb.RTTMs >= adaptiveRTTDownMs || hostHeavy
-	good := !hostHeavy && fb.LossPct < adaptiveLossGoodPct && fb.JitterMs < adaptiveJitterGoodMs &&
+	frameBudgetMs := 1000.0 / float64(nominalFps)
+
+	cpu := sampleCPUPercent()
+	cpuHeavy := cpu >= 85.0
+	encodeHeavy := qm.machinePerf.AvgEncodeMs > 0 && qm.machinePerf.AvgEncodeMs > 0.8*frameBudgetMs
+	skipsHeavy := qm.machinePerf.VideoSkips > 0
+	hostHeavy := cpuHeavy || encodeHeavy || skipsHeavy
+
+	rembHeavy := qm.rembCapKbps > 0 && qm.rembDesiredKbps > 0 &&
+		float64(qm.rembCapKbps) < 0.7*float64(qm.rembDesiredKbps)
+
+	cpuGood := cpu < 0 || cpu < 65.0
+	encodeGood := qm.machinePerf.AvgEncodeMs <= 0 || qm.machinePerf.AvgEncodeMs < 0.5*frameBudgetMs
+	hostGood := cpuGood && encodeGood && !skipsHeavy
+
+	netDown := fb.LossPct >= adaptiveLossDownPct || fb.JitterMs >= adaptiveJitterDownMs ||
+		fb.FrameAgeMs >= adaptiveFrameAgeDownMs || fb.RTTMs >= adaptiveRTTDownMs || rembHeavy
+	down := netDown || hostHeavy
+	good := hostGood && !rembHeavy && fb.LossPct < adaptiveLossGoodPct && fb.JitterMs < adaptiveJitterGoodMs &&
 		fb.FrameAgeMs < adaptiveFrameAgeGoodMs && fb.RTTMs < adaptiveRTTGoodMs
+
 	switch {
 	case down:
-		if qm.autoImageQ > imageQualityMin {
+		steppedFps := false
+		if (qm.machinePerf.IsSW && hostHeavy) || rembHeavy {
+			switch {
+			case qm.current.adaptiveMaxFps == 0 || qm.current.adaptiveMaxFps > 20:
+				qm.current.adaptiveMaxFps = 20
+				steppedFps = true
+			case qm.current.adaptiveMaxFps > 15:
+				qm.current.adaptiveMaxFps = 15
+				steppedFps = true
+			}
+		}
+		isHighRes := qm.machinePerf.Width*qm.machinePerf.Height >= 1920*1080
+		nextQ := qm.autoImageQ - 10
+		// Em SW sob carga em >= 1080p, reduz FPS (30 -> 20 -> 15) antes de
+		// comprimir bppf abaixo de 0,040 (q < 30 na curva 0,015..0,115).
+		protectBpp := steppedFps && isHighRes && autoQualityBpp(nextQ) < 0.040
+		if !protectBpp && qm.autoImageQ > imageQualityMin {
 			qm.autoImageQ -= 10
 		}
 		qm.goodStreak = 0
 	case good:
 		qm.goodStreak++
-		if qm.goodStreak >= adaptiveGoodWindows && qm.autoImageQ < imageQualityMax {
-			qm.autoImageQ += 10
+		if qm.goodStreak >= adaptiveGoodWindows {
+			if qm.autoImageQ < imageQualityMax {
+				qm.autoImageQ += 10
+			}
+			if qm.current.adaptiveMaxFps > 0 {
+				if qm.current.adaptiveMaxFps < 20 {
+					qm.current.adaptiveMaxFps = 20
+				} else {
+					qm.current.adaptiveMaxFps = 0
+				}
+			}
 			qm.goodStreak = 0
 		}
 	default:
 		qm.goodStreak = 0
 	}
+	// Consome videoSkips da janela já avaliada para evitar degradação presa.
+	qm.machinePerf.VideoSkips = 0
 	qm.current.overrideImageQ = qm.autoImageQ
 }

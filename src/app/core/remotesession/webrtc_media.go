@@ -144,6 +144,34 @@ type WebRtcMediaStack struct {
 	// onVideoRR é a prova de RECEBIMENTO: o browser só manda RTCP Receiver
 	// Report se estiver recebendo os pacotes do track.
 	onVideoRR func()
+	// playoutDelay ajusta dinamicamente Min/Max playout-delay conforme jitter.
+	playoutDelay *AdaptivePlayoutDelay
+	// onLocalCandidate opcional para Trickle ICE (envio incremental de candidatos).
+	onLocalCandidate func(candidate string)
+}
+
+// UpdatePlayoutDelayForJitter atualiza o playout-delay adaptativo conforme o
+// jitter reportado pelo viewer (< 10ms -> LAN 0ms; >= 15ms -> 20–40ms).
+func (s *WebRtcMediaStack) UpdatePlayoutDelayForJitter(jitterMs float64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	ctrl := s.playoutDelay
+	s.mu.Unlock()
+	if ctrl != nil {
+		ctrl.UpdateJitterMs(jitterMs)
+	}
+}
+
+// SetOnLocalCandidate registra callback opcional para Trickle ICE.
+func (s *WebRtcMediaStack) SetOnLocalCandidate(fn func(candidate string)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onLocalCandidate = fn
 }
 
 // SetOnMediaOpen registra callback disparado quando o canal "media" abre.
@@ -314,10 +342,10 @@ func newSettingEngine(policy WebRtcPolicy) webrtc.SettingEngine {
 // deliberado: sem trickle implementado do lado do viewer, uma resposta sem
 // candidatos faria o ICE falhar por timeout. A coleta completa é mais lenta,
 // porém determinística.
-func newMediaEngineAndInterceptors(policy WebRtcPolicy) (*webrtc.MediaEngine, *interceptor.Registry, error) {
+func newMediaEngineAndInterceptors(policy WebRtcPolicy, playoutCtrl *AdaptivePlayoutDelay) (*webrtc.MediaEngine, *interceptor.Registry, error) {
 	me := &webrtc.MediaEngine{}
 
-	// Registra AV1 e H.264 (Constrained Baseline + Baseline) para negociação SDP.
+	// Registra AV1 e H.264 (High/Main CABAC + Constrained Baseline/Baseline fallback) para negociação SDP.
 	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
 			MimeType:  webrtc.MimeTypeAV1,
@@ -332,6 +360,8 @@ func newMediaEngineAndInterceptors(policy WebRtcPolicy) (*webrtc.MediaEngine, *i
 		pt   webrtc.PayloadType
 		fmtp string
 	}{
+		{102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64002a"},
+		{104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d002a"},
 		{98, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"},
 		{100, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"},
 	} {
@@ -358,7 +388,13 @@ func newMediaEngineAndInterceptors(policy WebRtcPolicy) (*webrtc.MediaEngine, *i
 	if err := webrtc.RegisterDefaultInterceptors(me, ir); err != nil {
 		return nil, nil, err
 	}
-	ir.Add(&PlayoutDelayInterceptorFactory{MaxDelayMs: policy.PlayoutDelayMaxMs})
+	if playoutCtrl == nil {
+		playoutCtrl = NewAdaptivePlayoutDelay(policy.PlayoutDelayMaxMs)
+	}
+	ir.Add(&PlayoutDelayInterceptorFactory{
+		MaxDelayMs: policy.PlayoutDelayMaxMs,
+		Controller: playoutCtrl,
+	})
 	return me, ir, nil
 }
 
@@ -407,7 +443,8 @@ func (s *WebRtcMediaStack) Negociate(offerSDP string) (string, error) {
 		return "", err
 	}
 
-	me, ir, err := newMediaEngineAndInterceptors(s.policy)
+	playoutCtrl := NewAdaptivePlayoutDelay(s.policy.PlayoutDelayMaxMs)
+	me, ir, err := newMediaEngineAndInterceptors(s.policy, playoutCtrl)
 	if err != nil {
 		return "", fmt.Errorf("configurar media engine: %w", err)
 	}
@@ -482,23 +519,39 @@ func (s *WebRtcMediaStack) Negociate(offerSDP string) (string, error) {
 	// Canal de coleta: fechado quando o gathering termina (ou falha).
 	gatherComplete := webrtc.GatheringCompletePromise(peerConn)
 
+	// Trickle ICE: se callback onLocalCandidate estiver registrado, encaminha
+	// candidatos assim que surgem sem bloquear a sinalização por até 8s.
+	s.mu.Lock()
+	trickleCb := s.onLocalCandidate
+	s.mu.Unlock()
+	if trickleCb != nil {
+		peerConn.OnICECandidate(func(c *webrtc.ICECandidate) {
+			if c == nil {
+				return
+			}
+			trickleCb(c.ToJSON().Candidate)
+		})
+	}
+
 	if err := peerConn.SetLocalDescription(answer); err != nil {
 		_ = peerConn.Close()
 		return "", fmt.Errorf("aplicar resposta local: %w", err)
 	}
 
-	// Espera o ICE gathering. O teto evita travar indefinidamente num STUN
-	// inalcançável: nesse caso devolvemos a resposta PARCIAL (com os candidatos
-	// que já existirem) — o viewer ainda pode conectar por um deles, e o ICE do
-	// lado dele completa o resto.
+	// Espera breve pelo ICE gathering (ou retorna mais cedo com Trickle ICE):
+	// evita travar runWebRtcSignaling por 8s quando STUN/TURN demora.
+	gatherWait := iceGatheringTimeout
+	if trickleCb != nil && gatherWait > 400*time.Millisecond {
+		gatherWait = 400 * time.Millisecond
+	}
 	select {
 	case <-gatherComplete:
 	case <-closeCh:
 		_ = peerConn.Close()
 		return "", fmt.Errorf("sessão WebRTC encerrada durante negociação")
-	case <-time.After(iceGatheringTimeout):
+	case <-time.After(gatherWait):
 		log.Printf("[remote-session-webrtc] gathering ICE incompleto após %s; devolvendo resposta parcial: session=%s\n",
-			iceGatheringTimeout, s.sessionID)
+			gatherWait, s.sessionID)
 	}
 
 	local := peerConn.LocalDescription()
@@ -517,6 +570,7 @@ func (s *WebRtcMediaStack) Negociate(offerSDP string) (string, error) {
 	s.peerConn = peerConn
 	s.videoTrack = videoTrack
 	s.negotiatedVideoMime = negotiatedMime
+	s.playoutDelay = playoutCtrl
 	s.mu.Unlock()
 
 	if prev != nil {
@@ -666,13 +720,9 @@ func (s *WebRtcMediaStack) WriteVideoSample(sample media.Sample) error {
 	return vt.WriteSample(sample)
 }
 
-// iceGatheringTimeout limita a espera pelos candidatos ICE.
-//
-// É `var` (não const) para os testes poderem encurtá-la: com um servidor TURN
-// inalcançável a espera é sempre o teto inteiro, o que deixava a suíte lenta e
-// sujeita a falha por ambiente — o mesmo padrão já usado em
-// virtualDesktopBounds/keyStuckTimeout.
-var iceGatheringTimeout = 8 * time.Second
+// iceGatheringTimeout limita a espera pelos candidatos ICE (1.5s evita travar
+// a sinalização por 8s quando um servidor STUN/TURN está inacessível).
+var iceGatheringTimeout = 1500 * time.Millisecond
 
 // Limites de envio via data channel.
 //
@@ -782,6 +832,32 @@ func (s *WebRtcMediaStack) AddCandidate(candidate string) error {
 	s.mu.Unlock()
 
 	return peerConn.AddICECandidate(webrtc.ICECandidateInit{Candidate: candidate})
+}
+
+// SendMediaNoSpill envia um frame pelo DataChannel "media" SEM furar a fila via
+// NATS quando BufferedAmount > maxWebRtcMediaBufferedBytes: retorna
+// (sent=false, congested=true) para que o SessionScreen descarte o frame
+// intermediário e acione o gate de FPS em vez de entregar fora de ordem.
+func (s *WebRtcMediaStack) SendMediaNoSpill(data []byte) (sent bool, congested bool) {
+	s.mu.Lock()
+	channel := s.channels[WebRtcChannelMedia]
+	s.mu.Unlock()
+
+	if channel == nil || channel.ReadyState() != webrtc.DataChannelStateOpen {
+		return false, false
+	}
+	if channel.BufferedAmount() > maxWebRtcMediaBufferedBytes {
+		return false, true
+	}
+	if len(data) > maxWebRtcMessageBytes {
+		return s.sendMediaFragmented(channel, data), false
+	}
+	if err := channel.Send(data); err != nil {
+		log.Printf("[remote-session-webrtc] falha ao enviar em %s: session=%s err=%v\n",
+			WebRtcChannelMedia, s.sessionID, err)
+		return false, false
+	}
+	return true, false
 }
 
 // Send publica bytes num data channel. Para o canal "media", frames acima de

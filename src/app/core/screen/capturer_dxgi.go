@@ -117,6 +117,7 @@ const (
 	slotCtxMap                = 14
 	slotCtxUnmap              = 15
 	slotCtxCopyResource       = 47
+	slotCtxUpdateSubresource  = 48
 )
 
 // ── Structs ──
@@ -856,6 +857,9 @@ func (c *dxgiCapturer) AcquireNextGPUFrame() (uintptr, int, int, int, int, error
 	}
 
 	comCall(c.d3dContext, slotCtxCopyResource, uintptr(c.gpuTex), uintptr(desktopTex))
+	// Aplica a máscara do banner diretamente na textura VRAM para manter
+	// zero-copy GPU ativo sem vazar o cartão de aviso do operador.
+	patchGPUFrameBanner(c.d3dContext, c.gpuTex, c.width, c.height, c.originX, c.originY)
 	comRelease(desktopTex)
 	comCall(c.duplication, slotDupReleaseFrame)
 	comRelease(res)

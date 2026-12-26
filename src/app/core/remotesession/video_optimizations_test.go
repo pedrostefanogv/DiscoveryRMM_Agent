@@ -50,13 +50,13 @@ func TestSyncVideoBitrateFromGate_QualityAndCapsShareOneTarget(t *testing.T) {
 	}
 	s.videoRate.SetFrame(1920, 1080, 30, "h264")
 	s.syncVideoBitrateFromGate()
-	if len(enc.bitrates) == 0 || enc.bitrates[len(enc.bitrates)-1] != 2799 {
-		t.Fatalf("50%% 1080p30 deveria aplicar 2799 kbps, obteve %v", enc.bitrates)
+	if len(enc.bitrates) == 0 || enc.bitrates[len(enc.bitrates)-1] != 4044 {
+		t.Fatalf("50%% 1080p30 deveria aplicar 4044 kbps, obteve %v", enc.bitrates)
 	}
 
 	s.SetImageQuality(90)
-	if got := enc.bitrates[len(enc.bitrates)-1]; got != 4977 {
-		t.Fatalf("90%% deveria aplicar 4977 kbps, obteve %d", got)
+	if got := enc.bitrates[len(enc.bitrates)-1]; got != 8087 {
+		t.Fatalf("90%% HD HW deveria aplicar 8087 kbps, obteve %d", got)
 	}
 
 	// Teto manual menor que a qualidade limita, mas não redefine a qualidade.
@@ -76,7 +76,7 @@ func TestSyncVideoBitrateFromGate_QualityAndCapsShareOneTarget(t *testing.T) {
 	// HD: teto zero. O alvo de qualidade precisa CONTINUAR sendo aplicado.
 	s.SetImageQuality(90)
 	s.ConfigureBandwidth(BandwidthGateConfig{Mode: BandwidthHD})
-	if got := enc.bitrates[len(enc.bitrates)-1]; got != 4977 {
+	if got := enc.bitrates[len(enc.bitrates)-1]; got != 8087 {
 		t.Fatalf("HD não pode ficar no bitrate anterior; obteve %d", got)
 	}
 
@@ -86,8 +86,8 @@ func TestSyncVideoBitrateFromGate_QualityAndCapsShareOneTarget(t *testing.T) {
 		t.Fatalf("REMB 2000 -> 1800, obteve %d", got)
 	}
 	s.SetRTCPBitrateEstimate(0)
-	if got := enc.bitrates[len(enc.bitrates)-1]; got != 4977 {
-		t.Fatalf("sem REMB volta a 4977, obteve %d", got)
+	if got := enc.bitrates[len(enc.bitrates)-1]; got != 8087 {
+		t.Fatalf("sem REMB volta a 8087, obteve %d", got)
 	}
 }
 
@@ -187,8 +187,8 @@ func TestSyncVideoRateSettings_SoftwareRecreatesOnExplicitQualityJump(t *testing
 			if got := s.videoRateRetry.Load(); got != tc.wantRetry {
 				t.Fatalf("retry=%v, esperado %v", got, tc.wantRetry)
 			}
-			if tc.wantRetry && s.VideoRateTelemetrySnapshot().TargetKbps != 3528 {
-				t.Fatalf("HD atual deveria ser 3528 kbps, obteve %+v", s.VideoRateTelemetrySnapshot())
+			if tc.wantRetry && s.VideoRateTelemetrySnapshot().TargetKbps != 4410 {
+				t.Fatalf("HD SW 1400x1050 deveria ser 4410 kbps, obteve %+v", s.VideoRateTelemetrySnapshot())
 			}
 		})
 	}

@@ -25,31 +25,47 @@ func init() {
 }
 
 var (
-	mfCapsOnce sync.Once
-	mfCaps     Capabilities
+	mfCapsMu       sync.Mutex
+	mfCapsProbed   bool
+	mfCapsProbedAt time.Time
+	mfCaps         Capabilities
 )
 
+const mfCapsRetryAfter = 30 * time.Second
+
 func probeMFHardwareCapabilities() Capabilities {
-	mfCapsOnce.Do(func() {
-		var cCaps C.MFHWCapabilities
-		done := make(chan struct{})
-		go func() {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-			defer close(done)
-			C.mf_hw_probe(&cCaps)
-		}()
-		<-done
-		mfCaps = Capabilities{
-			GPUVendor: C.GoString(&cCaps.vendor[0]),
-			H264HW:    cCaps.has_h264_hw != 0,
-			AV1HW:     cCaps.has_av1_hw != 0,
-		}
-		if b := C.GoString(&cCaps.backend_name[0]); b != "" {
-			mfCaps.HWBackends = append(mfCaps.HWBackends, b)
-		}
-	})
-	return mfCaps
+	mfCapsMu.Lock()
+	if mfCapsProbed && (mfCaps.H264HW || mfCaps.AV1HW || time.Since(mfCapsProbedAt) < mfCapsRetryAfter) {
+		caps := mfCaps
+		mfCapsMu.Unlock()
+		return caps
+	}
+	mfCapsMu.Unlock()
+
+	var cCaps C.MFHWCapabilities
+	done := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer close(done)
+		C.mf_hw_probe(&cCaps)
+	}()
+	<-done
+	probed := Capabilities{
+		GPUVendor: C.GoString(&cCaps.vendor[0]),
+		H264HW:    cCaps.has_h264_hw != 0,
+		AV1HW:     cCaps.has_av1_hw != 0,
+	}
+	if b := C.GoString(&cCaps.backend_name[0]); b != "" {
+		probed.HWBackends = append(probed.HWBackends, b)
+	}
+
+	mfCapsMu.Lock()
+	mfCaps = probed
+	mfCapsProbed = true
+	mfCapsProbedAt = time.Now()
+	mfCapsMu.Unlock()
+	return probed
 }
 
 type mfHWEncoder struct {

@@ -146,17 +146,40 @@ func DetectAdvancedColor(monitorIndex int) (*AdvancedColorInfo, error) {
 	}
 	defer comRelease(factory)
 
-	var adapter unsafe.Pointer
-	hr, _, _ = comCall(factory, slotFactoryEnumAdapters1, 0, uintptr(unsafe.Pointer(&adapter)))
-	if hr != 0 || adapter == nil {
-		return nil, fmt.Errorf("EnumAdapters1: HRESULT 0x%X", uint64(hr))
+	if monitorIndex < 0 {
+		monitorIndex = 0
 	}
-	defer comRelease(adapter)
 
+	// Itera todos os adaptadores DXGI (notebooks híbridos / multi-GPU) seguindo
+	// a mesma ordem de enumeração do NewDXGICapturer até encontrar monitorIndex.
 	var output unsafe.Pointer
-	hr, _, _ = comCall(adapter, slotAdapterEnumOutputs, uintptr(monitorIndex), uintptr(unsafe.Pointer(&output)))
-	if hr != 0 || output == nil {
-		return nil, fmt.Errorf("EnumOutputs(%d): HRESULT 0x%X", monitorIndex, uint64(hr))
+	globalIdx := 0
+	for adapterIdx := uintptr(0); ; adapterIdx++ {
+		var adapter unsafe.Pointer
+		hr, _, _ = comCall(factory, slotFactoryEnumAdapters1, adapterIdx, uintptr(unsafe.Pointer(&adapter)))
+		if hr != 0 || adapter == nil {
+			break
+		}
+		for outIdx := uintptr(0); ; outIdx++ {
+			var cand unsafe.Pointer
+			ohr, _, _ := comCall(adapter, slotAdapterEnumOutputs, outIdx, uintptr(unsafe.Pointer(&cand)))
+			if ohr != 0 || cand == nil {
+				break
+			}
+			if globalIdx == monitorIndex {
+				output = cand
+				break
+			}
+			comRelease(cand)
+			globalIdx++
+		}
+		comRelease(adapter)
+		if output != nil {
+			break
+		}
+	}
+	if output == nil {
+		return nil, fmt.Errorf("EnumOutputs(%d): monitor nao encontrado nos adaptadores DXGI", monitorIndex)
 	}
 	defer comRelease(output)
 
@@ -350,57 +373,134 @@ func ToneMapHDRToSDR(frame *Frame) *Frame {
 		return frame
 	}
 	halfToFloatLUTOnce.Do(initHalfToFloatLUT)
+	srgbLUTOnce.Do(initSRGBLUT)
 	invWhite := 1 / sdrWhiteScale(frame.SDRWhiteLevel)
 	src := frame.Data
 
-	// Pico normalizado da cena: decide entre restauração exata do SDR (peak<=1)
-	// e o ombro de destaques. NaN é ignorado (comparação falsa).
+	workers := runtime.NumCPU()
+	if workers > 4 {
+		workers = 4
+	}
+	if workers < 1 || h < 240 {
+		workers = 1
+	}
+
+	// Passada 1 (paralela por faixas): pico normalizado da cena.
 	peak := float32(0)
-	for y := 0; y < h; y++ {
-		row := y * stride
-		for x := 0; x < w; x++ {
-			off := row + x*8
-			r := halfToFloatLUT[uint16(src[off])|uint16(src[off+1])<<8] * invWhite
-			g := halfToFloatLUT[uint16(src[off+2])|uint16(src[off+3])<<8] * invWhite
-			b := halfToFloatLUT[uint16(src[off+4])|uint16(src[off+5])<<8] * invWhite
-			if m := maxChannel3(r, g, b); m > peak {
-				peak = m
+	if workers == 1 {
+		for y := 0; y < h; y++ {
+			row := y * stride
+			for x := 0; x < w; x++ {
+				off := row + x*8
+				r := halfToFloatLUT[uint16(src[off])|uint16(src[off+1])<<8] * invWhite
+				g := halfToFloatLUT[uint16(src[off+2])|uint16(src[off+3])<<8] * invWhite
+				b := halfToFloatLUT[uint16(src[off+4])|uint16(src[off+5])<<8] * invWhite
+				if m := maxChannel3(r, g, b); m > peak {
+					peak = m
+				}
+			}
+		}
+	} else {
+		peaks := make([]float32, workers)
+		var wg sync.WaitGroup
+		rowsPer := (h + workers - 1) / workers
+		for wi := 0; wi < workers; wi++ {
+			y0 := wi * rowsPer
+			if y0 >= h {
+				break
+			}
+			y1 := y0 + rowsPer
+			if y1 > h {
+				y1 = h
+			}
+			wg.Add(1)
+			go func(idx, start, end int) {
+				defer wg.Done()
+				localPeak := float32(0)
+				for y := start; y < end; y++ {
+					row := y * stride
+					for x := 0; x < w; x++ {
+						off := row + x*8
+						r := halfToFloatLUT[uint16(src[off])|uint16(src[off+1])<<8] * invWhite
+						g := halfToFloatLUT[uint16(src[off+2])|uint16(src[off+3])<<8] * invWhite
+						b := halfToFloatLUT[uint16(src[off+4])|uint16(src[off+5])<<8] * invWhite
+						if m := maxChannel3(r, g, b); m > localPeak {
+							localPeak = m
+						}
+					}
+				}
+				peaks[idx] = localPeak
+			}(wi, y0, y1)
+		}
+		wg.Wait()
+		for _, p := range peaks {
+			if p > peak {
+				peak = p
 			}
 		}
 	}
 
 	out := GetPooledFrame(w, h, w*4)
+	out.OriginX = frame.OriginX
+	out.OriginY = frame.OriginY
+	out.SDRWhiteLevel = frame.SDRWhiteLevel
 	dst := out.Data
 	compress := peak > hdrHighlightThreshold
-	for y := 0; y < h; y++ {
-		rowSrc := y * stride
-		rowDst := y * w * 4
-		for x := 0; x < w; x++ {
-			off := rowSrc + x*8
-			r := halfToFloatLUT[uint16(src[off])|uint16(src[off+1])<<8] * invWhite
-			g := halfToFloatLUT[uint16(src[off+2])|uint16(src[off+3])<<8] * invWhite
-			b := halfToFloatLUT[uint16(src[off+4])|uint16(src[off+5])<<8] * invWhite
 
-			if compress {
-				m := maxChannel3(r, g, b)
-				if m > hdrToneKnee {
-					if math.IsInf(float64(m), 1) {
-						r, g, b = 1, 1, 1
-					} else {
-						scale := compressHighlight(m, peak) / m
-						r *= scale
-						g *= scale
-						b *= scale
+	toneRows := func(start, end int) {
+		for y := start; y < end; y++ {
+			rowSrc := y * stride
+			rowDst := y * w * 4
+			for x := 0; x < w; x++ {
+				off := rowSrc + x*8
+				r := halfToFloatLUT[uint16(src[off])|uint16(src[off+1])<<8] * invWhite
+				g := halfToFloatLUT[uint16(src[off+2])|uint16(src[off+3])<<8] * invWhite
+				b := halfToFloatLUT[uint16(src[off+4])|uint16(src[off+5])<<8] * invWhite
+
+				if compress {
+					m := maxChannel3(r, g, b)
+					if m > hdrToneKnee {
+						if math.IsInf(float64(m), 1) {
+							r, g, b = 1, 1, 1
+						} else {
+							scale := compressHighlight(m, peak) / m
+							r *= scale
+							g *= scale
+							b *= scale
+						}
 					}
 				}
-			}
 
-			do := rowDst + x*4
-			dst[do] = linearToSRGBByte(b)
-			dst[do+1] = linearToSRGBByte(g)
-			dst[do+2] = linearToSRGBByte(r)
-			dst[do+3] = 0xff
+				do := rowDst + x*4
+				dst[do] = linearToSRGBByte(b)
+				dst[do+1] = linearToSRGBByte(g)
+				dst[do+2] = linearToSRGBByte(r)
+				dst[do+3] = 0xff
+			}
 		}
+	}
+
+	if workers == 1 {
+		toneRows(0, h)
+	} else {
+		var wg sync.WaitGroup
+		rowsPer := (h + workers - 1) / workers
+		for wi := 0; wi < workers; wi++ {
+			y0 := wi * rowsPer
+			if y0 >= h {
+				break
+			}
+			y1 := y0 + rowsPer
+			if y1 > h {
+				y1 = h
+			}
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				toneRows(start, end)
+			}(y0, y1)
+		}
+		wg.Wait()
 	}
 	return out
 }

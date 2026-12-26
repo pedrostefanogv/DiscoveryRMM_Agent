@@ -54,6 +54,8 @@ const (
 	// primeiro quadro do track RTP. Enquanto ela (ou um RTCP Receiver Report)
 	// não chega, o watchdog de egresso suspende o vídeo por conta própria.
 	ControlTypeVideoReady = "video_ready"
+	// ControlTypeRttPing mede RTT real fim-a-fim sem clock skew entre viewer e agente.
+	ControlTypeRttPing = "rtt_ping"
 )
 
 // DecodeRemoteSessionControl decodifica um frame recebido no .control.
@@ -75,10 +77,21 @@ func DecodeRemoteSessionControl(data []byte) (sessioncontrol.Envelope, error) {
 	}
 
 	var legacy struct {
+		Type          string   `json:"type"`
 		Action        string   `json:"action"`
+		Ts            *float64 `json:"ts"`
 		VideoDecoders []string `json:"videoDecoders"`
 	}
 	if jerr := json.Unmarshal(data, &legacy); jerr == nil {
+		if strings.EqualFold(strings.TrimSpace(legacy.Type), "rtt-ping") && legacy.Ts != nil {
+			return sessioncontrol.NewEnvelope(
+				sessioncontrol.RoleViewer,
+				ControlTypeRttPing,
+				"",
+				0,
+				map[string]any{"ts": *legacy.Ts},
+			), nil
+		}
 		// Grafias do viewer: o caminho histórico usa "keyframe" e os novos usam
 		// "video-suspend"/"video_ready". Normalizamos hífen/espaço para "_"
 		// para que as duas formas caiam no MESMO tipo tipado.

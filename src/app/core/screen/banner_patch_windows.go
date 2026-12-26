@@ -910,6 +910,65 @@ func PatchFrameBannerAt(frame *Frame, originX, originY int) {
 	}
 }
 
+type d3d11Box struct {
+	Left   uint32
+	Top    uint32
+	Front  uint32
+	Right  uint32
+	Bottom uint32
+	Back   uint32
+}
+
+// patchGPUFrameBanner aplica as máscaras de banner ativas diretamente sobre a
+// textura D3D11 (D3D11_USAGE_DEFAULT, B8G8R8A8_UNORM) via UpdateSubresource,
+// mantendo o caminho zero-copy GPU ativo mesmo com banner local visível.
+func patchGPUFrameBanner(d3dContext, gpuTex unsafe.Pointer, width, height, originX, originY int) {
+	if d3dContext == nil || gpuTex == nil || width <= 0 || height <= 0 {
+		return
+	}
+	lista := snapshotMascaras()
+	if len(lista) == 0 {
+		return
+	}
+
+	quadro := winui.Rect{X: originX, Y: originY, W: width, H: height}
+	for _, m := range lista {
+		if !mascaraVisivel(m.hwnd) {
+			continue
+		}
+		inter := quadro.Intersect(m.rect)
+		if inter.Empty() {
+			continue
+		}
+		mx := inter.X - m.rect.X
+		my := inter.Y - m.rect.Y
+		fx := inter.X - originX
+		fy := inter.Y - originY
+		rowPitch := m.rect.W * 4
+		offStart := my*rowPitch + mx*4
+		lastRowEnd := (my+inter.H-1)*rowPitch + (mx+inter.W)*4
+		if offStart < 0 || lastRowEnd > len(m.px) || offStart >= len(m.px) {
+			continue
+		}
+		box := d3d11Box{
+			Left:   uint32(fx),
+			Top:    uint32(fy),
+			Front:  0,
+			Right:  uint32(fx + inter.W),
+			Bottom: uint32(fy + inter.H),
+			Back:   1,
+		}
+		comCall(d3dContext, slotCtxUpdateSubresource,
+			uintptr(gpuTex),
+			0,
+			uintptr(unsafe.Pointer(&box)),
+			uintptr(unsafe.Pointer(&m.px[offStart])),
+			uintptr(rowPitch),
+			0,
+		)
+	}
+}
+
 // mascaraSnapshot é uma cópia imutável do que o patcher precisa de uma máscara.
 // O slice de pixels é trocado inteiro pelo refresh (copy-on-write), então este
 // snapshot continua válido mesmo que a máscara seja atualizada no meio do frame.

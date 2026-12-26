@@ -40,6 +40,106 @@ typedef struct {
     float fMaxFrameRate;
 } DiscSEncParamBase;
 
+// OpenH264 2.4.1 SEncParamExt ABI (codec_app_def.h).
+#define DISC_OH264_MAX_SPATIAL_LAYER_NUM 4
+#define DISC_OH264_MAX_SLICES_NUM_TMP 35
+
+typedef enum {
+    DISC_OH264_SM_SINGLE_SLICE = 0,
+    DISC_OH264_SM_FIXEDSLCNUM_SLICE = 1
+} DiscOH264SliceMode;
+
+typedef enum {
+    DISC_OH264_PRO_BASELINE = 66,
+    DISC_OH264_PRO_MAIN     = 77,
+    DISC_OH264_PRO_HIGH     = 100
+} DiscOH264ProfileIdc;
+
+typedef enum {
+    DISC_OH264_LOW_COMPLEXITY    = 0,
+    DISC_OH264_MEDIUM_COMPLEXITY = 1,
+    DISC_OH264_HIGH_COMPLEXITY   = 2
+} DiscOH264ComplexityMode;
+
+typedef struct {
+    int          uiSliceMode;
+    unsigned int uiSliceNum;
+    unsigned int uiSliceMbNum[DISC_OH264_MAX_SLICES_NUM_TMP];
+    unsigned int uiSliceSizeConstraint;
+} DiscSSliceArgument;
+
+typedef struct {
+    int                iVideoWidth;
+    int                iVideoHeight;
+    float              fFrameRate;
+    int                iSpatialBitrate;
+    int                iMaxSpatialBitrate;
+    int                uiProfileIdc;
+    int                uiLevelIdc;
+    int                iDLayerQp;
+    DiscSSliceArgument sSliceArgument;
+    unsigned char      bVideoSignalTypePresent;
+    unsigned char      uiVideoFormat;
+    unsigned char      bFullRange;
+    unsigned char      bColorDescriptionPresent;
+    unsigned char      uiColorPrimaries;
+    unsigned char      uiTransferCharacteristics;
+    unsigned char      uiColorMatrix;
+    unsigned char      bAspectRatioPresent;
+    int                eAspectRatio;
+    unsigned short     sAspectRatioExtWidth;
+    unsigned short     sAspectRatioExtHeight;
+} DiscSSpatialLayerConfig;
+
+typedef struct {
+    int                     iUsageType;
+    int                     iPicWidth;
+    int                     iPicHeight;
+    int                     iTargetBitrate;
+    int                     iRCMode;
+    float                   fMaxFrameRate;
+
+    int                     iTemporalLayerNum;
+    int                     iSpatialLayerNum;
+    DiscSSpatialLayerConfig sSpatialLayers[DISC_OH264_MAX_SPATIAL_LAYER_NUM];
+
+    int                     iComplexityMode;
+    unsigned int            uiIntraPeriod;
+    int                     iNumRefFrame;
+    int                     eSpsPpsIdStrategy;
+    unsigned char           bPrefixNalAddingCtrl;
+    unsigned char           bEnableSSEI;
+    unsigned char           bSimulcastAVC;
+    int                     iPaddingFlag;
+    int                     iEntropyCodingModeFlag;
+
+    unsigned char           bEnableFrameSkip;
+    int                     iMaxBitrate;
+    int                     iMaxQp;
+    int                     iMinQp;
+    unsigned int            uiMaxNalSize;
+
+    unsigned char           bEnableLongTermReference;
+    int                     iLTRRefNum;
+    unsigned int            iLtrMarkPeriod;
+
+    unsigned short          iMultipleThreadIdc;
+    unsigned char           bUseLoadBalancing;
+
+    int                     iLoopFilterDisableIdc;
+    int                     iLoopFilterAlphaC0Offset;
+    int                     iLoopFilterBetaOffset;
+
+    unsigned char           bEnableDenoise;
+    unsigned char           bEnableBackgroundDetection;
+    unsigned char           bEnableAdaptiveQuant;
+    unsigned char           bEnableFrameCroppingFlag;
+    unsigned char           bEnableSceneChangeDetect;
+    unsigned char           bIsLosslessLink;
+    unsigned char           bFixRCOverShoot;
+    int                     iIdrBitrateRatio;
+} DiscSEncParamExt;
+
 typedef struct {
     int iColorFormat;
     int iStride[4];
@@ -94,6 +194,7 @@ struct DiscISVCEncoder {
 typedef int (*PFN_WelsCreateSVCEncoder)(DiscISVCEncoder** ppEncoder);
 typedef void (*PFN_WelsDestroySVCEncoder)(DiscISVCEncoder* pEncoder);
 
+#define DISC_ENCODER_OPTION_SVC_ENCODE_PARAM_EXT 3
 #define DISC_ENCODER_OPTION_BITRATE 5
 #define DISC_ENCODER_OPTION_MAX_BITRATE 6
 // Valores de ENCODER_OPTION em codec_app_def.h (OpenH264 2.4.1):
@@ -110,6 +211,9 @@ typedef struct {
     int height;
     int fps;
     int bitrate_kbps;
+    int hd_mode;
+    int min_qp;
+    int max_qp;
     uint8_t* i420;
     uint8_t* out_buf;
     int out_cap;
@@ -132,11 +236,27 @@ static inline uint8_t clamp_u8(int v) {
     return (uint8_t)v;
 }
 
-static void bgra_to_i420(const uint8_t* bgra, int stride, int w, int h, uint8_t* dst) {
+// oh264_bgra_to_i420_rows converte a faixa de linhas [y_start, y_end) (pares)
+// de BGRA para I420 no buffer interno ctx->i420. Seguro para execução paralela
+// em faixas disjuntas por goroutines no Go.
+static void oh264_bgra_to_i420_rows(
+    const uint8_t* bgra,
+    int stride,
+    int w,
+    int h,
+    uint8_t* dst,
+    int y_start,
+    int y_end
+) {
     uint8_t* y_plane = dst;
     uint8_t* u_plane = dst + (size_t)w * (size_t)h;
     uint8_t* v_plane = u_plane + (size_t)(w / 2) * (size_t)(h / 2);
     const int half_w = w / 2;
+
+    if (y_start < 0) y_start = 0;
+    if (y_end > h) y_end = h;
+    y_start &= ~1;
+    y_end &= ~1;
 
     // BT.709 limited-range para HD (>= 720p), BT.601 limited-range para SD.
     int cyr, cyg, cyb;
@@ -152,7 +272,7 @@ static void bgra_to_i420(const uint8_t* bgra, int stride, int w, int h, uint8_t*
         cvr = 112; cvg = -94;  cvb = -18;
     }
 
-    for (int j = 0; j < h; j += 2) {
+    for (int j = y_start; j < y_end; j += 2) {
         const uint8_t* row0 = bgra + (size_t)j * (size_t)stride;
         const uint8_t* row1 = row0 + stride;
         uint8_t* y_row0 = y_plane + (size_t)j * (size_t)w;
@@ -186,7 +306,113 @@ static void bgra_to_i420(const uint8_t* bgra, int stride, int w, int h, uint8_t*
     }
 }
 
-static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps, int bitrate_kbps) {
+static void oh264_convert_stripe(
+    DiscOpenH264* ctx,
+    const uint8_t* bgra,
+    int stride,
+    int y_start,
+    int y_end
+) {
+    if (!ctx || !ctx->i420 || !bgra) return;
+    oh264_bgra_to_i420_rows(bgra, stride, ctx->width, ctx->height, ctx->i420, y_start, y_end);
+}
+
+static void bgra_to_i420(const uint8_t* bgra, int stride, int w, int h, uint8_t* dst) {
+    oh264_bgra_to_i420_rows(bgra, stride, w, h, dst, 0, h);
+}
+
+static int oh264_init_ext(
+    DiscISVCEncoder* enc,
+    int w,
+    int h,
+    int fps,
+    int bitrate_kbps,
+    int hd_mode,
+    int threads,
+    int usage_type,
+    int profile_idc,
+    int cabac
+) {
+    DiscSEncParamExt ext;
+    memset(&ext, 0, sizeof(ext));
+    if (enc->lpVtbl->GetDefaultParams(enc, &ext) != 0) {
+        return -1;
+    }
+
+    int eff_fps = fps > 0 ? fps : 30;
+    int target_bps = (bitrate_kbps > 0 ? bitrate_kbps : 4000) * 1000;
+    int max_bps = target_bps * 2;
+    int min_qp = hd_mode ? 10 : 14;
+    int max_qp = hd_mode ? 28 : 36;
+    if (threads < 1) threads = 1;
+    if (threads > 4) threads = 4;
+
+    ext.iUsageType = usage_type;
+    ext.iPicWidth = w;
+    ext.iPicHeight = h;
+    ext.iTargetBitrate = target_bps;
+    ext.iMaxBitrate = max_bps;
+    ext.iRCMode = DISC_OH264_RC_TIMESTAMP_MODE;
+    ext.fMaxFrameRate = (float)eff_fps;
+
+    ext.iTemporalLayerNum = 1;
+    ext.iSpatialLayerNum = 1;
+    ext.iComplexityMode = DISC_OH264_MEDIUM_COMPLEXITY;
+    ext.uiIntraPeriod = (unsigned int)(eff_fps * 4);
+    ext.iEntropyCodingModeFlag = cabac ? 1 : 0;
+    ext.bEnableFrameSkip = 0;
+    ext.iMinQp = min_qp;
+    ext.iMaxQp = max_qp;
+    ext.iMultipleThreadIdc = (unsigned short)threads;
+    ext.bUseLoadBalancing = 1;
+    ext.bEnableDenoise = 0;
+    ext.bEnableBackgroundDetection = 1;
+    ext.bEnableAdaptiveQuant = 1;
+    ext.bEnableFrameCroppingFlag = 1;
+    ext.bEnableSceneChangeDetect = 1;
+
+    DiscSSpatialLayerConfig* sl = &ext.sSpatialLayers[0];
+    sl->iVideoWidth = w;
+    sl->iVideoHeight = h;
+    sl->fFrameRate = (float)eff_fps;
+    sl->iSpatialBitrate = target_bps;
+    sl->iMaxSpatialBitrate = max_bps;
+    sl->uiProfileIdc = profile_idc;
+    if (threads > 1) {
+        sl->sSliceArgument.uiSliceMode = DISC_OH264_SM_FIXEDSLCNUM_SLICE;
+        sl->sSliceArgument.uiSliceNum = (unsigned int)threads;
+    } else {
+        sl->sSliceArgument.uiSliceMode = DISC_OH264_SM_SINGLE_SLICE;
+        sl->sSliceArgument.uiSliceNum = 1;
+    }
+    // VUI colorimetry casando exatamente com bgra_to_i420:
+    // BT.709 limited-range (16-235) para >= 720p; BT.601 para SD.
+    sl->bVideoSignalTypePresent = 1;
+    sl->uiVideoFormat = 5; // unspecified
+    sl->bFullRange = 0;    // limited 16-235
+    sl->bColorDescriptionPresent = 1;
+    if (w >= 1280 || h >= 720) {
+        sl->uiColorPrimaries = 1;
+        sl->uiTransferCharacteristics = 1;
+        sl->uiColorMatrix = 1;
+    } else {
+        sl->uiColorPrimaries = 6;
+        sl->uiTransferCharacteristics = 6;
+        sl->uiColorMatrix = 6;
+    }
+
+    return enc->lpVtbl->InitializeExt(enc, &ext);
+}
+
+static DiscOpenH264* oh264_create_ext(
+    const wchar_t* dll_path,
+    int w,
+    int h,
+    int fps,
+    int bitrate_kbps,
+    int hd_mode,
+    int threads
+) {
     if (!is_absolute_drive_path(dll_path)) return NULL;
     if (w < 2 || h < 2 || (w & 1) != 0 || (h & 1) != 0 || w > 16384 || h > 16384) return NULL;
 
@@ -206,39 +432,39 @@ static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps
         return NULL;
     }
 
-    DiscSEncParamBase param;
-    memset(&param, 0, sizeof(param));
-    // Câmera (0), não SCREEN_CONTENT_REAL_TIME (1). No OpenH264 2.4.1 o modo
-    // de tela emite IDR em TODO quadro mesmo com ENCODER_OPTION_IDR_INTERVAL
-    // configurado (sonda 2026-12-22: 36/36 e 48/48 keyframes). Isso torna
-    // iTargetBitrate/SetBitrate quase inócuo. O modo câmera gera P-frames
-    // (~2s de GOP) e respondeu 2,46x entre 622 e 9331 kbps na mesma sonda.
-    param.iUsageType = DISC_OH264_CAMERA_VIDEO_REAL_TIME;
-    param.iPicWidth = w;
-    param.iPicHeight = h;
-    param.iTargetBitrate = bitrate_kbps * 1000;
-    // A captura usa dirty-rects: a taxa de entrada é variável (os logs reais
-    // mostraram 7–22 FPS com o encoder configurado em 30). No modo BITRATE o
-    // RC do OpenH264 reclama e dimensiona o orçamento por quadro como se todo
-    // quadro chegasse; o modo TIMESTAMP usa o intervalo real e aproveita o
-    // alvo também nos quadros alterados. Era o warning "Actual input framerate".
-    param.iRCMode = DISC_OH264_RC_TIMESTAMP_MODE;
-    param.fMaxFrameRate = (float)(fps > 0 ? fps : 30);
+    int eff_fps = fps > 0 ? fps : 30;
+    int eff_bitrate = bitrate_kbps > 0 ? bitrate_kbps : 4000;
+    if (threads < 1) threads = 1;
+    if (threads > 4) threads = 4;
 
-    if (enc->lpVtbl->Initialize(enc, &param) != 0) {
+    // Tenta InitializeExt com Main+CABAC (CAMERA_VIDEO_REAL_TIME preserva P-frames
+    // em OpenH264 2.4.1 — SCREEN_CONTENT_REAL_TIME gera all-IDR), depois fallback
+    // Baseline+CAVLC e, em último caso, Initialize(SEncParamBase).
+    int rc = oh264_init_ext(enc, w, h, eff_fps, eff_bitrate, hd_mode, threads,
+                            DISC_OH264_CAMERA_VIDEO_REAL_TIME, DISC_OH264_PRO_MAIN, 1);
+    if (rc != 0) {
+        rc = oh264_init_ext(enc, w, h, eff_fps, eff_bitrate, hd_mode, threads,
+                            DISC_OH264_CAMERA_VIDEO_REAL_TIME, DISC_OH264_PRO_BASELINE, 0);
+    }
+    if (rc != 0) {
+        DiscSEncParamBase param;
+        memset(&param, 0, sizeof(param));
+        param.iUsageType = DISC_OH264_CAMERA_VIDEO_REAL_TIME;
+        param.iPicWidth = w;
+        param.iPicHeight = h;
+        param.iTargetBitrate = eff_bitrate * 1000;
+        param.iRCMode = DISC_OH264_RC_TIMESTAMP_MODE;
+        param.fMaxFrameRate = (float)eff_fps;
+        rc = enc->lpVtbl->Initialize(enc, &param);
+    }
+    if (rc != 0) {
         destroy_fn(enc);
         FreeLibrary(dll);
         return NULL;
     }
 
-    // DESEMPENHO (2026-12-18): com Initialize(SEncParamBase) o OpenH264 2.4.1
-    // acabava gerando IDR em TODO frame (all-intra: a sonda mostrou SPS+PPS+IDR
-    // em f=0..5). Em tela 1400x990 isso dava encode de ~100-140 ms e o rate
-    // control entrava em iContinualSkipFrames (fps real ~1,6). Definimos
-    // explicitamente o período de IDR (~2 s) — os frames inter passam a ser P —
-    // e desligamos o skip de frames do RC.
     {
-        int idr_interval = (fps > 0 ? fps : 30) * 2;
+        int idr_interval = eff_fps * 4;
         if (enc->lpVtbl->SetOption(enc, DISC_ENCODER_OPTION_IDR_INTERVAL, &idr_interval) != 0) {
             fprintf(stderr, "[openh264] SetOption(IDR_INTERVAL=%d) falhou; IDR periodico pode nao ser aplicado\n", idr_interval);
         }
@@ -246,6 +472,9 @@ static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps
         if (enc->lpVtbl->SetOption(enc, DISC_ENCODER_OPTION_RC_FRAME_SKIP, &frame_skip) != 0) {
             fprintf(stderr, "[openh264] SetOption(RC_FRAME_SKIP=0) falhou; RC pode pular frames\n");
         }
+        typedef struct { int iLayer; int iBitrate; } SBitrateInfo;
+        SBitrateInfo max_bi = {0, eff_bitrate * 2000};
+        enc->lpVtbl->SetOption(enc, DISC_ENCODER_OPTION_MAX_BITRATE, &max_bi);
     }
 
     DiscOpenH264* ctx = (DiscOpenH264*)calloc(1, sizeof(DiscOpenH264));
@@ -269,27 +498,30 @@ static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps
     ctx->destroy_fn = destroy_fn;
     ctx->width = w;
     ctx->height = h;
-    ctx->fps = fps > 0 ? fps : 30;
-    ctx->bitrate_kbps = bitrate_kbps > 0 ? bitrate_kbps : 4000;
+    ctx->fps = eff_fps;
+    ctx->bitrate_kbps = eff_bitrate;
+    ctx->hd_mode = hd_mode ? 1 : 0;
+    ctx->min_qp = hd_mode ? 10 : 14;
+    ctx->max_qp = hd_mode ? 28 : 36;
     return ctx;
 }
 
-static int oh264_encode_bgra(
+static DiscOpenH264* oh264_create(const wchar_t* dll_path, int w, int h, int fps, int bitrate_kbps) {
+    return oh264_create_ext(dll_path, w, h, fps, bitrate_kbps, 0, 1);
+}
+
+static int oh264_encode_i420(
     DiscOpenH264* ctx,
-    const uint8_t* bgra,
-    int stride,
     int64_t pts_ms,
     int force_idr,
     uint8_t** out_data,
     int* out_len,
     int* out_is_keyframe
 ) {
-    if (!ctx || !ctx->enc || !bgra) return -1;
+    if (!ctx || !ctx->enc || !ctx->i420) return -1;
     if (force_idr) {
-        // -1 = todos os layers (default da assinatura real do OpenH264 2.x).
         ctx->enc->lpVtbl->ForceIntraFrame(ctx->enc, 1, -1);
     }
-    bgra_to_i420(bgra, stride, ctx->width, ctx->height, ctx->i420);
 
     DiscSSourcePicture pic;
     memset(&pic, 0, sizeof(pic));
@@ -360,10 +592,26 @@ static int oh264_encode_bgra(
     return 0;
 }
 
+static int oh264_encode_bgra(
+    DiscOpenH264* ctx,
+    const uint8_t* bgra,
+    int stride,
+    int64_t pts_ms,
+    int force_idr,
+    uint8_t** out_data,
+    int* out_len,
+    int* out_is_keyframe
+) {
+    if (!ctx || !ctx->enc || !bgra) return -1;
+    bgra_to_i420(bgra, stride, ctx->width, ctx->height, ctx->i420);
+    return oh264_encode_i420(ctx, pts_ms, force_idr, out_data, out_len, out_is_keyframe);
+}
+
 static int oh264_set_bitrate(DiscOpenH264* ctx, int bitrate_kbps) {
     if (!ctx || !ctx->enc || bitrate_kbps <= 0) return -1;
     typedef struct { int iLayer; int iBitrate; } SBitrateInfo;
-    SBitrateInfo max_bi = {0, bitrate_kbps * 1500};
+    int max_mult = ctx->hd_mode ? 2000 : 1500;
+    SBitrateInfo max_bi = {0, bitrate_kbps * max_mult};
     SBitrateInfo bi = {0, bitrate_kbps * 1000};
     int rc;
     if (bitrate_kbps > ctx->bitrate_kbps) {

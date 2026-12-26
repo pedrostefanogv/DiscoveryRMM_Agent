@@ -9,8 +9,8 @@ import "testing"
 // contador zerado por keyframe / estouro do GOP.
 func TestOpenH264GOPCounterRules(t *testing.T) {
 	e := &openH264Encoder{fps: 30}
-	if got := e.gopFrames(); got != 60 {
-		t.Fatalf("gopFrames(30fps) = %d, esperado 60", got)
+	if got := e.gopFrames(); got != 120 {
+		t.Fatalf("gopFrames(30fps) = %d, esperado 120", got)
 	}
 
 	// (a) primeiro frame sempre IDR.
@@ -23,7 +23,7 @@ func TestOpenH264GOPCounterRules(t *testing.T) {
 	}
 
 	// Frames seguintes nao forcam IDR antes do GOP.
-	for f := 1; f <= 59; f++ {
+	for f := 1; f <= 119; f++ {
 		if e.beginFrameForceIDR() != 0 {
 			t.Fatalf("frame %d nao deveria forcar IDR (contador=%d)", f, e.framesSinceKey)
 		}
@@ -33,8 +33,8 @@ func TestOpenH264GOPCounterRules(t *testing.T) {
 		t.Fatalf("contador %d ainda dentro do GOP, nao deveria forcar IDR", e.framesSinceKey)
 	}
 	e.finishFrame(false)
-	if e.framesSinceKey != 60 {
-		t.Fatalf("contador = %d, esperado 60 (GOP)", e.framesSinceKey)
+	if e.framesSinceKey != 120 {
+		t.Fatalf("contador = %d, esperado 120 (GOP)", e.framesSinceKey)
 	}
 
 	// (c) contador atingiu o GOP -> forca IDR.
@@ -68,10 +68,10 @@ func TestOpenH264GOPCounterRules(t *testing.T) {
 		t.Fatalf("keyframe deveria zerar o contador, got %d", e.framesSinceKey)
 	}
 
-	// fps baixo -> GOP de 4 frames (~2s): IDRs nos frames 0 e 5.
+	// fps baixo -> GOP de 8 frames (~4s): IDRs nos frames 0 e 9.
 	s := &openH264Encoder{fps: 2}
-	if got := s.gopFrames(); got != 4 {
-		t.Fatalf("gopFrames(2fps) = %d, esperado 4", got)
+	if got := s.gopFrames(); got != 8 {
+		t.Fatalf("gopFrames(2fps) = %d, esperado 8", got)
 	}
 	forces := 0
 	for f := 0; f < 10; f++ {
@@ -83,6 +83,6 @@ func TestOpenH264GOPCounterRules(t *testing.T) {
 		s.finishFrame(false)
 	}
 	if forces != 2 {
-		t.Fatalf("esperado 2 IDRs em 10 frames a 2fps (GOP=4), obtido %d", forces)
+		t.Fatalf("esperado 2 IDRs em 10 frames a 2fps (GOP=8), obtido %d", forces)
 	}
 }

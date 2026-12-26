@@ -48,16 +48,17 @@ func (cs *CodecSelector) Select(profile string, preferredCodec string) screen.En
 	return enc
 }
 
-// SelectChecked resolve o encoder e REPORTA quando o codec pedido não existe
-// ou não está disponível neste build.
+// SelectChecked resolve o encoder de imagem (tiles/fallback) e REPORTA quando
+// o codec pedido não existe ou não está disponível neste build.
 //
 // Contrato:
-//   - "auto"/"" → JPEG (o codec universal, sempre disponível).
-//   - "jpeg"     → JPEG.
-//   - "webp"     → WebP quando o build tem cgo+libwebp; caso contrário erro
+//   - "auto"/"" → WebP quando cgo+libwebp está presente; caso contrário JPEG.
+//   - "jpeg"/"jpg" → JPEG.
+//   - "webp" → WebP quando o build tem cgo+libwebp; caso contrário erro
 //     EXPLÍCITO (nunca JPEG silencioso).
-//   - "h264"     → sempre erro, com o motivo real (política de licença).
-//   - desconhecido → erro explícito em vez de cair em JPEG.
+//   - "h264"/"avc"/"av1" → gerenciados pelo pipeline de vídeo (videoenc);
+//     devolve WebP/JPEG como encoder de fallback de imagem sem erro.
+//   - desconhecido → erro explícito (*ErrCodecUnavailable) com fallback JPEG.
 //
 // Nunca devolve encoder nil: o chamador sempre tem algo para usar; o erro
 // existe para o operador saber que NÃO recebeu o que pediu.

@@ -75,6 +75,10 @@ type BandwidthGateConfig struct {
 	// operador que escolha "sem limite".
 	ServerMaxKbps float64
 
+	// UserAutoCapKbps: teto opcional escolhido pelo operador dentro do modo Auto
+	// (ex.: 2000 kbps para 4G/VPN). 0 = sem teto do usuário; < 0 em update = preserva.
+	UserAutoCapKbps int
+
 	// Fator de reabertura: o gate só reabre quando o bitrate cai abaixo de
 	// CeilingKbps*ReopenFactor. <1 cria histerese.
 	ReopenFactor float64
@@ -309,7 +313,12 @@ func (g *BandwidthGate) Observe(recvKbps float64, recvFrames int) {
 			g.over++
 			if g.over >= g.cfg.CloseAfterWindows {
 				g.closed = true
-				g.closedAt = g.now()
+				now := g.now()
+				if g.opened.IsZero() || now.Sub(g.opened) >= g.cfg.ReopenHoldFor {
+					g.closedAt = now
+				} else {
+					g.closedAt = time.Time{}
+				}
 				g.closeCount++
 				g.under = 0
 			}
@@ -332,7 +341,70 @@ func (g *BandwidthGate) Observe(recvKbps float64, recvFrames int) {
 		}
 	} else {
 		g.under = 0
-		g.closedAt = g.now()
+	}
+}
+
+// ObserveHardCap aplica o gate de pausa em modo BandwidthAuto quando existe
+// ServerMaxKbps ou UserAutoCapKbps configurado, sem alterar o teto legado em conteúdo leve.
+func (g *BandwidthGate) ObserveHardCap(recvKbps float64, recvFrames int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	capKbps := applyServerCap(float64(g.cfg.UserAutoCapKbps), g.cfg)
+	if capKbps <= 0 {
+		return
+	}
+	g.lastKbps = recvKbps
+
+	if recvFrames <= 0 {
+		if !g.closed {
+			return
+		}
+		g.under++
+		if g.under >= g.cfg.OpenAfterWindows {
+			g.closed = false
+			g.closedAt = time.Time{}
+			g.openCount++
+			g.opened = g.now()
+			g.over = 0
+			g.under = 0
+		}
+		return
+	}
+
+	reopenBelow := capKbps * g.cfg.ReopenFactor
+	if !g.closed {
+		if recvKbps > capKbps {
+			g.over++
+			if g.over >= g.cfg.CloseAfterWindows {
+				g.closed = true
+				now := g.now()
+				if g.opened.IsZero() || now.Sub(g.opened) >= g.cfg.ReopenHoldFor {
+					g.closedAt = now
+				} else {
+					g.closedAt = time.Time{}
+				}
+				g.closeCount++
+				g.under = 0
+			}
+		} else {
+			g.over = 0
+		}
+		return
+	}
+
+	if recvKbps < reopenBelow {
+		g.under++
+		if g.under >= g.cfg.OpenAfterWindows {
+			g.closed = false
+			g.closedAt = time.Time{}
+			g.openCount++
+			g.opened = g.now()
+			g.over = 0
+			g.under = 0
+		}
+	} else {
+		g.under = 0
 	}
 }
 
@@ -347,16 +419,20 @@ func (g *BandwidthGate) Paused() bool {
 		return false
 	}
 	// Carência: se reabriu há pouco tempo, não fecha de novo imediatamente.
-	if !g.opened.IsZero() && g.now().Sub(g.opened) < g.cfg.ReopenHoldFor {
+	now := g.now()
+	if !g.opened.IsZero() && now.Sub(g.opened) < g.cfg.ReopenHoldFor {
 		return false
+	}
+	if g.closedAt.IsZero() {
+		g.closedAt = now
 	}
 	// Teto de pausa: se já passou MaxCloseDuration sem reabrir por netstats,
 	// reabre automaticamente para impedir congelamento permanente da tela.
-	if g.cfg.MaxCloseDuration > 0 && !g.closedAt.IsZero() && g.now().Sub(g.closedAt) >= g.cfg.MaxCloseDuration {
+	if g.cfg.MaxCloseDuration > 0 && now.Sub(g.closedAt) >= g.cfg.MaxCloseDuration {
 		g.closed = false
 		g.closedAt = time.Time{}
 		g.openCount++
-		g.opened = g.now()
+		g.opened = now
 		g.over = 0
 		g.under = 0
 		return false
@@ -411,10 +487,13 @@ func (g *BandwidthGate) SetCeiling(kbps float64) {
 }
 
 // SetLimits atualiza os limites do modo AUTO e o teto absoluto do servidor em
-// runtime, sem trocar o modo. Campo <= 0 preserva o valor corrente.
+// runtime, sem trocar o modo.
+//   - autoMin/autoMax/autoStep <= 0 preservam o valor corrente.
+//   - serverMax < 0 preserva o valor corrente; serverMax == 0 REMOVE o teto do
+//     servidor explicitamente; serverMax > 0 aplica o novo teto absoluto.
 //
 // O teto corrente é revalidado: se o novo ServerMax ficou abaixo dele, o teto
-// desce imediatamente (a política nova vale já na próxima janela).
+// desce imediatamente; se foi zerado em HD, o gate volta a ficar sem teto.
 func (g *BandwidthGate) SetLimits(autoMin, autoMax, autoStep, serverMax float64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -431,7 +510,8 @@ func (g *BandwidthGate) SetLimits(autoMin, autoMax, autoStep, serverMax float64)
 	if autoStep > 0 {
 		g.cfg.AutoStepKbps = autoStep
 	}
-	if serverMax > 0 {
+	prevServerMax := g.cfg.ServerMaxKbps
+	if serverMax >= 0 {
 		g.cfg.ServerMaxKbps = serverMax
 	}
 	// O teto inicial acompanha o range: trocar o range não pode deixar a
@@ -439,24 +519,32 @@ func (g *BandwidthGate) SetLimits(autoMin, autoMax, autoStep, serverMax float64)
 	g.autoStartKbps = clampKbps(g.autoStartKbps, g.cfg.AutoMinKbps, g.cfg.AutoMaxKbps)
 
 	// Revalida o teto corrente contra o novo range/limite.
-	//
-	// Três casos:
-	//   - teto > 0: apenas clampado ao range e ao teto do servidor;
-	//   - teto == 0 no modo AUTO: parte do piso do range;
-	//   - teto == 0 nos modos HD/MANUAL: segue SEM teto PRÓPRIO, mas o
-	//     ServerMaxKbps (se houver) passa a valer — foi o bug que o teste
-	//     TestBandwidthSetLimitsUpdatesServerCap pegou: em HD com ServerMax
-	//     novo, o teto ficava 0 e o limite do servidor era ignorado.
-	if g.cfg.CeilingKbps > 0 {
-		c := clampKbps(g.cfg.CeilingKbps, g.cfg.AutoMinKbps, g.cfg.AutoMaxKbps)
-		g.cfg.CeilingKbps = applyServerCap(c, g.cfg)
-	} else if g.cfg.Mode == BandwidthAuto {
-		// Sem teto corrente no modo auto: parte do teto INICIAL do auto (o mesmo
-		// critério do SetMode), não do piso.
-		g.cfg.CeilingKbps = applyServerCap(g.autoStartKbps, g.cfg)
-	} else {
-		// HD/MANUAL sem teto próprio: o servidor ainda pode impor um.
+	switch g.cfg.Mode {
+	case BandwidthHD:
 		g.cfg.CeilingKbps = applyServerCap(0, g.cfg)
+	case BandwidthAuto:
+		if g.cfg.CeilingKbps > 0 {
+			c := clampKbps(g.cfg.CeilingKbps, g.cfg.AutoMinKbps, g.cfg.AutoMaxKbps)
+			g.cfg.CeilingKbps = applyServerCap(c, g.cfg)
+		} else {
+			g.cfg.CeilingKbps = applyServerCap(g.autoStartKbps, g.cfg)
+		}
+	default: // BandwidthManual
+		if g.cfg.CeilingKbps > 0 {
+			if prevServerMax > 0 && g.cfg.ServerMaxKbps == 0 && g.cfg.CeilingKbps == prevServerMax {
+				// Teto manual era apenas o antigo teto do servidor: libera.
+				g.cfg.CeilingKbps = 0
+			} else {
+				g.cfg.CeilingKbps = applyServerCap(g.cfg.CeilingKbps, g.cfg)
+			}
+		} else {
+			g.cfg.CeilingKbps = applyServerCap(0, g.cfg)
+		}
+	}
+	if g.cfg.CeilingKbps <= 0 {
+		g.closed = false
+		g.closedAt = time.Time{}
+		g.over, g.under = 0, 0
 	}
 }
 
@@ -528,15 +616,30 @@ func (g *BandwidthGate) CeilingKbps() float64 {
 	return g.cfg.CeilingKbps
 }
 
+// SetUserAutoCapKbps atualiza o teto opcional do operador no modo Auto
+// (0 = sem limite; < 0 preserva o valor corrente).
+func (g *BandwidthGate) SetUserAutoCapKbps(kbps int) {
+	if kbps < 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cfg.UserAutoCapKbps = kbps
+	if g.cfg.Mode == BandwidthAuto && applyServerCap(float64(g.cfg.UserAutoCapKbps), g.cfg) <= 0 {
+		g.closed = false
+		g.closedAt = time.Time{}
+		g.over, g.under = 0, 0
+	}
+}
+
 // HardCapKbps é o limite que o controlador de taxa pode usar. No Auto, o teto
-// corrente (semente/etapas por recvKbps) NÃO é um limite de transporte: só o
-// ServerMaxKbps é duro. O Auto é controlado pelo alvo de bitrate e pelo
-// feedback de congestão, não pelo consumo de conteúdo.
+// corrente (semente/etapas por recvKbps) NÃO é um limite de transporte: valem
+// apenas o UserAutoCapKbps (teto opcional do operador) e o ServerMaxKbps.
 func (g *BandwidthGate) HardCapKbps() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.cfg.Mode == BandwidthAuto {
-		return int(applyServerCap(0, g.cfg))
+		return int(applyServerCap(float64(g.cfg.UserAutoCapKbps), g.cfg))
 	}
 	return int(g.cfg.CeilingKbps)
 }

@@ -4,6 +4,7 @@ package platform
 
 import (
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -14,8 +15,42 @@ import (
 var (
 	hostSampleMu                 sync.Mutex
 	hostCPUSampler               = NewCPUSampler()
+	hostCPUWarmed                bool
 	procGlobalMemoryStatusExHost = modkernel32CPU.NewProc("GlobalMemoryStatusEx")
 )
+
+func init() {
+	// Pré-aquece o baseline de CPU em background no boot do processo para que
+	// SeedAutoImageQuality() já receba uma leitura real (>= 0) em vez de -1.
+	go func() {
+		WarmupCPUSampler(250 * time.Millisecond)
+	}()
+}
+
+// WarmupCPUSampler garante que hostCPUSampler tenha pelo menos uma amostra
+// válida (baseline + intervalo >= wait) antes de SeedAutoImageQuality().
+func WarmupCPUSampler(wait time.Duration) {
+	hostSampleMu.Lock()
+	if hostCPUWarmed {
+		hostSampleMu.Unlock()
+		return
+	}
+	// Coleta baseline inicial sem segurar lock durante o sleep.
+	_ = hostCPUSampler.Sample()
+	hostSampleMu.Unlock()
+
+	if wait > 0 {
+		time.Sleep(wait)
+	}
+
+	hostSampleMu.Lock()
+	if !hostCPUWarmed {
+		if v := hostCPUSampler.Sample(); v >= 0 {
+			hostCPUWarmed = true
+		}
+	}
+	hostSampleMu.Unlock()
+}
 
 type memoryStatusExHost struct {
 	cbSize                  uint32

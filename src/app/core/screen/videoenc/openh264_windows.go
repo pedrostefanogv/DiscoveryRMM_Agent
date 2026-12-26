@@ -10,6 +10,7 @@ import "C"
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -49,12 +50,26 @@ func newOpenH264Encoder(cfg Config) (VideoEncoder, error) {
 		return nil, err
 	}
 
-	h := C.oh264_create(
+	threads := runtime.NumCPU()
+	if threads < 1 {
+		threads = 1
+	}
+	if threads > 4 {
+		threads = 4
+	}
+	hdFlag := C.int(0)
+	if cfg.HDMode {
+		hdFlag = 1
+	}
+
+	h := C.oh264_create_ext(
 		(*C.wchar_t)(unsafe.Pointer(wpath)),
 		C.int(cfg.Width),
 		C.int(cfg.Height),
 		C.int(cfg.FPS),
 		C.int(cfg.BitrateKbps),
+		hdFlag,
+		C.int(threads),
 	)
 	if h == nil {
 		return nil, fmt.Errorf("falha ao inicializar OpenH264 a partir de %s", dllPath)
@@ -76,8 +91,8 @@ func (e *openH264Encoder) ForceKeyframe() {
 	e.forceKeyNext.Store(true)
 }
 
-// gopFrames retorna o periodo de IDR em frames (~2 segundos).
-func (e *openH264Encoder) gopFrames() int { return max(1, 2*e.fps) }
+// gopFrames retorna o periodo de IDR em frames (~4 segundos).
+func (e *openH264Encoder) gopFrames() int { return max(1, 4*e.fps) }
 
 // beginFrameForceIDR decide se o frame atual deve ser IDR: (a) primeiro frame,
 // (b) pedido explicito do viewer (prioridade) ou (c) contador de frames sem
@@ -133,19 +148,56 @@ func (e *openH264Encoder) EncodeBGRA(bgra []byte, stride int, pts time.Duration)
 	// GOP (~2s) contando os frames desde o ultimo keyframe emitido.
 	fk := C.int(e.beginFrameForceIDR())
 
+	// Paraleliza bgra_to_i420 por faixas horizontais (múltiplos de 2) em
+	// telas >= 240px de altura para reduzir latência de conversão YUV420.
+	stripes := runtime.NumCPU()
+	if stripes > 4 {
+		stripes = 4
+	}
 	var outPtr *C.uint8_t
 	var outLen C.int
 	var outKey C.int
-	rc := C.oh264_encode_bgra(
-		e.ctx,
-		(*C.uint8_t)(unsafe.Pointer(&bgra[0])),
-		C.int(stride),
-		C.int64_t(pts.Milliseconds()),
-		fk,
-		&outPtr,
-		&outLen,
-		&outKey,
-	)
+	var rc C.int
+	if stripes > 1 && e.height >= 240 {
+		bgraPtr := (*C.uint8_t)(unsafe.Pointer(&bgra[0]))
+		cStride := C.int(stride)
+		rowsPerStripe := ((e.height / stripes) + 1) &^ 1
+		if rowsPerStripe < 2 {
+			rowsPerStripe = 2
+		}
+		var wg sync.WaitGroup
+		for y0 := 0; y0 < e.height; y0 += rowsPerStripe {
+			y1 := y0 + rowsPerStripe
+			if y1 > e.height {
+				y1 = e.height
+			}
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				C.oh264_convert_stripe(e.ctx, bgraPtr, cStride, C.int(start), C.int(end))
+			}(y0, y1)
+		}
+		wg.Wait()
+		rc = C.oh264_encode_i420(
+			e.ctx,
+			C.int64_t(pts.Milliseconds()),
+			fk,
+			&outPtr,
+			&outLen,
+			&outKey,
+		)
+	} else {
+		rc = C.oh264_encode_bgra(
+			e.ctx,
+			(*C.uint8_t)(unsafe.Pointer(&bgra[0])),
+			C.int(stride),
+			C.int64_t(pts.Milliseconds()),
+			fk,
+			&outPtr,
+			&outLen,
+			&outKey,
+		)
+	}
 	if rc != 0 {
 		if fk != 0 {
 			e.forceKeyNext.Store(true)

@@ -27,6 +27,9 @@ type Config struct {
 	FPS         int
 	BitrateKbps int
 	LowLatency  bool
+	// HDMode ativa parâmetros de alta nitidez (Capped VBR 2x alvo, QP 10..28,
+	// perfil High/Main CABAC) em vez do perfil equilibrado do modo Auto (QP 14..36).
+	HDMode bool
 	// D3D11DevicePtr opcional (*ID3D11Device) para zero-copy GPU no Windows.
 	D3D11DevicePtr uintptr
 }

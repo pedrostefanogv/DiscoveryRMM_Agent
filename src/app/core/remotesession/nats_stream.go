@@ -59,6 +59,9 @@ type NatsStreamHandler struct {
 	// transportSeq numera os frames de transport_info publicados. É apenas
 	// informativo, mas mantém a leitura do canal de controle ordenada.
 	transportSeq atomic.Uint64
+
+	// fragSeq numera cada frame fragmentado publicado em .frame.frag (header DFR2).
+	fragSeq atomic.Uint32
 }
 
 // DefaultMaxPayloadBytes é o padrão (2MB), alinhado ao servidor NATS.
@@ -188,15 +191,14 @@ func (h *NatsStreamHandler) PublishFrame(sessionID string, frameData []byte) err
 		return h.nc.Publish(subject, frameData)
 	}
 
-	// ── Fragmentação JUMBO ──
+	// ── Fragmentação JUMBO (protocolo DFR2, 20 bytes) ──
 	// Formato de cada fragmento:
-	//   [4B totalLen][4B offset][2B fragIndex][2B fragCount][payload]
-	// O offset explícito torna o reassembly determinístico (o tamanho de
-	// fragmento no agent pode não dividir o total uniformemente).
-	const fragHeaderLen = 12
-	maxFrag := h.maxPayloadBytes - 32 // reserva margem p/ header NATS
-	if maxFrag <= fragHeaderLen {
-		maxFrag = fragHeaderLen + 64
+	//   [4B magic "DFR2"][4B frameSeq BE][4B totalLen BE][4B offset BE][2B fragIdx BE][2B fragCnt BE][payload]
+	// O frameSeq explícito impede mistura de fragmentos de frames diferentes.
+	const fragHeaderLen = 20
+	maxFrag := h.maxPayloadBytes - 32 - fragHeaderLen // reserva margem p/ header NATS + DFR2
+	if maxFrag <= 64 {
+		maxFrag = 64
 	}
 
 	total := len(frameData)
@@ -205,6 +207,7 @@ func (h *NatsStreamHandler) PublishFrame(sessionID string, frameData []byte) err
 		count = 65535 // limita nº de fragmentos
 	}
 
+	seq := h.fragSeq.Add(1)
 	base := h.publishSubject(sessionID, "frame.frag")
 	for i := 0; i < count; i++ {
 		start := i * maxFrag
@@ -215,10 +218,12 @@ func (h *NatsStreamHandler) PublishFrame(sessionID string, frameData []byte) err
 		part := frameData[start:end]
 
 		buf := make([]byte, fragHeaderLen+len(part))
-		binary.BigEndian.PutUint32(buf[0:4], uint32(total))
-		binary.BigEndian.PutUint32(buf[4:8], uint32(start))
-		binary.BigEndian.PutUint16(buf[8:10], uint16(i))
-		binary.BigEndian.PutUint16(buf[10:12], uint16(count))
+		copy(buf[0:4], "DFR2")
+		binary.BigEndian.PutUint32(buf[4:8], seq)
+		binary.BigEndian.PutUint32(buf[8:12], uint32(total))
+		binary.BigEndian.PutUint32(buf[12:16], uint32(start))
+		binary.BigEndian.PutUint16(buf[16:18], uint16(i))
+		binary.BigEndian.PutUint16(buf[18:20], uint16(count))
 		copy(buf[fragHeaderLen:], part)
 
 		if err := h.nc.Publish(base, buf); err != nil {
@@ -226,6 +231,15 @@ func (h *NatsStreamHandler) PublishFrame(sessionID string, frameData []byte) err
 		}
 	}
 	return nil
+}
+
+// PublishRawEvent publica um payload JSON cru no subject .event da sessão
+// (usado por mensagens de baixa latência/alta frequência como rtt-pong).
+func (h *NatsStreamHandler) PublishRawEvent(sessionID string, payload []byte) error {
+	if h == nil || h.nc == nil {
+		return nil
+	}
+	return h.nc.Publish(h.publishSubject(sessionID, "event"), payload)
 }
 
 // PublishTermOut envia saida do terminal para o viewer.

@@ -30,6 +30,7 @@ static const GUID DISC_CODECAPI_AVEncMPVDefaultBPictureCount = {0x8d390aac, 0xdc
 static const GUID DISC_CODECAPI_AVEncMPVGOPSize = {0x95f31b26, 0x95a4, 0x41aa, {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}};
 static const GUID DISC_CODECAPI_AVEncCommonRateControlMode = {0x1c0608e9, 0x370c, 0x4710, {0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23}};
 static const GUID DISC_CODECAPI_AVEncCommonMeanBitRate = {0xf7222374, 0x2144, 0x4815, {0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}};
+static const GUID DISC_CODECAPI_AVEncCommonMaxBitRate = {0x9651eae4, 0x39b9, 0x4ebf, {0x85, 0xef, 0xd7, 0xf4, 0x44, 0xec, 0x74, 0x65}};
 static const GUID DISC_CODECAPI_AVEncVideoForceKeyFrame = {0x398c1b98, 0x8353, 0x475a, {0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}};
 static const GUID DISC_MFSampleExtension_CleanPoint = {0x9cdf01d8, 0xa0f0, 0x43ba, {0xb0, 0x77, 0xea, 0xa0, 0x6c, 0xd7, 0x28, 0x43}};
 // {3c036de7-3ad0-4c9e-9216-ee6d6ac21cb3} MF_MT_MPEG_SEQUENCE_HEADER {BLOB}
@@ -58,6 +59,7 @@ static const IID DISC_IID_IMFShutdown = {0x97ec2ea4, 0x0e42, 0x4937, {0x97, 0xac
 #define DISC_MF_E_NOTACCEPTING 0xC00D36B5
 #define DISC_MF_E_TRANSFORM_STREAM_CHANGE 0xC00D6D61
 #define DISC_eAVEncCommonRateControlMode_CBR 0
+#define DISC_eAVEncCommonRateControlMode_PeakConstrainedVBR 1
 #define DISC_eAVEncH264VProfile_Base 66
 #define DISC_eAVEncH264VProfile_Main 77
 #define DISC_MFVideoTransferMatrix_BT709 1
@@ -697,13 +699,21 @@ MFHWEncoder* mf_hw_create(
         DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVLowLatencyMode, &v);
         v.vt = VT_UI4; v.ulVal = 0;
         DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncMPVDefaultBPictureCount, &v);
-        ULONG gop = (ULONG)(enc->fps * 2);
+        ULONG gop = (ULONG)(enc->fps * 4);
         if (gop < 30) gop = 30;
-        if (gop > 120) gop = 120;
+        if (gop > 240) gop = 240;
         v.vt = VT_UI4; v.ulVal = gop;
         DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncMPVGOPSize, &v);
-        v.vt = VT_UI4; v.ulVal = DISC_eAVEncCommonRateControlMode_CBR;
-        DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonRateControlMode, &v);
+        v.vt = VT_UI4; v.ulVal = DISC_eAVEncCommonRateControlMode_PeakConstrainedVBR;
+        if (FAILED(DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonRateControlMode, &v))) {
+            v.vt = VT_UI4; v.ulVal = DISC_eAVEncCommonRateControlMode_CBR;
+            DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonRateControlMode, &v);
+        }
+        ULONG mean_bps = (ULONG)(enc->bitrate_kbps * 1000);
+        v.vt = VT_UI4; v.ulVal = mean_bps;
+        DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonMeanBitRate, &v);
+        v.vt = VT_UI4; v.ulVal = mean_bps * 2;
+        DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonMaxBitRate, &v);
     }
 
     IMFTransform_ProcessMessage(enc->mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -1171,11 +1181,23 @@ int mf_hw_encode_d3d11_tex(
 
 int mf_hw_set_bitrate(MFHWEncoder* enc, int bitrate_kbps) {
     if (!enc || !enc->codec_api || bitrate_kbps <= 0) return -1;
-    VARIANT v;
-    VariantInit(&v);
-    v.vt = VT_UI4;
-    v.ulVal = (ULONG)(bitrate_kbps * 1000);
-    HRESULT hr = DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonMeanBitRate, &v);
+    VARIANT v_mean, v_max;
+    VariantInit(&v_mean);
+    VariantInit(&v_max);
+    v_mean.vt = VT_UI4;
+    v_mean.ulVal = (ULONG)(bitrate_kbps * 1000);
+    v_max.vt = VT_UI4;
+    v_max.ulVal = (ULONG)(bitrate_kbps * 2000);
+
+    HRESULT hr;
+    if (bitrate_kbps > enc->bitrate_kbps) {
+        // Sobe o teto MaxBitRate ANTES do MeanBitRate para PeakConstrainedVBR não rejeitar.
+        DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonMaxBitRate, &v_max);
+        hr = DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonMeanBitRate, &v_mean);
+    } else {
+        hr = DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonMeanBitRate, &v_mean);
+        DiscICodecAPI_SetValue(enc->codec_api, &DISC_CODECAPI_AVEncCommonMaxBitRate, &v_max);
+    }
     if (SUCCEEDED(hr)) enc->bitrate_kbps = bitrate_kbps;
     return SUCCEEDED(hr) ? 0 : -1;
 }

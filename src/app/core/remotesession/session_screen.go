@@ -109,10 +109,12 @@ type SessionScreen struct {
 	cursorStopCh   chan struct{}
 	cursorStopOnce sync.Once
 
-	frameSeq        uint64
-	webrtcSendFrame func([]byte) bool
-	stopCh          chan struct{}
-	doneCh          chan struct{}
+	frameSeq               uint64
+	webrtcSendFrame        func([]byte) bool
+	webrtcSendFrameNoSpill func([]byte) (sent bool, congested bool)
+	webrtcOnJitter         func(float64)
+	stopCh                 chan struct{}
+	doneCh                 chan struct{}
 
 	// Pipeline de vídeo HW (H.264 / AV1 via WebRTC RTP ou NATS WebCodecs "HVID").
 	videoPolicy        WebRtcPolicy
@@ -133,6 +135,8 @@ type SessionScreen struct {
 	// atomic: o worker de encode escreve (sob videoEncMu) e o produtor lê nos
 	// gates/watchdog sem lock — bool simples aqui era uma corrida de dados.
 	videoEncFailed        atomic.Bool
+	videoEncFailedUntil   atomic.Int64 // UnixMilli: cooldown exponencial para retry automático
+	videoEncFailStreak    atomic.Int32
 	gpuZeroCopyDisabled   atomic.Bool
 	encodeInFlight        atomic.Int32
 	lastPLIKeyFrameUnixMs atomic.Int64
@@ -150,6 +154,18 @@ type SessionScreen struct {
 	activeVideoBackend    atomic.Value
 	activeVideoPath       atomic.Value
 	activeVideoHW         atomic.Bool
+
+	// Janela móvel de desempenho de máquina (encode/capture) e histerese SW -> Dirty-Rect WebP Q90.
+	perfMu          sync.Mutex
+	perfEncMsSum    float64
+	perfCapMsSum    float64
+	perfFrames      int
+	perfWidth       int
+	perfHeight      int
+	swBadWindows    int
+	swGoodWindows   int
+	swTilesFallback atomic.Bool
+	lastVideoHDMode atomic.Bool
 
 	// forceVideoIDR: intenção de IDR no PRÓXIMO sample do encoder de vídeo.
 	// É separado de forceKeyFrame DE PROPÓSITO: aquele diz "o próximo frame
@@ -245,6 +261,126 @@ func (s *SessionScreen) SetWebRtcSendFrame(fn func([]byte) bool) {
 		return
 	}
 	s.webrtcSendFrame = fn
+}
+
+// SetWebRtcSendFrameNoSpill registra o envio pelo DataChannel "media" sem
+// spillover fora de ordem para o NATS quando o buffer SCTP está congestionado.
+func (s *SessionScreen) SetWebRtcSendFrameNoSpill(fn func([]byte) (sent bool, congested bool)) {
+	if s == nil {
+		return
+	}
+	s.webrtcSendFrameNoSpill = fn
+}
+
+// SetWebRtcJitterObserver registra callback para adaptar PlayoutDelayMin/Max
+// no stack WebRTC conforme o jitter reportado em netstats.
+func (s *SessionScreen) SetWebRtcJitterObserver(fn func(float64)) {
+	if s == nil {
+		return
+	}
+	s.webrtcOnJitter = fn
+}
+
+// isVideoStreamActive informa se o caminho de vídeo (WebRTC RTP ou NATS WebCodecs)
+// está ativo e apto a codificar quadros neste instante.
+func (s *SessionScreen) isVideoStreamActive(rtpMime string) bool {
+	if s == nil || s.isVideoEncBlocked() || s.videoDisabled.Load() || s.swTilesFallback.Load() || s.videoPolicy.VideoCodecMode == "tiles" {
+		return false
+	}
+	if rtpMime != "" {
+		return true
+	}
+	return s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()
+}
+
+// isHDMode retorna true quando a sessão está em Modo HD (manual, q >= 90,
+// sem teto de banda restritivo do modo manual).
+func (s *SessionScreen) isHDMode() bool {
+	if s == nil || s.quality == nil {
+		return false
+	}
+	if !s.quality.IsManualMode() {
+		return false
+	}
+	q := s.quality.Current()
+	if q.EffectiveJpegQuality() < imageQualityMax {
+		return false
+	}
+	if s.bandwidthGate != nil && s.bandwidthGate.Mode() != BandwidthHD {
+		return false
+	}
+	return true
+}
+
+// markVideoEncFailed registra falha de encoder com backoff exponencial (2s..30s)
+// em vez de travar o vídeo permanentemente até o fim da sessão.
+func (s *SessionScreen) markVideoEncFailed() {
+	streak := s.videoEncFailStreak.Add(1)
+	if streak > 5 {
+		streak = 5
+	}
+	backoff := time.Duration(2<<uint(streak-1)) * time.Second
+	if backoff > 30*time.Second {
+		backoff = 30 * time.Second
+	}
+	s.videoEncFailedUntil.Store(time.Now().Add(backoff).UnixMilli())
+	s.videoEncFailed.Store(true)
+}
+
+// isVideoEncBlocked verifica se o encoder de vídeo está em cooldown de falha.
+// Quando o cooldown expira, libera nova tentativa automaticamente.
+func (s *SessionScreen) isVideoEncBlocked() bool {
+	if !s.videoEncFailed.Load() {
+		return false
+	}
+	until := s.videoEncFailedUntil.Load()
+	if until > 0 && time.Now().UnixMilli() >= until {
+		s.videoEncFailed.Store(false)
+		return false
+	}
+	return true
+}
+
+// recordPerfSample acumula tempos de captura/encode para o QualityManager e
+// detecção de saturação SW (2 janelas ruins -> Dirty-Rect WebP Q90).
+func (s *SessionScreen) recordPerfSample(encMs, capMs float64, w, h int) {
+	s.perfMu.Lock()
+	s.perfEncMsSum += encMs
+	s.perfCapMsSum += capMs
+	s.perfFrames++
+	if w > 0 {
+		s.perfWidth = w
+	}
+	if h > 0 {
+		s.perfHeight = h
+	}
+	s.perfMu.Unlock()
+}
+
+// consumePerfSnapshot lê e zera a janela móvel de máquina para a janela de 2s.
+func (s *SessionScreen) consumePerfSnapshot() MachinePerfSnapshot {
+	s.perfMu.Lock()
+	n := s.perfFrames
+	encSum := s.perfEncMsSum
+	capSum := s.perfCapMsSum
+	w := s.perfWidth
+	h := s.perfHeight
+	s.perfFrames = 0
+	s.perfEncMsSum = 0
+	s.perfCapMsSum = 0
+	s.perfMu.Unlock()
+
+	snap := MachinePerfSnapshot{
+		IsSW:       s.hasVideoEncoder() && !s.activeVideoHW.Load(),
+		Width:      w,
+		Height:     h,
+		VideoSkips: s.videoSkips.Swap(0),
+	}
+	if n > 0 {
+		snap.AvgEncodeMs = encSum / float64(n)
+		snap.AvgCaptureMs = capSum / float64(n)
+	}
+	return snap
 }
 
 // ConfigureVideoStream configura a política de vídeo acelerado por hardware (WebRTC e NATS).
@@ -384,22 +520,37 @@ func (s *SessionScreen) syncVideoRateSettings() {
 		return
 	}
 	before := s.videoRate.Decision().TargetKbps
+	prevHD := s.videoRate.IsHDMode()
 	q := s.quality.Current()
+	isHD := s.isHDMode()
+	s.videoRate.SetHDMode(isHD)
+	s.videoEncMu.Lock()
+	if s.videoEnc != nil {
+		s.videoRate.SetHardware(s.videoEnc.IsHardware())
+	}
+	s.videoEncMu.Unlock()
 	s.videoRate.SetQuality(q.EffectiveJpegQuality())
 	s.videoRate.SetFrame(0, 0, q.EffectiveFps(), "")
 	s.syncVideoBitrateFromGate()
-	if s.videoRate.Decision().TargetKbps == before {
+	after := s.videoRate.Decision().TargetKbps
+	hdChanged := isHD != prevHD
+	if !hdChanged && after == before {
 		return
 	}
-	// O OpenH264 leva muitos quadros (e em VFR pode demorar segundos) para o
-	// RC convergir após um aumento dinâmico. Numa troca explícita (HD/Manual),
-	// recriar o encoder de software aplica o novo alvo desde o primeiro IDR. O
-	// caminho Auto continua sem recriar a cada degrau de 10%.
+	// Evita tempestade de IDRs no Auto: usa SetBitrate dinâmico em degraus de
+	// 10% e só recria OpenH264 em troca de modo (Auto <-> HD) ou salto >= 30%.
 	s.videoEncMu.Lock()
 	enc := s.videoEnc
 	s.videoEncMu.Unlock()
 	if enc != nil && !enc.IsHardware() {
-		s.videoRateRetry.Store(true)
+		diff := after - before
+		if diff < 0 {
+			diff = -diff
+		}
+		largeJump := before > 0 && diff*100 >= before*30
+		if hdChanged || largeJump {
+			s.videoRateRetry.Store(true)
+		}
 	}
 }
 
@@ -678,8 +829,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				if s.webrtcVideoCodecFn != nil {
 					rtpMime = s.webrtcVideoCodecFn()
 				}
-				useNatsWebCodecs := rtpMime == "" && s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()
-				if (rtpMime != "" || useNatsWebCodecs) && !s.videoEncFailed.Load() && !s.videoDisabled.Load() && s.videoPolicy.VideoCodecMode != "tiles" {
+				if s.isVideoStreamActive(rtpMime) {
 					hvidOrFramed, sentViaRTP, ok := s.tryEncodeVideoFrame(job.frame, job.width, job.height, job.seq, job.pooled, rtpMime)
 					if ok {
 						if sentViaRTP {
@@ -734,6 +884,10 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 						return true
 					}
 				}
+
+				// Caminho de imagem (WebP/JPEG): limpa forceVideoIDR para evitar
+				// loop infinito de reenvio em tela estática quando vídeo está inativo.
+				s.forceVideoIDR.Store(false)
 
 				enc := s.getEncoder()
 				quality := s.quality.Current().EffectiveJpegQuality()
@@ -818,7 +972,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 	// ponto cego que manteve o WebRTC inerte em produção — peer "connected",
 	// canais abertos, zero frames por eles. Atômicos porque o consumer escreve e
 	// o loop de métricas (outra goroutine) lê.
-	var webrtcFrames, natsFrames, webrtcTooLarge, webrtcNotReady atomic.Int64
+	var webrtcFrames, natsFrames, webrtcTooLarge, webrtcNotReady, webrtcCongestedDrops atomic.Int64
 	var webrtcFirstFrame, rtpFirstFrame atomic.Bool
 	// rtpVideoFrames conta SÓ o caminho do track RTP (amostras de vídeo);
 	// webrtcFrames conta SÓ o data channel "media". Somar os dois no mesmo
@@ -832,14 +986,28 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		for job := range frameChan {
 			s.lastSentSeq.Store(uint32(job.seq))
 			s.lastFrameSentUnixMs.Store(time.Now().UnixMilli())
-			// Escolha EXPLÍCITA do canal: o data channel de mídia é o caminho
-			// preferido quando está aberto; o NATS é fallback, não o padrão.
-			//
-			// Distinguir "sem canal" de "acima do teto SCTP" é deliberado: o
-			// primeiro é transitório (negociação em curso) e o segundo é
-			// estrutural (aquele frame NUNCA passará pelo data channel). Os dois
-			// caem para o NATS, mas pedem ações diferentes de quem lê o log.
-			if s.webrtcSendFrame != nil {
+			// Quando o DataChannel "media" está aberto mas congestionado
+			// (BufferedAmount > maxWebRtcMediaBufferedBytes), descarta o frame
+			// intermediário em vez de furar a fila pelo NATS fora de ordem.
+			if s.webrtcSendFrameNoSpill != nil {
+				sentOK, congested := s.webrtcSendFrameNoSpill(job.data)
+				if sentOK {
+					webrtcFrames.Add(1)
+					if webrtcFirstFrame.CompareAndSwap(false, true) {
+						log.Printf("[remote-session-screen] primeiro frame enviado por WebRTC (data channel media) session=%s\n", s.sessionID)
+					}
+					continue
+				}
+				if congested {
+					webrtcCongestedDrops.Add(1)
+					continue
+				}
+				if len(job.data) > maxWebRtcMessageBytes {
+					webrtcTooLarge.Add(1)
+				} else {
+					webrtcNotReady.Add(1)
+				}
+			} else if s.webrtcSendFrame != nil {
 				if s.webrtcSendFrame(job.data) {
 					webrtcFrames.Add(1)
 					if webrtcFirstFrame.CompareAndSwap(false, true) {
@@ -897,7 +1065,13 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 	var sent, skipped int64
 	var rawBytes, encBytes int64
 	var encodeTimeTotal time.Duration
+	// Acumuladores dedicados da janela de 5s para publishMetrics (separados
+	// dos acumuladores de 10s do log para nunca reportar até o dobro).
+	var mSent, mSkipped, mRawBytes, mEncBytes, mSentInTiles, mHwRectFrames int64
+	var mEncodeTimeTotal time.Duration
 	var captureMsTotal, dirtyMsTotal, copyMsTotal, maskMsTotal float64
+	var lastActiveFrameAt time.Time
+	var stillRefinementSent bool
 	consecutiveIdle := 0
 	curFps := fps
 	loopStart := time.Now()
@@ -932,6 +1106,11 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				encodeTimeTotal += time.Duration(result.encodeMs * float64(time.Millisecond))
 				sent++
 				totalSent++
+				mRawBytes += result.rawBytes
+				mEncBytes += int64(result.encBytes)
+				mEncodeTimeTotal += time.Duration(result.encodeMs * float64(time.Millisecond))
+				mSent++
+				s.recordPerfSample(result.encodeMs, 0, result.width, result.height)
 			} else {
 				select {
 				case frameChan <- frameJob{data: result.data, seq: result.seq}:
@@ -950,20 +1129,31 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				s.recording.CaptureFrame(result.data)
 				if result.inTiles {
 					sentInTiles++
+					mSentInTiles++
 				}
 				s.quality.RecordFrame(len(result.data), time.Now())
 
+				frameEncBytes := int64(len(result.data) - frameHeaderLen)
 				rawBytes += result.rawBytes
-				encBytes += int64(len(result.data) - frameHeaderLen)
+				encBytes += frameEncBytes
 				encodeTimeTotal += time.Duration(result.encodeMs * float64(time.Millisecond))
 				sent++
 				totalSent++
+				mRawBytes += result.rawBytes
+				mEncBytes += frameEncBytes
+				mEncodeTimeTotal += time.Duration(result.encodeMs * float64(time.Millisecond))
+				mSent++
+				s.recordPerfSample(result.encodeMs, 0, result.width, result.height)
 			}
 
-			// Metricas a cada 5s
+			// Metricas a cada 5s (acumuladores próprios, zerados a cada 5s)
 			if time.Since(s.lastMetricsTime) >= 5*time.Second {
-				s.publishMetrics(result.width, result.height, sent, skipped, rawBytes, encBytes, encodeTimeTotal, sentInTiles, hwRectFrames, totalHwRects)
+				s.publishMetrics(result.width, result.height, mSent, mSkipped, mRawBytes, mEncBytes, mEncodeTimeTotal, mSentInTiles, mHwRectFrames, totalHwRects)
 				s.lastMetricsTime = time.Now()
+				mSent, mSkipped = 0, 0
+				mRawBytes, mEncBytes = 0, 0
+				mSentInTiles, mHwRectFrames = 0, 0
+				mEncodeTimeTotal = 0
 			}
 
 			// Log detalhado a cada 10s — timing de cada etapa do pipeline
@@ -1001,10 +1191,11 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				// (subcontagem silenciosa justamente no numero que prova o P2P).
 				wf, nf := webrtcFrames.Swap(0), natsFrames.Swap(0)
 				wLarge, wNotReady := webrtcTooLarge.Swap(0), webrtcNotReady.Swap(0)
+				wCong := webrtcCongestedDrops.Swap(0)
 				rtf := rtpVideoFrames.Swap(0)
-				log.Printf("[remote-session-screen] %d env, %d idle, %d gate | comp %.1f:1 | cap=%.1fms dirty=%.1fms copy=%.1fms mask=%.1fms enc=%.1fms | tiles=%d hwrects=%d | tx rtp=%d webrtc=%d nats=%d grande=%d semcanal=%d | fps=%d\n",
+				log.Printf("[remote-session-screen] %d env, %d idle, %d gate | comp %.1f:1 | cap=%.1fms dirty=%.1fms copy=%.1fms mask=%.1fms enc=%.1fms | tiles=%d hwrects=%d | tx rtp=%d webrtc=%d nats=%d grande=%d semcanal=%d cong=%d | fps=%d\n",
 					sent, totalIdle, gateWaits, compRatio, avgCapMs, avgDirtyMs, avgCopyMs, avgMaskMs, avgEncMs,
-					sentInTiles, hwRectFrames, rtf, wf, nf, wLarge, wNotReady, curFps)
+					sentInTiles, hwRectFrames, rtf, wf, nf, wLarge, wNotReady, wCong, curFps)
 				// (reset ja feito pelo Swap acima)
 				s.lastLogTime = time.Now()
 				sent, skipped = 0, 0
@@ -1098,7 +1289,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		// em voo quando o viewer suporta ack, com timeout de segurança de 1500ms.
 		// Quando WebRTC RTP está ativo, o viewer não envia frame_ack para
 		// frames de vídeo RTP, então não devemos frear o pipeline aqui.
-		rtpVideoActive := !s.videoEncFailed.Load() && !s.videoDisabled.Load() && s.videoPolicy.VideoCodecMode != "tiles" &&
+		rtpVideoActive := !s.isVideoEncBlocked() && !s.videoDisabled.Load() && !s.swTilesFallback.Load() && s.videoPolicy.VideoCodecMode != "tiles" &&
 			s.webrtcVideoCodecFn != nil && s.webrtcVideoCodecFn() != ""
 		if !rtpVideoActive && s.ackEnabled.Load() && !s.forceKeyFrame.Load() {
 			inFlight := int32(s.lastSentSeq.Load() - s.lastAckedSeq.Load())
@@ -1146,6 +1337,12 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 					if errors.Is(gerr, screen.ErrNoNewFrame) || gerr.Error() == "timeout" {
 						totalIdle++
 						consecutiveIdle++
+						// P1-1 Fase 1 (HD Still-Frame Refinement): após 400ms de tela
+						// estática em modo HD com vídeo ativo, emite 1 frame de refinamento nítido (IDR).
+						if !stillRefinementSent && !lastActiveFrameAt.IsZero() && s.isHDMode() && s.isVideoStreamActive(rtpMime) && time.Since(lastActiveFrameAt) >= 400*time.Millisecond {
+							stillRefinementSent = true
+							s.forceVideoIDR.Store(true)
+						}
 						if s.forceKeyFrame.Load() || s.forceVideoIDR.Load() {
 							// Tela parada no modo zero-copy: re-encoda imediatamente a última
 							// textura GPU válida com IDR ou cai para o caminho CPU/cache abaixo
@@ -1159,7 +1356,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 									encStart := time.Now()
 									s.frameSeq++
 									seq := s.frameSeq
-									framedOrSample, sentViaRTP, okEnc := s.tryEncodeGPUFrame(lastTex, lw, lh, seq, rtpMime)
+									framedOrSample, sentViaRTP, okEnc, _, _ := s.tryEncodeGPUFrame(lastTex, lw, lh, seq, rtpMime)
 									if okEnc {
 										encMs := float64(time.Since(encStart).Microseconds()) / 1000.0
 										encodeTimeTotal += time.Duration(encMs * float64(time.Millisecond))
@@ -1214,6 +1411,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 						}
 					} else {
 						skipped++
+						mSkipped++
 						totalSkipped++
 						s.maybeFallbackToDXGI(gerr)
 						if !sleepOrStop(ctx, s.stopCh, idleDelay) {
@@ -1226,10 +1424,12 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 					}
 				} else {
 					captureMsTotal += gpuCapMs
+					lastActiveFrameAt = time.Now()
+					stillRefinementSent = false
 					encStart := time.Now()
 					s.frameSeq++
 					seq := s.frameSeq
-					framedOrSample, sentViaRTP, ok := s.tryEncodeGPUFrame(texPtr, gw, gh, seq, rtpMime)
+					framedOrSample, sentViaRTP, ok, warmUpSkip, fatalZeroCopyErr := s.tryEncodeGPUFrame(texPtr, gw, gh, seq, rtpMime)
 					gfc.ReleaseGPUFrame()
 					if ok {
 						s.captureFailures = 0
@@ -1250,6 +1450,11 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 								encBytes += int64(len(framedOrSample))
 								sent++
 								totalSent++
+								mRawBytes += int64(gw * gh * 4)
+								mEncBytes += int64(len(framedOrSample))
+								mEncodeTimeTotal += time.Duration(encMs * float64(time.Millisecond))
+								mSent++
+								s.recordPerfSample(encMs, gpuCapMs, gw, gh)
 							}
 							continue
 						}
@@ -1274,11 +1479,13 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 						}
 						continue
 					}
-					// EncodeD3D11Texture falhou: desativa zero-copy e segue pelo caminho padrão no próximo frame.
-					// Suspensão concorrente (SuspendVideo fechou o encoder entre o gate e
-					// aqui) NÃO é falha do zero-copy: se marcasse, o zero-copy ficaria
-					// desligado para o resto da sessão (o flag nunca é resetado).
-					if !s.videoDisabled.Load() {
+					// Warm-up do MFT assíncrono (sample==nil): não desativa zero-copy e
+					// continua imediatamente sem travar 200ms em cap.AcquireNextFrame().
+					if warmUpSkip {
+						continue
+					}
+					// Só desativa zero-copy quando EncodeD3D11Texture realmente retornou erro.
+					if fatalZeroCopyErr && !s.videoDisabled.Load() {
 						s.gpuZeroCopyDisabled.Store(true)
 					}
 				}
@@ -1292,9 +1499,20 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			if errors.Is(err, screen.ErrNoNewFrame) || err.Error() == "timeout" {
 				totalIdle++
 				consecutiveIdle++
+				curRtpMime := ""
+				if s.webrtcVideoCodecFn != nil {
+					curRtpMime = s.webrtcVideoCodecFn()
+				}
+				videoActive := s.isVideoStreamActive(curRtpMime)
+				// P1-1 Fase 1 (HD Still-Frame Refinement): após 400ms de tela
+				// parada em modo HD com vídeo ativo, emite 1 frame de refinamento nítido (IDR).
+				if !stillRefinementSent && !lastActiveFrameAt.IsZero() && s.isHDMode() && videoActive && time.Since(lastActiveFrameAt) >= 400*time.Millisecond {
+					stillRefinementSent = true
+					s.forceVideoIDR.Store(true)
+				}
 				// Se o viewer pediu keyframe com a tela estática no DXGI, reenvia
 				// imediatamente o último frame em cache como frame completo.
-				if (s.forceKeyFrame.Load() || s.forceVideoIDR.Load()) && lastCachedFrame != nil {
+				if (s.forceKeyFrame.Load() || (videoActive && s.forceVideoIDR.Load())) && lastCachedFrame != nil {
 					kf := screen.GetPooledFrame(lastCachedFrame.Width, lastCachedFrame.Height, lastCachedFrame.Stride)
 					if len(kf.Data) != len(lastCachedFrame.Data) {
 						kf.Data = kf.Data[:len(lastCachedFrame.Data)]
@@ -1322,10 +1540,13 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 						originY: kf.OriginY,
 					}:
 						s.forceKeyFrame.Store(false)
-						// O reenvio do frame em cache também precisa virar IDR: é este
-						// caminho que atende o keyframe do viewer quando a tela está
-						// parada no DXGI.
-						s.forceVideoIDR.Store(true)
+						// Só arma IDR de vídeo quando o pipeline de vídeo está ativo;
+						// no caminho WebP/JPEG não pode ficar preso em true.
+						if videoActive {
+							s.forceVideoIDR.Store(true)
+						} else {
+							s.forceVideoIDR.Store(false)
+						}
 					default:
 						s.encodeInFlight.Add(-1)
 						screen.PutPooledFrame(kf)
@@ -1334,6 +1555,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				continue
 			}
 			skipped++
+			mSkipped++
 			totalSkipped++
 			// Fallback bidirecional DXGI↔GDI em erros reais (não em timeout idle).
 			s.maybeFallbackToDXGI(err)
@@ -1348,6 +1570,8 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		s.captureFailures = 0
 		s.dxgiAccessLostRetries = 0
 		captureMsTotal += capMs
+		lastActiveFrameAt = time.Now()
+		stillRefinementSent = false
 
 		// ── Gate da ordem de canais (R↔B) ──
 		// Não publica o frame antes de o capturer saber se os bytes estão em
@@ -1359,6 +1583,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			// Ao sair do gate o próximo frame precisa ir COMPLETO.
 			s.forceKeyFrame.Store(true)
 			skipped++
+			mSkipped++
 			totalSkipped++
 			if !sleepOrStop(ctx, s.stopCh, idleDelay) {
 				if ctx.Err() != nil {
@@ -1418,7 +1643,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			screen.PatchFrameBannerIfNeededAt(cap, frame, inputOriginX, inputOriginY)
 			maskMsTotal += float64(time.Since(maskStart).Microseconds()) / 1000.0
 
-			resized := screen.ResizeBGRA(frame, scaleFactor)
+			resized := screen.ResizeBGRABox(frame, scaleFactor)
 			if !ownsFrame {
 				cap.ReleaseFrame()
 			} else {
@@ -1461,6 +1686,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			rects = hw.HardwareDirtyRects()
 			if len(rects) > 0 {
 				hwRectFrames++
+				mHwRectFrames++
 				totalHwRects++
 				if scaleFactor > 0 && scaleFactor < 1.0 {
 					rects = scaleDirtyRects(rects, scaleFactor, frame.Width, frame.Height)
@@ -1516,7 +1742,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		// Decide se o frame vai COMPLETO ou em TILES ANTES de copiar do capturer:
 		// em tile-mode copiamos apenas os dirty rects (~KB em vez de ~20 MB).
 		fullFrame, jobRects := s.decideFrameKind(frame, rects)
-		videoStreamActive := !s.videoEncFailed.Load() && !s.videoDisabled.Load() && s.videoPolicy.VideoCodecMode != "tiles" &&
+		videoStreamActive := !s.isVideoEncBlocked() && !s.videoDisabled.Load() && !s.swTilesFallback.Load() && s.videoPolicy.VideoCodecMode != "tiles" &&
 			((s.webrtcVideoCodecFn != nil && s.webrtcVideoCodecFn() != "") ||
 				(s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()))
 		if videoStreamActive {
@@ -2222,25 +2448,76 @@ func (s *SessionScreen) SetManualMode(manual bool) {
 	s.quality.SetManualMode(manual)
 }
 
-// UpdateNetworkMetrics recebe o feedback do VIEWER. Bitrate de conteúdo não
-// é congestão: a escada e o teto Auto usam apenas evidência explícita. O gate
-// continua observando apenas os limites manuais/do servidor.
+// UpdateNetworkMetrics recebe o feedback do VIEWER, combina com sinais locais
+// de máquina (encodeMs/captureMs/videoSkips/isSW), adapta PlayoutDelay por
+// jitter, aplica histerese SW -> Dirty-Rect WebP Q90 e aciona BandwidthGate
+// (inclusive ServerMaxKbps em BandwidthAuto).
 func (s *SessionScreen) UpdateNetworkMetrics(fb NetworkFeedback) {
-	s.quality.UpdateNetworkMetrics(fb, time.Now())
-	if s.bandwidthGate != nil && s.bandwidthGate.Mode() != BandwidthAuto {
-		s.bandwidthGate.Observe(fb.RecvKbps, fb.RecvFrames)
+	perf := s.consumePerfSnapshot()
+	if s.quality != nil {
+		s.quality.UpdateMachinePerf(perf)
+		s.quality.UpdateNetworkMetrics(fb, time.Now())
+	}
+	if s.webrtcOnJitter != nil && fb.HasCongestionEvidence() {
+		s.webrtcOnJitter(fb.JitterMs)
+	}
+	// P1-1: histerese de saturação SW (!videoHW && avgEncodeMs > 40ms por 2
+	// janelas -> Dirty-Rect WebP Q90; 5 janelas boas para voltar ao vídeo).
+	s.evaluateSWSaturation(perf)
+
+	if s.bandwidthGate != nil {
+		if s.bandwidthGate.Mode() != BandwidthAuto {
+			s.bandwidthGate.Observe(fb.RecvKbps, fb.RecvFrames)
+		} else if s.bandwidthGate.HardCapKbps() > 0 {
+			s.bandwidthGate.ObserveHardCap(fb.RecvKbps, fb.RecvFrames)
+		}
 	}
 	s.observeNetworkProfile(fb.RecvKbps, fb.RecvFrames)
 	s.syncVideoBitrateFromGate()
 }
 
+// evaluateSWSaturation comuta entre vídeo OpenH264 SW e Dirty-Rect WebP Q90
+// com histerese (2 janelas ruins para entrar, 5 janelas boas para sair).
+func (s *SessionScreen) evaluateSWSaturation(perf MachinePerfSnapshot) {
+	s.perfMu.Lock()
+	defer s.perfMu.Unlock()
+	if !s.swTilesFallback.Load() {
+		if perf.IsSW && perf.AvgEncodeMs > 40.0 {
+			s.swBadWindows++
+			s.swGoodWindows = 0
+			if s.swBadWindows >= 2 {
+				s.swTilesFallback.Store(true)
+				s.swBadWindows = 0
+				log.Printf("[remote-session-screen] SW saturado (avgEncode=%.1fms): alternando para Dirty-Rect WebP\n", perf.AvgEncodeMs)
+			}
+		} else {
+			s.swBadWindows = 0
+		}
+		return
+	}
+	// Em fallback Dirty-Rect WebP: exige 5 janelas boas consecutivas para voltar.
+	if perf.AvgEncodeMs <= 30.0 {
+		s.swGoodWindows++
+		if s.swGoodWindows >= 5 {
+			s.swTilesFallback.Store(false)
+			s.swGoodWindows = 0
+			log.Printf("[remote-session-screen] carga SW estabilizada (avgEncode=%.1fms): retomando vídeo\n", perf.AvgEncodeMs)
+		}
+	} else {
+		s.swGoodWindows = 0
+	}
+}
+
 // SetRTCPBitrateEstimate é a única entrada do REMB: um teto de transporte
-// entra no controlador em vez de sobrescrever o bitrate do encoder.
+// entra no controlador e retroalimenta o QualityManager em quedas sustentadas.
 func (s *SessionScreen) SetRTCPBitrateEstimate(kbps int) {
 	if s == nil || s.videoRate == nil {
 		return
 	}
-	s.videoRate.SetRTCPEstimate(kbps)
+	d := s.videoRate.SetRTCPEstimate(kbps)
+	if s.quality != nil {
+		s.quality.NotifyREMBPressure(d.RTCPCapKbps, d.DesiredKbps)
+	}
 	s.applyVideoRate()
 }
 
@@ -2259,15 +2536,18 @@ func (s *SessionScreen) ConfigureBandwidth(cfg BandwidthGateConfig) {
 	if s.bandwidthGate == nil {
 		return
 	}
-	if cfg.AutoMinKbps > 0 || cfg.AutoMaxKbps > 0 || cfg.AutoStepKbps > 0 || cfg.ServerMaxKbps > 0 {
+	if cfg.AutoMinKbps > 0 || cfg.AutoMaxKbps > 0 || cfg.AutoStepKbps > 0 || cfg.ServerMaxKbps >= 0 {
 		s.bandwidthGate.SetLimits(cfg.AutoMinKbps, cfg.AutoMaxKbps, cfg.AutoStepKbps, cfg.ServerMaxKbps)
+	}
+	if cfg.UserAutoCapKbps >= 0 {
+		s.bandwidthGate.SetUserAutoCapKbps(cfg.UserAutoCapKbps)
 	}
 	ceiling := cfg.CeilingKbps
 	if ceiling < 0 {
 		ceiling = 0
 	}
 	s.bandwidthGate.SetMode(cfg.Mode, ceiling)
-	s.syncVideoBitrateFromGate()
+	s.syncVideoRateSettings()
 }
 
 // syncVideoBitrateFromGate recalcula o alvo ÚNICO. Teto zero agora significa
@@ -2278,6 +2558,12 @@ func (s *SessionScreen) syncVideoBitrateFromGate() {
 		return
 	}
 	q := s.quality.Current()
+	s.videoRate.SetHDMode(s.isHDMode())
+	s.videoEncMu.Lock()
+	if s.videoEnc != nil {
+		s.videoRate.SetHardware(s.videoEnc.IsHardware())
+	}
+	s.videoEncMu.Unlock()
 	s.videoRate.SetQuality(q.EffectiveJpegQuality())
 	s.videoRate.SetFrame(0, 0, q.EffectiveFps(), "")
 	hard := 0
@@ -2473,7 +2759,7 @@ func (s *SessionScreen) selectTargetVideoCodec(rtpMime string) videoenc.Codec {
 }
 
 func (s *SessionScreen) canUseGPUZeroCopy(cap screen.Capturer, scaleFactor float64) bool {
-	if s == nil || cap == nil || s.videoEncFailed.Load() || s.videoDisabled.Load() || s.gpuZeroCopyDisabled.Load() {
+	if s == nil || cap == nil || s.isVideoEncBlocked() || s.videoDisabled.Load() || s.swTilesFallback.Load() || s.gpuZeroCopyDisabled.Load() {
 		return false
 	}
 	// Evita corrida entre o produtor (zero-copy) e o worker de encode usando s.videoEnc.
@@ -2486,9 +2772,8 @@ func (s *SessionScreen) canUseGPUZeroCopy(cap screen.Capturer, scaleFactor float
 	if scaleFactor > 0 && scaleFactor < 1.0 {
 		return false
 	}
-	if screen.RegionMaskAvailable() {
-		return false
-	}
+	// A máscara do banner agora é aplicada diretamente em gpuTex via
+	// UpdateSubresource (capturer_dxgi.go), mantendo zero-copy GPU ativo.
 	gfc, ok := cap.(screen.GPUFrameCapturer)
 	if !ok || !gfc.CanZeroCopyGPU() {
 		return false
@@ -2516,13 +2801,13 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 	width, height int,
 	seq uint64,
 	rtpMime string,
-) (hvidPayload []byte, sentViaRTP bool, ok bool) {
+) (hvidPayload []byte, sentViaRTP bool, ok bool, warmUpSkip bool, fatalZeroCopyErr bool) {
 	targetCodec := s.selectTargetVideoCodec(rtpMime)
 	if targetCodec == "" || texPtr == 0 {
-		return nil, false, false
+		return nil, false, false, false, false
 	}
 	if s.videoDisabled.Load() {
-		return nil, false, false
+		return nil, false, false, false, false
 	}
 
 	ew, eh := videoenc.AlignEvenDimensions(width, height)
@@ -2531,10 +2816,10 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 	ptsStart := s.videoEncStart
 	s.videoEncMu.Unlock()
 	if enc == nil || !enc.IsHardware() || s.videoEncW != ew || s.videoEncH != eh || s.videoEncCodec != targetCodec {
-		return nil, false, false
+		return nil, false, false, false, false
 	}
 	if s.videoRateRetry.Load() {
-		return nil, false, false // o caminho BGRA recria com o alvo novo
+		return nil, false, false, false, false // o caminho BGRA recria com o alvo novo
 	}
 
 	if s.forceVideoIDR.Swap(false) {
@@ -2550,21 +2835,20 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 	}
 	if err != nil {
 		log.Printf("[remote-session-screen] EncodeD3D11Texture (%s) falhou, voltando para EncodeBGRA: %v\n", enc.Name(), err)
-		return nil, false, false
+		return nil, false, false, false, true
 	}
 	if sample == nil || len(sample.Data) == 0 {
-		// A textura já foi liberada pelo caller: não há frame BGRA para seguir
-		// no pipeline de JPEG, então o skip é legítimo — mas precisa ser
-		// CONTADO (antes ele sumia) e o watchdog de egresso cobre a sequência.
+		// Warm-up de MFT assíncrono: sinaliza warmUpSkip=true para não desativar
+		// zero-copy nem travar 200ms em cap.AcquireNextFrame().
 		s.videoSkips.Add(1)
-		return nil, true, true
+		return nil, false, false, true, false
 	}
 
 	if rtpMime != "" && s.webrtcSendVideo != nil {
 		s.activeVideoPath.Store("webrtc-rtp-zerocopy")
 		if s.webrtcSendVideo(enc.Codec(), sample.Data, sample.Duration) {
 			s.noteVideoRTPSent(sample.Data)
-			return sample.Data, true, true
+			return sample.Data, true, true, false, false
 		}
 	}
 
@@ -2574,10 +2858,10 @@ func (s *SessionScreen) tryEncodeGPUFrame(
 		if enc.Codec() == videoenc.CodecAV1 {
 			codecID = HvidCodecAV1
 		}
-		return EncodeFramedHvid(uint32(seq), uint32(time.Now().UnixMilli()), uint16(width), uint16(height), codecID, sample.IsKeyframe, enc.IsHardware(), sample.Data), false, true
+		return EncodeFramedHvid(uint32(seq), uint32(time.Now().UnixMilli()), uint16(width), uint16(height), codecID, sample.IsKeyframe, enc.IsHardware(), sample.Data), false, true, false, false
 	}
 
-	return nil, false, false
+	return nil, false, false, false, false
 }
 
 func (s *SessionScreen) tryEncodeVideoFrame(
@@ -2619,6 +2903,8 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 		if fps <= 0 {
 			fps = 30
 		}
+		isHD := s.isHDMode()
+		s.videoRate.SetHDMode(isHD)
 		// A qualidade efetiva (inclusive a escada Auto) e os limites de transporte
 		// entram pelo MESMO controlador; o teto bruto do gate não é bitrate.
 		decision := s.videoRate.SetFrame(ew, eh, fps, string(targetCodec))
@@ -2630,6 +2916,7 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 			FPS:            fps,
 			BitrateKbps:    bitrateKbps,
 			LowLatency:     true,
+			HDMode:         isHD,
 			D3D11DevicePtr: d3dPtr,
 		}, videoenc.SelectOptions{
 			Mode:                    s.videoPolicy.VideoCodecMode,
@@ -2637,16 +2924,27 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 			OpenH264FallbackEnabled: s.videoPolicy.OpenH264FallbackEnabled,
 		})
 		if err != nil {
-			s.videoEncFailed.Store(true)
+			s.markVideoEncFailed()
 			s.videoEncMu.Unlock()
 			log.Printf("[remote-session-screen] videoenc indisponível (%s), usando Dirty-Rect WebP/JPEG: %v\n", targetCodec, err)
 			return nil, false, false
 		}
 		enc = created
 		s.videoEnc = enc
-		// Uma falha transitória de encoder não pode desligar o vídeo para o resto
-		// da sessão: o analista confirmou que videoEncFailed nunca era resetado.
 		s.videoEncFailed.Store(false)
+		s.videoEncFailStreak.Store(0)
+		s.videoEncFailedUntil.Store(0)
+		s.lastVideoHDMode.Store(isHD)
+		s.videoRate.SetHardware(enc.IsHardware())
+		if !enc.IsHardware() && isHD {
+			// Em HD com OpenH264 SW, aplica teto de FPS calibrado por resolução
+			// (20/15/10 FPS) e recalcula o bitrate alvo SW imediatamente.
+			swCap := HDSWFpsCap(ew, eh)
+			s.quality.SetAdaptiveMaxFps(swCap)
+			decision = s.videoRate.SetFrame(ew, eh, swCap, string(targetCodec))
+			bitrateKbps = decision.TargetKbps
+			_ = enc.SetBitrate(bitrateKbps)
+		}
 		s.videoEncW = ew
 		s.videoEncH = eh
 		s.videoEncCodec = targetCodec
@@ -2704,11 +3002,9 @@ func (s *SessionScreen) tryEncodeVideoFrame(
 			s.videoEnc = nil
 		}
 		if current {
-			// Só marca falha quando este ainda é o encoder ATIVO. Se SuspendVideo
-			// já fechou o encoder enquanto esta amostra estava em voo, o erro é
-			// esperado — marcar falha aqui deixaria o video_resume bloqueado pelo
-			// gate (!videoEncFailed) para sempre.
-			s.videoEncFailed.Store(true)
+			// Só marca falha quando este ainda é o encoder ATIVO. Usa cooldown
+			// exponencial (markVideoEncFailed) para recuperação automática.
+			s.markVideoEncFailed()
 		}
 		s.videoEncMu.Unlock()
 		// Não devolve frame ao pool aqui: caller cairá no pipeline JPEG/WebP e devolverá após encode.
