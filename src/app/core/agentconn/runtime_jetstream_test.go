@@ -54,22 +54,22 @@ func TestNATSFanoutAndSupportChatStreamNames_CompactLowercaseHex(t *testing.T) {
 	}
 
 	siteStreams := natsFanoutStreamCandidates(cfg, natsCommandRouteSite)
-	if len(siteStreams) != 2 || siteStreams[0] != "DISCOVERY_FANOUT_COMMANDS_019dead370ee7c6686627558e0b23ad5" || siteStreams[1] != "DISCOVERY_FANOUT_COMMANDS" {
+	if len(siteStreams) != 1 || siteStreams[0] != "DISCOVERY_FANOUT_COMMANDS_019dead370ee7c6686627558e0b23ad5" {
 		t.Fatalf("unexpected site fanout stream candidates: %#v", siteStreams)
 	}
 
 	clientStreams := natsFanoutStreamCandidates(cfg, natsCommandRouteClient)
-	if len(clientStreams) != 2 || clientStreams[0] != "DISCOVERY_FANOUT_COMMANDS_019dead370ee7c6686627558e0b23ad5" {
+	if len(clientStreams) != 1 || clientStreams[0] != "DISCOVERY_FANOUT_COMMANDS_019dead370ee7c6686627558e0b23ad5" {
 		t.Fatalf("unexpected client fanout stream candidates: %#v", clientStreams)
 	}
 
 	globalStreams := natsFanoutStreamCandidates(cfg, natsCommandRouteGlobal)
-	if len(globalStreams) != 2 || globalStreams[0] != "DISCOVERY_FANOUT_COMMANDS_GLOBAL" || globalStreams[1] != "DISCOVERY_FANOUT_COMMANDS" {
+	if len(globalStreams) != 1 || globalStreams[0] != "DISCOVERY_FANOUT_COMMANDS_GLOBAL" {
 		t.Fatalf("unexpected global fanout stream candidates: %#v", globalStreams)
 	}
 
 	chatStreams := natsSupportChatStreamCandidates(cfg.ClientID)
-	if len(chatStreams) != 2 || chatStreams[0] != "DISCOVERY_SUPPORT_CHAT_019dead370ee7c6686627558e0b23ad5" || chatStreams[1] != "DISCOVERY_SUPPORT_CHAT" {
+	if len(chatStreams) != 1 || chatStreams[0] != "DISCOVERY_SUPPORT_CHAT_019dead370ee7c6686627558e0b23ad5" {
 		t.Fatalf("unexpected support chat stream candidates: %#v", chatStreams)
 	}
 
@@ -270,13 +270,12 @@ func TestSubscribeFanoutCommand_FallsBackToLegacyStreamAndCore(t *testing.T) {
 			t.Fatalf("subscribeFanoutCommand: %v", err)
 		}
 
+		// Legacy unscoped stream must NOT be bound (tenant JWT ACLs forbid it and
+		// probing it triggers NATS Publish Violation errors).
 		select {
 		case cmdType := <-received:
-			if cmdType != "ping-legacy" {
-				t.Fatalf("unexpected commandType: %q", cmdType)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for legacy JetStream replay command")
+			t.Fatalf("legacy unscoped stream should not be consumed, got commandType=%q", cmdType)
+		case <-time.After(250 * time.Millisecond):
 		}
 	})
 

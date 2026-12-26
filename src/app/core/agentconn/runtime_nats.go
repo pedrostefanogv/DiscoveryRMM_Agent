@@ -354,21 +354,21 @@ func normalizeCompactGUID(value string) string {
 
 func natsFanoutStreamCandidates(cfg Config, route natsCommandRouteScope) []string {
 	if route == natsCommandRouteGlobal {
-		return []string{fanoutGlobalStreamName, fanoutStreamPrefix}
+		return []string{fanoutGlobalStreamName}
 	}
 	cid := normalizeCompactGUID(cfg.ClientID)
 	if cid == "" {
-		return []string{fanoutStreamPrefix}
+		return nil
 	}
-	return []string{fanoutStreamPrefix + "_" + cid, fanoutStreamPrefix}
+	return []string{fanoutStreamPrefix + "_" + cid}
 }
 
 func natsSupportChatStreamCandidates(clientID string) []string {
 	cid := normalizeCompactGUID(clientID)
 	if cid == "" {
-		return []string{supportChatStreamPrefix}
+		return nil
 	}
-	return []string{supportChatStreamPrefix + "_" + cid, supportChatStreamPrefix}
+	return []string{supportChatStreamPrefix + "_" + cid}
 }
 
 func natsSupportChatDurableName(agentID string) string {
