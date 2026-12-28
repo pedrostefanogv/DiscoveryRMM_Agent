@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DiscoveryRMM
+Comment=Abrir o agente DiscoveryRMM
+Exec=/usr/bin/discovery-agent-desktop --open
+Icon=discovery-agent
+Terminal=false
+Categories=System;Utility;

@@ -75,6 +75,11 @@ func main() {
 
 	startupDebugMode := detectStartupDebugMode() || hasStartupArg("--debug") || hasStartupArg("/debug") || hasStartupArg("-debug")
 	startupMinimized := hasStartupArg("--startup-minimized") || hasStartupArg("/startup-minimized") || hasStartupArg("-startup-minimized")
+	startupOpen := hasStartupArg("--open") || hasStartupArg("/open") || hasStartupArg("-open")
+	if trySignalExistingDesktopInstance(startupOpen || !startupMinimized) {
+		log.Println("[single-instance] instancia desktop existente sinalizada; encerrando segunda execucao")
+		return
+	}
 	startupSource := firstNonEmpty(
 		strings.TrimSpace(parseArgValue("--startup-source")),
 		strings.TrimSpace(parseArgValue("/startup-source")),
@@ -399,6 +404,11 @@ func main() {
 
 		return window
 	})
+
+	stopSingleInstance := startDesktopSingleInstanceListener(func() {
+		go app.ShowMainWindow()
+	})
+	defer stopSingleInstance()
 
 	if startupMinimized && !appkg.IsChatActivationArgs(os.Args[1:]) {
 		log.Println("[startup] janela principal adiada (autostart no tray): WebView2 nao sera inicializado ate a primeira abertura")

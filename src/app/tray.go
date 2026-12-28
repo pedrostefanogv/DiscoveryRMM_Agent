@@ -4,12 +4,9 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"runtime/debug"
 	"strings"
 	"time"
-
-	"discovery/app/core/processutil"
 )
 
 const (
@@ -155,9 +152,7 @@ func (a *App) startTray() {
 		launchURL := a.GetDebugHTTPURL()
 		menu.Add("Abrir no navegador").OnClick(func(_ *uiContext) {
 			a.safeTrayAction("tray-menu-browser", func() {
-				cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", launchURL)
-				processutil.HideWindow(cmd)
-				_ = cmd.Start()
+				_ = openURLInBrowser(launchURL)
 
 				// Log na UI sem expor o token de sessão
 				a.Logs.Append("[debug-http] abrindo " + displayURL + " no navegador")

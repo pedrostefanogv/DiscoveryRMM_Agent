@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DiscoveryRMM Agent
+Exec=/usr/bin/discovery-agent-desktop --startup-minimized
+Icon=discovery-agent
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+OnlyShowIn=GNOME;KDE;XFCE;LXQt;LXDE;MATE;Cinnamon;Unity;

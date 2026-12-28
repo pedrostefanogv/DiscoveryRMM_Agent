@@ -1,0 +1,51 @@
+name: discovery-agent-desktop
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: utils
+priority: optional
+maintainer: DiscoveryRMM <ops@discoveryrmm.local>
+description: Discovery RMM Desktop UI & System Tray (Wails v3 / WebKitGTK 4.1)
+homepage: https://github.com/pedrostefanogv/DiscoveryRMM_Agent
+license: MIT
+
+depends:
+  - discovery-agent
+
+overrides:
+  deb:
+    depends:
+      - libgtk-3-0
+      - libwebkit2gtk-4.1-0
+      - libayatana-appindicator3-1
+  rpm:
+    depends:
+      - gtk3
+      - webkit2gtk4.1
+      - libayatana-appindicator-gtk3
+
+contents:
+  - src: ./dist/discovery-agent-desktop-linux-${ARCH}
+    dst: /usr/bin/discovery-agent-desktop
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: ./build/linux/discovery-agent-desktop.desktop
+    dst: /etc/xdg/autostart/discovery-agent-desktop.desktop
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ./build/linux/discovery-agent.desktop
+    dst: /usr/share/applications/discovery-agent.desktop
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ./build/windows/tray_normal.png
+    dst: /usr/share/icons/hicolor/32x32/apps/discovery-agent.png
+    file_info:
+      mode: 0644
+      owner: root
+      group: root

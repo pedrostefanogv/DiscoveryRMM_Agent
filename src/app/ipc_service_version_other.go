@@ -1,6 +1,6 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package app
 
-// ServiceHandshake é o stub não-Windows (não há serviço IPC).
+// ServiceHandshake é o stub não-Windows/não-Linux (não há serviço IPC).
 func (*IPCClient) ServiceHandshake() (string, int, bool) { return "", 0, false }
