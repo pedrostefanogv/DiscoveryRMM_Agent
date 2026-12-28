@@ -1,5 +1,3 @@
-//go:build windows
-
 package rdcleanpath
 
 import (
@@ -36,13 +34,6 @@ var ErrTransportClosed = errors.New("rdcleanpath: transporte encerrado")
 type Publisher interface {
 	// PublishRdpCleanpathOut publica bytes no subject dedicado de saida.
 	PublishRdpCleanpathOut(sessionID string, data []byte) error
-}
-
-// RecvWithContext e implementado por transports que respeitam cancelamento
-// NATIVAMENTE. Quando presente, Session a usa em vez do fallback com goroutine,
-// evitando goroutines orfas e perda de blocos no timeout.
-type RecvWithContext interface {
-	RecvContext(ctx context.Context) ([]byte, error)
 }
 
 // SubscribeFunc registra o handler de entrada no subject dedicado.

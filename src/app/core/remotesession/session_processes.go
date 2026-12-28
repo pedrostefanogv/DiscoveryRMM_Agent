@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows || linux
 
 package remotesession
 
@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"runtime"
+	"strings"
 
 	"discovery/app/core/sysctrl"
 )
@@ -78,6 +80,8 @@ type procRequest struct {
 	Action    string `json:"action"`
 	PID       uint32 `json:"pid"`
 	Name      string `json:"name"`
+	Force     bool   `json:"force,omitempty"`
+	Signal    string `json:"signal,omitempty"`
 }
 
 // procResponse é o contrato de resposta para o viewer.
@@ -125,7 +129,8 @@ func (sp *SessionProcesses) handleRequest(reqData []byte) []byte {
 		if req.PID == 0 {
 			return sp.encode(procResponse{RequestID: req.RequestID, Success: false, Error: "pid é obrigatório"})
 		}
-		if err := sysctrl.KillProcess(req.PID); err != nil {
+		force := req.Force || strings.EqualFold(strings.TrimSpace(req.Signal), "SIGKILL") || strings.EqualFold(strings.TrimSpace(req.Signal), "KILL")
+		if err := sysctrl.KillProcessSignal(req.PID, force); err != nil {
 			return sp.encode(procResponse{RequestID: req.RequestID, Success: false, Error: err.Error()})
 		}
 		return sp.encode(procResponse{RequestID: req.RequestID, Success: true})
@@ -142,19 +147,37 @@ func (sp *SessionProcesses) handleRequest(reqData []byte) []byte {
 		info := sysctrl.GetSystemInfo()
 		return sp.encode(procResponse{RequestID: req.RequestID, Success: true, System: &info})
 	case "startService":
-		return sp.serviceAction(req, sysctrl.StartService)
+		return sp.serviceAction(req, "start", sysctrl.StartService)
 	case "stopService":
-		return sp.serviceAction(req, sysctrl.StopService)
+		return sp.serviceAction(req, "stop", sysctrl.StopService)
 	case "restartService":
-		return sp.serviceAction(req, sysctrl.RestartService)
+		return sp.serviceAction(req, "restart", sysctrl.RestartService)
+	case "enableService":
+		return sp.serviceAction(req, "enable", sysctrl.EnableService)
+	case "disableService":
+		return sp.serviceAction(req, "disable", sysctrl.DisableService)
 	default:
 		return sp.encode(procResponse{RequestID: req.RequestID, Success: false, Error: "ação desconhecida: " + req.Action})
 	}
 }
 
-func (sp *SessionProcesses) serviceAction(req procRequest, fn func(string) error) []byte {
-	if req.Name == "" {
+func (sp *SessionProcesses) serviceAction(req procRequest, actionName string, fn func(string) error) []byte {
+	if strings.TrimSpace(req.Name) == "" {
 		return sp.encode(procResponse{RequestID: req.RequestID, Success: false, Error: "name é obrigatório"})
+	}
+	if runtime.GOOS == "linux" {
+		action, ok := sysctrl.ParseServiceAction(actionName)
+		if !ok {
+			return sp.encode(procResponse{RequestID: req.RequestID, Success: false, Error: "ação de serviço não suportada: " + actionName})
+		}
+		res := sysctrl.ApplyServiceAction(req.Name, action, sysctrl.DetectProductType())
+		if !res.Decision.Allowed {
+			return sp.encode(procResponse{RequestID: req.RequestID, Success: false, Error: "recusado pelo guard: " + res.Decision.Reason})
+		}
+		if res.Err != nil {
+			return sp.encode(procResponse{RequestID: req.RequestID, Success: false, Error: res.Err.Error()})
+		}
+		return sp.encode(procResponse{RequestID: req.RequestID, Success: true})
 	}
 	if err := fn(req.Name); err != nil {
 		return sp.encode(procResponse{RequestID: req.RequestID, Success: false, Error: err.Error()})

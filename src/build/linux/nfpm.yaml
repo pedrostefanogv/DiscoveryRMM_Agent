@@ -1,0 +1,46 @@
+name: discovery-agent
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: DiscoveryRMM <ops@discoveryrmm.local>
+description: Discovery RMM Agent (headless daemon for Linux/systemd)
+homepage: https://github.com/pedrostefanogv/DiscoveryRMM_Agent
+license: MIT
+
+contents:
+  - src: ./dist/discovery-agent-linux-${ARCH}
+    dst: /usr/bin/discovery-agent
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: ./build/linux/discovery-agent.service
+    dst: /etc/systemd/system/discovery-agent.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ./build/linux/discovery-agent-rollback.service
+    dst: /etc/systemd/system/discovery-agent-rollback.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - dst: /etc/discovery-rmm
+    type: dir
+    file_info:
+      mode: 0700
+      owner: root
+      group: root
+  - dst: /var/lib/discovery-rmm
+    type: dir
+    file_info:
+      mode: 0700
+      owner: root
+      group: root
+
+scripts:
+  postinstall: ./build/linux/scripts/postinstall.sh
+  preremove: ./build/linux/scripts/preremove.sh

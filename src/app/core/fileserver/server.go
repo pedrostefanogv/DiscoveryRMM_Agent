@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -268,27 +269,6 @@ const (
 	// FILE_ATTRIBUTE_HIDDEN (0x2) — pastas/arquivos ocultos do Explorer.
 	fileAttributeHidden = 0x2
 )
-
-// isReparsePoint informa se a entrada tem o atributo REPARSE_POINT do Windows
-// (junction, symlink, OneDrive etc.). Retorna false em plataformas/valores
-// inesperados — chame só quando tem a garantia de estar no Windows.
-func isReparsePoint(info os.FileInfo) bool {
-	attrs, ok := info.Sys().(*syscall.Win32FileAttributeData)
-	if !ok || attrs == nil {
-		return false
-	}
-	return attrs.FileAttributes&fileAttributeReparsePoint != 0
-}
-
-// isHiddenAttribute informa se a entrada tem o atributo HIDDEN do Windows.
-// Retorna false quando o SO não expõe os atributos (defensivo).
-func isHiddenAttribute(info os.FileInfo) bool {
-	attrs, ok := info.Sys().(*syscall.Win32FileAttributeData)
-	if !ok || attrs == nil {
-		return false
-	}
-	return attrs.FileAttributes&fileAttributeHidden != 0
-}
 
 // handleDrives devolve as unidades lógicas oferecíveis ao viewer. Quando o
 // sandbox é uma subpasta (allowOtherVolumes=false) retorna lista vazia — a UI
@@ -1147,14 +1127,18 @@ func normalizeVolumeRootPath(p string) string {
 	return filepath.Clean(trimmed)
 }
 
-// isVolumeRootPath informa se p é a raiz de um volume ("C:\" ou "D:\").
-// Espera um caminho já normalizado por normalizeVolumeRootPath.
+// isVolumeRootPath informa se p é a raiz de um volume ("C:\" ou "D:\" no
+// Windows; "/" em sistemas POSIX/Linux). Espera um caminho já normalizado por
+// normalizeVolumeRootPath.
 func isVolumeRootPath(p string) bool {
-	vol := filepath.VolumeName(p)
+	clean := filepath.Clean(p)
+	if runtime.GOOS != "windows" {
+		return clean == "/"
+	}
+	vol := filepath.VolumeName(clean)
 	if !isDriveLetterVolume(vol) {
 		return false
 	}
-	clean := filepath.Clean(p)
 	return clean == vol || clean == vol+string(filepath.Separator)
 }
 
@@ -1168,15 +1152,29 @@ func isDriveLetterVolume(vol string) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
-// isAllowedVolumePath informa se full está numa unidade lógica com letra
-// (C:, D:, ...). Além do volume base, é o único destino aceito quando
-// AllowOtherVolumes está ligado — descarta UNC e caminhos relativos.
+// isAllowedVolumePath informa se full está numa unidade lógica permitida
+// (C:, D:, ... no Windows; pontos de montagem reais no Linux/POSIX). Além do
+// volume base, é o único destino aceito quando AllowOtherVolumes está ligado —
+// descarta UNC e caminhos relativos.
 //
-// A validação usa a enumeração de letras do sistema (GetLogicalDriveStringsW,
-// barata) em vez de os.Stat na raiz: tocar a raiz de uma unidade de rede
-// desconectada pode bloquear por timeout SMB em cada requisição.
+// A validação usa a enumeração de letras/montagens do sistema em vez de os.Stat
+// na raiz: tocar a raiz de uma unidade de rede desconectada pode bloquear por
+// timeout SMB em cada requisição.
 func isAllowedVolumePath(full string) bool {
 	if !filepath.IsAbs(full) {
+		return false
+	}
+	if runtime.GOOS != "windows" {
+		clean := filepath.Clean(full)
+		for _, root := range logicalDriveRoots() {
+			r := filepath.Clean(root)
+			if r == "/" {
+				return true
+			}
+			if clean == r || strings.HasPrefix(clean, r+string(filepath.Separator)) {
+				return true
+			}
+		}
 		return false
 	}
 	vol := filepath.VolumeName(full)

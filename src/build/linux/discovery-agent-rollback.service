@@ -1,0 +1,6 @@
+[Unit]
+Description=Discovery RMM Agent Automatic Rollback
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -f /usr/bin/discovery-agent.bak ]; then mv -f /usr/bin/discovery-agent.bak /usr/bin/discovery-agent && chmod 0755 /usr/bin/discovery-agent && (command -v restorecon >/dev/null 2>&1 && restorecon -F /usr/bin/discovery-agent || true) && systemctl restart discovery-agent; fi'

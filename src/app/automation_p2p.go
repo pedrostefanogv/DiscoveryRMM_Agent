@@ -16,12 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sys/windows"
-
 	"discovery/app/core/automation"
 	"discovery/app/core/platform"
 	"discovery/app/core/processutil"
-	"discovery/app/core/selfupdate"
 	"discovery/app/core/services"
 	p2pmeta "discovery/app/p2pmeta"
 )
@@ -1413,38 +1410,6 @@ func isElevationRequiredExecError(err error) bool {
 		strings.Contains(msg, "elevation required") ||
 		strings.Contains(msg, "elevação é necessária") ||
 		strings.Contains(msg, "elevation is required")
-}
-
-// launchInstallerViaUAC lança o instalador com elevação UAC via
-// ShellExecuteEx("runas") e aguarda a conclusão (com timeout) para capturar o
-// exit code. Reaproveita LaunchInstallerElevated do selfupdate.
-//
-// O handle retornado é windows.Handle (raw). Não há Close/Wait nele — usamos
-// WaitForSingleObject via syscall e fechamos com CloseHandle explicitamente.
-func launchInstallerViaUAC(executable string, args []string) (string, error) {
-	_, handle, err := selfupdate.LaunchInstallerElevated(executable, strings.Join(args, " "))
-	if err != nil {
-		return "", fmt.Errorf("elevação UAC falhou: %w", err)
-	}
-	defer windows.CloseHandle(handle)
-
-	const waitTimeout = 20 * time.Minute
-	event, err := windows.WaitForSingleObject(handle, uint32(waitTimeout.Milliseconds()))
-	if err != nil {
-		return "", fmt.Errorf("espera do instalador elevado falhou: %w", err)
-	}
-	const waitTimeoutConst = 0x00000102 // WAIT_TIMEOUT
-	if event == waitTimeoutConst {
-		return "", fmt.Errorf("timeout aguardando instalador elevado")
-	}
-	var exitCode uint32
-	if err := windows.GetExitCodeProcess(handle, &exitCode); err != nil {
-		return "", fmt.Errorf("obtendo exit code do instalador elevado: %w", err)
-	}
-	if exitCode == 0 || exitCode == 3010 || exitCode == 1641 {
-		return "instalação concluída via UAC (elevação aceita)", nil
-	}
-	return "", fmt.Errorf("instalador elevado saiu com código %d", exitCode)
 }
 
 // isRebootSuccessExitCode retorna true para exit codes que indicam instalação

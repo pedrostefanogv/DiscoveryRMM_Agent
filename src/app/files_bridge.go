@@ -18,8 +18,6 @@ import (
 
 	"discovery/app/core/tlsutil"
 	"discovery/app/netutil"
-
-	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 type AgentFileItem struct {
@@ -492,10 +490,7 @@ func (a *App) OpenDownloadedFileFolder(filePath string) error {
 	if runtime.GOOS == "windows" {
 		return exec.Command("explorer.exe", "/select,", clean).Start()
 	}
-	if inst := application.Get(); inst != nil && inst.Browser != nil {
-		return inst.Browser.OpenURL("file://" + filepath.Dir(clean))
-	}
-	return fmt.Errorf("navegador indisponível para abrir pasta")
+	return openLocalFolderInBrowser(filepath.Dir(clean))
 }
 
 func resolveAgentFilesAPIBase(cfg DebugConfig) string {

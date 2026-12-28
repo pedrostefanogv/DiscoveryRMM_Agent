@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -222,24 +223,9 @@ func executeScript(ctx context.Context, task AutomationTask, customFields map[st
 	}
 	switch task.Script.ScriptType {
 	case ScriptPowerShell:
-		return executeProcessWithEnv(ctx, "powershell", []string{"-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", content}, timeout, extraEnv)
+		return executePowerShellScript(ctx, content, timeout, extraEnv)
 	case ScriptShell, ScriptBatch, ScriptCustom:
-		if strings.ContainsAny(content, "\r\n") {
-			tmpFile, err := os.CreateTemp("", "discovery-script-*.cmd")
-			if err != nil {
-				return ExecutionResult{Success: false, ExitCode: 2, ExitCodeSet: true, ErrorMessage: fmt.Sprintf("falha ao criar script temporario: %v", err)}
-			}
-			tmpPath := tmpFile.Name()
-			normalized := strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\n", "\r\n")
-			_, writeErr := tmpFile.WriteString(normalized)
-			closeErr := tmpFile.Close()
-			defer os.Remove(tmpPath)
-			if writeErr != nil || closeErr != nil {
-				return ExecutionResult{Success: false, ExitCode: 2, ExitCodeSet: true, ErrorMessage: "falha ao gravar script temporario"}
-			}
-			return executeProcessWithEnv(ctx, "cmd", []string{"/C", tmpPath}, timeout, extraEnv)
-		}
-		return executeProcessWithEnv(ctx, "cmd", []string{"/C", content}, timeout, extraEnv)
+		return executeShellOrBatchScript(ctx, task.Script.ScriptType, content, timeout, extraEnv)
 	case ScriptPython:
 		// "python" fixo quebrava em máquinas onde só existe o stub da Microsoft
 		// Store ou o launcher "py". resolvePythonInterpreter() prova os candidatos
@@ -269,12 +255,15 @@ func executeCustomCommand(ctx context.Context, task AutomationTask, customFields
 	extraEnv := buildCustomFieldsEnv(customFields)
 	switch commandType {
 	case "powershell", "ps":
-		return executeProcessWithEnv(ctx, "powershell", []string{"-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", command}, timeout, extraEnv)
+		return executePowerShellScript(ctx, command, timeout, extraEnv)
 	case "cmd", "shell":
-		return executeProcessWithEnv(ctx, "cmd", []string{"/C", command}, timeout, extraEnv)
+		return executeShellOrBatchScript(ctx, ScriptShell, command, timeout, extraEnv)
 	case "exec", "process", "winget":
 		return executeProcessWithEnv(ctx, command, args, timeout, extraEnv)
 	default:
+		if runtime.GOOS == "linux" {
+			return executeShellOrBatchScript(ctx, ScriptShell, command, timeout, extraEnv)
+		}
 		return executeProcessWithEnv(ctx, "cmd", []string{"/C", command}, timeout, extraEnv)
 	}
 }
@@ -494,11 +483,18 @@ type DirectScriptRequest struct {
 	TimeoutSeconds    int
 }
 
+func defaultScriptTypeForOS(goos string) AutomationScriptType {
+	if goos == "linux" {
+		return ScriptShell
+	}
+	return ScriptPowerShell
+}
+
 // ExecuteDirectScript executa um script fora de policy-sync usando o mesmo executor e validações (SHA-256, Python, etc.).
 func ExecuteDirectScript(ctx context.Context, req DirectScriptRequest, customFields map[string]any) ExecutionResult {
 	st := req.ScriptType
 	if st == "" {
-		st = ScriptPowerShell
+		st = defaultScriptTypeForOS(runtime.GOOS)
 	}
 	task := AutomationTask{
 		ActionType:           ActionRunScript,

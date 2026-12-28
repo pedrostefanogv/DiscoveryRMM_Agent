@@ -52,6 +52,9 @@ func (s *Service) writeEnrollmentLock(rec enrollment.LockRecord) error {
 // quando existia um convite pendente — nesse caso o fluxo legado de deploy
 // token não deve rodar nesta inicialização.
 func (s *Service) tryPendingEnrollmentInvite(ctx context.Context) bool {
+	if s.tryLinuxEnrollJSON(ctx) {
+		return true
+	}
 	pending := s.enrollmentPendingPath()
 	code, sourceFile, found, err := enrollment.ReadPendingInvite(pending)
 	if err != nil {

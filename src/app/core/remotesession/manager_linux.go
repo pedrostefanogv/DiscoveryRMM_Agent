@@ -1,0 +1,474 @@
+//go:build linux
+
+package remotesession
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	"discovery/app/core/sessioncontrol"
+	"discovery/app/core/sessionlive"
+)
+
+// Session representa uma sessão remota ativa no agente Linux headless.
+type Session struct {
+	ID              string         `json:"sessionId"`
+	Kind            string         `json:"kind"`
+	Meta            map[string]any `json:"-"`
+	StartedAt       time.Time      `json:"startedAtUtc"`
+	ExpiresAt       time.Time      `json:"expiresAtUtc"`
+	initialDeadline time.Time
+	maxDeadline     time.Time
+	ttl             time.Duration
+
+	cancel     context.CancelFunc
+	stopFn     func()
+	live       *sessionlive.Peer
+	runner     *sessionlive.Runner
+	controlSub *nats.Subscription
+	controlSeq atomic.Uint64
+
+	endOnce   sync.Once
+	closeOnce sync.Once
+}
+
+func (s *Session) notifyEnded(cb func(sessionID, reason string), reason string) {
+	if s == nil || cb == nil {
+		return
+	}
+	s.endOnce.Do(func() {
+		cb(s.ID, reason)
+	})
+}
+
+func (s *Session) unsubControl() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		if s.controlSub != nil {
+			_ = s.controlSub.Unsubscribe()
+		}
+	})
+}
+
+// Manager gerencia sessões remotas headless no Linux (terminal, files, processes/services).
+type Manager struct {
+	mu       sync.RWMutex
+	nc       *nats.Conn
+	tenantID string
+	siteID   string
+	agentID  string
+
+	sessions  map[string]*Session
+	onStarted func(sessionID, kind string)
+	onEnded   func(sessionID, reason string)
+}
+
+func NewManager(nc *nats.Conn) *Manager {
+	return &Manager{
+		nc:       nc,
+		sessions: make(map[string]*Session),
+	}
+}
+
+func (m *Manager) SetNatsConn(nc *nats.Conn, tenantID, siteID, agentID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nc = nc
+	m.tenantID = tenantID
+	m.siteID = siteID
+	m.agentID = agentID
+}
+
+func (m *Manager) SetCallbacks(onStarted func(sessionID, kind string), onEnded func(sessionID, reason string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onStarted = onStarted
+	m.onEnded = onEnded
+}
+
+func (m *Manager) ServiceName() string { return "remotesession.Manager(linux)" }
+
+func (m *Manager) Startup(_ context.Context) error { return nil }
+
+func (m *Manager) Shutdown() error {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.sessions))
+	for id := range m.sessions {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+
+	for _, id := range ids {
+		m.stopSession(id, "shutdown")
+	}
+	return nil
+}
+
+func (m *Manager) CountActive() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.sessions)
+}
+
+func (m *Manager) HasSession(sessionID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.sessions[sessionID]
+	return ok
+}
+
+func (m *Manager) HandleCommand(ctx context.Context, payload map[string]any) (bool, string) {
+	action := strings.ToLower(strings.TrimSpace(toString(payload["action"])))
+	sessionID := strings.TrimSpace(toString(payload["sessionId"]))
+	kind := ParseRemoteSessionKind(payload["kind"])
+
+	if !validSessionIDCharset(sessionID) {
+		return false, "sessionId inválido"
+	}
+
+	switch action {
+	case "stop":
+		m.stopSession(sessionID, "stopped-by-server")
+		return true, ""
+	case "start", "":
+		return m.startSession(ctx, sessionID, kind, payload)
+	default:
+		return false, fmt.Sprintf("ação remota desconhecida: %s", action)
+	}
+}
+
+type linuxLivenessConfig struct {
+	PingIntervalSeconds    int
+	MissedPingsBeforeClose int
+	InitialGraceSeconds    int
+}
+
+func parseLinuxLivenessConfig(raw any) linuxLivenessConfig {
+	cfg := linuxLivenessConfig{PingIntervalSeconds: 5, MissedPingsBeforeClose: 3, InitialGraceSeconds: 60}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return cfg
+	}
+	if v := toInt(m["pingIntervalSeconds"], 0); v > 0 {
+		cfg.PingIntervalSeconds = v
+	}
+	if v := toInt(m["missedPingsBeforeClose"], 0); v > 0 {
+		cfg.MissedPingsBeforeClose = v
+	}
+	if v := toInt(m["initialGraceSeconds"], 0); v > 0 {
+		cfg.InitialGraceSeconds = v
+	}
+	return cfg
+}
+
+func sameLinuxSessionID(a, b string) bool {
+	norm := func(s string) string {
+		return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(s), "-", ""))
+	}
+	return norm(a) == norm(b)
+}
+
+func (m *Manager) sendControl(stream *NatsStreamHandler, sess *Session, typ string, payload map[string]any) {
+	if stream == nil || sess == nil {
+		return
+	}
+	seq := sess.controlSeq.Add(1)
+	env := sessioncontrol.NewEnvelope(sessioncontrol.RoleAgent, typ, sess.ID, seq, payload)
+	raw, err := sessioncontrol.Encode(env, sessioncontrol.RemoteSessionTypes)
+	if err != nil {
+		log.Printf("[remote-session-linux] falha ao codificar controle %s: %v", typ, err)
+		return
+	}
+	if err := stream.PublishControl(sess.ID, raw); err != nil && typ != "closed" {
+		log.Printf("[remote-session-linux] falha ao publicar controle %s: %v", typ, err)
+	}
+}
+
+func (m *Manager) handleControlFrame(stream *NatsStreamHandler, sess *Session, raw []byte) {
+	if sess == nil {
+		return
+	}
+	env, err := sessioncontrol.Decode(raw, sessioncontrol.RemoteSessionTypes)
+	if err != nil {
+		// Fallback para rtt-ping / ping legado.
+		if len(raw) > sessioncontrol.MaxEnvelopeBytes {
+			return
+		}
+		var legacy struct {
+			Type string   `json:"type"`
+			Ts   *float64 `json:"ts"`
+		}
+		if jerr := json.Unmarshal(raw, &legacy); jerr != nil {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(legacy.Type)) {
+		case "rtt-ping":
+			if legacy.Ts != nil && stream != nil {
+				if pongRaw, merr := json.Marshal(map[string]any{"type": "rtt-pong", "ts": *legacy.Ts}); merr == nil {
+					_ = stream.PublishRawEvent(sess.ID, pongRaw)
+				}
+			}
+		case "ping":
+			var p map[string]any
+			if legacy.Ts != nil {
+				p = map[string]any{"ts": *legacy.Ts}
+			}
+			m.sendControl(stream, sess, "pong", p)
+		}
+		return
+	}
+
+	if env.SessionID != "" && !sameLinuxSessionID(env.SessionID, sess.ID) {
+		return
+	}
+	if env.From == sessioncontrol.RoleAgent {
+		return // eco do próprio agente
+	}
+
+	if sess.live != nil && env.From == sessioncontrol.RoleViewer && (env.Type == "ping" || env.Type == "pong") {
+		sess.live.NotePeerSignal(time.Now().UTC())
+	}
+
+	switch env.Type {
+	case "ping":
+		var replyPayload map[string]any
+		if env.Payload != nil {
+			if ts, ok := env.Payload["ts"]; ok {
+				replyPayload = map[string]any{"ts": ts}
+			}
+		}
+		m.sendControl(stream, sess, "pong", replyPayload)
+	}
+}
+
+func (m *Manager) startSession(_ context.Context, sessionID, kind string, payload map[string]any) (bool, string) {
+	m.mu.RLock()
+	nc, tenantID, siteID, agentID := m.nc, m.tenantID, m.siteID, m.agentID
+	onStarted, onEnded := m.onStarted, m.onEnded
+	m.mu.RUnlock()
+
+	if nc == nil || tenantID == "" || siteID == "" || agentID == "" {
+		return false, "conexão NATS indisponível para sessão remota"
+	}
+
+	switch kind {
+	case "screen", "all", "rdp", "registry":
+		return false, fmt.Sprintf("sessão %q não suportada em host Linux headless (Fase 1)", kind)
+	case "terminal", "files", "processes", "services":
+	default:
+		return false, fmt.Sprintf("tipo de sessão remota não suportado no Linux: %q", kind)
+	}
+
+	// Encerra sessão anterior com o mesmo ID se existir.
+	m.stopSession(sessionID, "replaced")
+
+	now := time.Now().UTC()
+	expiresAt, _ := time.Parse(time.RFC3339, toString(payload["expiresAtUtc"]))
+	if expiresAt.IsZero() || !expiresAt.After(now) {
+		expiresAt = now.Add(30 * time.Minute)
+	}
+	expiresAt = expiresAt.UTC()
+
+	maxExpiresAt, _ := time.Parse(time.RFC3339, toString(payload["maxExpiresAtUtc"]))
+	if maxExpiresAt.IsZero() || !maxExpiresAt.After(now) {
+		maxExpiresAt = expiresAt
+	}
+	maxExpiresAt = maxExpiresAt.UTC()
+	// Teto absoluto defensivo para evitar sessões/PTYs zumbis indefinidos.
+	if maxCap := now.Add(24 * time.Hour); maxExpiresAt.After(maxCap) {
+		maxExpiresAt = maxCap
+	}
+
+	renewalTTL := expiresAt.Sub(now)
+	if renewalTTL <= 0 {
+		renewalTTL = 30 * time.Minute
+	}
+
+	liveness := parseLinuxLivenessConfig(payload["liveness"])
+	livePeer := sessionlive.NewPeer(sessionlive.Config{
+		Interval:               time.Duration(liveness.PingIntervalSeconds) * time.Second,
+		MissesAllowed:          liveness.MissedPingsBeforeClose,
+		InitialGrace:           time.Duration(liveness.InitialGraceSeconds) * time.Second,
+		MaxDeadline:            maxExpiresAt,
+		CloseWithoutPeerSignal: false,
+	}, now)
+
+	stream := NewNatsStreamHandler(nc, tenantID, siteID, agentID)
+	sctx, cancel := context.WithDeadline(context.Background(), maxExpiresAt)
+
+	sess := &Session{
+		ID:              sessionID,
+		Kind:            kind,
+		Meta:            payload,
+		StartedAt:       now,
+		ExpiresAt:       expiresAt,
+		initialDeadline: expiresAt,
+		maxDeadline:     maxExpiresAt,
+		ttl:             renewalTTL,
+		cancel:          cancel,
+		live:            livePeer,
+	}
+
+	// Canal .control: ping/pong de liveness no envelope tipado (sessioncontrol).
+	ctrlSub, cerr := stream.SubscribeToControl(sessionID, func(raw []byte) {
+		m.handleControlFrame(stream, sess, raw)
+	})
+	if cerr != nil {
+		cancel()
+		_ = stream.PublishEvent(sessionID, "error", map[string]string{
+			"scope": "control",
+			"error": cerr.Error(),
+		})
+		_ = stream.PublishEvent(sessionID, "closed", map[string]string{"reason": "subscribe-control-failed"})
+		return false, "subscribe control: " + cerr.Error()
+	}
+	sess.controlSub = ctrlSub
+
+	var runFn func() error
+	switch kind {
+	case "terminal":
+		shellKind := toString(payload["shell"])
+		st := NewSessionTerminalLinux(sessionID, stream, shellKind)
+		cols := toInt(payload["termCols"], 120)
+		rows := toInt(payload["termRows"], 40)
+		st.SetInitialSize(cols, rows)
+		sess.stopFn = st.Stop
+		runFn = func() error { return st.Start(sctx) }
+	case "files":
+		rootPath := toString(payload["rootPath"])
+		sf := NewSessionFiles(sessionID, stream, rootPath)
+		sess.stopFn = sf.Stop
+		runFn = func() error { return sf.Start(sctx) }
+	case "processes", "services":
+		sp := NewSessionProcesses(sessionID, stream)
+		sess.stopFn = sp.Stop
+		runFn = func() error { return sp.Start(sctx) }
+	}
+
+	sess.runner = sessionlive.NewRunner(livePeer, sessionlive.RunnerOptions{
+		OnTick: func(context.Context) {
+			m.tickLiveness(stream, sess)
+		},
+		OnPeerLost: func(reason string) {
+			log.Printf("[remote-session-linux] viewer ausente (%s): encerrando sessão %s", reason, sessionID)
+			m.stopSession(sessionID, "viewer-timeout")
+		},
+		Logf: func(line string) {
+			log.Printf("[remote-session-linux-live] %s", line)
+		},
+	})
+
+	m.mu.Lock()
+	m.sessions[sessionID] = sess
+	m.mu.Unlock()
+
+	_ = stream.PublishEvent(sessionID, "started", map[string]any{
+		"sessionId": sessionID,
+		"kind":      kind,
+		"transport": "nats",
+	})
+
+	if onStarted != nil {
+		onStarted(sessionID, kind)
+	}
+
+	go sess.runner.Run(sctx)
+
+	go func() {
+		defer func() {
+			if sess.runner != nil {
+				sess.runner.Stop()
+			}
+			sess.unsubControl()
+			cancel()
+
+			removed := false
+			m.mu.Lock()
+			if cur, ok := m.sessions[sessionID]; ok && cur == sess {
+				delete(m.sessions, sessionID)
+				removed = true
+			}
+			m.mu.Unlock()
+
+			if removed {
+				m.sendControl(stream, sess, "closed", map[string]any{"reason": "ended"})
+				_ = stream.PublishEvent(sessionID, "closed", map[string]any{"reason": "ended"})
+			}
+			sess.notifyEnded(onEnded, "ended")
+		}()
+		if err := runFn(); err != nil && sctx.Err() == nil {
+			log.Printf("[remote-session-linux] sessão %s (%s) encerrada com erro: %v", sessionID, kind, err)
+		}
+	}()
+
+	return true, ""
+}
+
+func (m *Manager) tickLiveness(stream *NatsStreamHandler, sess *Session) {
+	if sess == nil || sess.live == nil {
+		return
+	}
+	now := time.Now().UTC()
+	m.sendControl(stream, sess, "ping", nil)
+
+	if sess.live.ExceededMaxDeadline(now) {
+		log.Printf("[remote-session-linux] teto de sessão atingido (max-duration): sessionId=%s", sess.ID)
+		m.stopSession(sess.ID, "max-duration")
+		return
+	}
+	if !sess.live.PeerSeen() {
+		if now.After(sess.initialDeadline) {
+			log.Printf("[remote-session-linux] prazo original expirado sem sinal do viewer: sessionId=%s", sess.ID)
+			m.stopSession(sess.ID, "expired")
+		}
+		return
+	}
+	if next := sess.live.Deadline(now, sess.ttl); !next.IsZero() {
+		m.mu.Lock()
+		if cur, ok := m.sessions[sess.ID]; ok && cur == sess {
+			sess.ExpiresAt = next
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) stopSession(sessionID, reason string) {
+	m.mu.Lock()
+	sess, ok := m.sessions[sessionID]
+	if ok {
+		delete(m.sessions, sessionID)
+	}
+	nc, tenantID, siteID, agentID := m.nc, m.tenantID, m.siteID, m.agentID
+	onEnded := m.onEnded
+	m.mu.Unlock()
+
+	if !ok {
+		return
+	}
+	if sess.runner != nil {
+		sess.runner.Stop()
+	}
+	if nc != nil && tenantID != "" && siteID != "" && agentID != "" {
+		stream := NewNatsStreamHandler(nc, tenantID, siteID, agentID)
+		m.sendControl(stream, sess, "closed", map[string]any{"reason": reason})
+		_ = stream.PublishEvent(sessionID, "closed", map[string]any{"reason": reason})
+	}
+	sess.unsubControl()
+	if sess.cancel != nil {
+		sess.cancel()
+	}
+	if sess.stopFn != nil {
+		sess.stopFn()
+	}
+	sess.notifyEnded(onEnded, reason)
+}

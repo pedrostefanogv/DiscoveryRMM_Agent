@@ -155,6 +155,11 @@ type AgentHeartbeat struct {
 	// LoggedUserSince é o instante (RFC3339) em que a sessão interativa atual
 	// iniciou. Vazio quando não há sessão/agent antigo.
 	LoggedUserSince string `json:"loggedUserSince,omitempty"`
+	// ── Métricas Linux (Load Average & Swap) ──
+	Load1m          *float64 `json:"load1m,omitempty"`
+	Load5m          *float64 `json:"load5m,omitempty"`
+	Load15m         *float64 `json:"load15m,omitempty"`
+	SwapUsedPercent *float64 `json:"swapUsedPercent,omitempty"`
 }
 
 // AgentHeartbeatMetrics is a lightweight struct for collecting
@@ -210,6 +215,12 @@ type AgentHeartbeatMetrics struct {
 	NetworkRoaming       *bool
 	NetworkOverDataLimit *bool
 	NetworkCostSeverity  string
+
+	// ── Métricas Linux (Load Average & Swap) ──
+	Load1m          *float64
+	Load5m          *float64
+	Load15m         *float64
+	SwapUsedPercent *float64
 }
 
 type natsResultEnvelope struct {
@@ -740,6 +751,11 @@ func (r *Runtime) collectHeartbeat(cfg Config, ipAddr string) AgentHeartbeat {
 		if !m.LoggedUserSince.IsZero() {
 			hb.LoggedUserSince = m.LoggedUserSince.UTC().Format(time.RFC3339)
 		}
+		// Métricas Linux (Load Average & Swap): cópia direta dos ponteiros — nil omitido no JSON.
+		hb.Load1m = m.Load1m
+		hb.Load5m = m.Load5m
+		hb.Load15m = m.Load15m
+		hb.SwapUsedPercent = m.SwapUsedPercent
 	}
 	return hb
 }

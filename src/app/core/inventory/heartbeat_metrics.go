@@ -109,6 +109,8 @@ func CollectHeartbeatMetrics(ctx context.Context) *agentconn.AgentHeartbeatMetri
 
 	if runtime.GOOS == "windows" {
 		collectHeartbeatMetricsWindows(ctx, metrics)
+	} else if runtime.GOOS == "linux" {
+		collectHeartbeatMetricsLinux(ctx, metrics)
 	} else {
 		collectHeartbeatMetricsOsquery(ctx, metrics)
 	}

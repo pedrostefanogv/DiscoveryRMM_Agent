@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"runtime"
 	"strings"
 	"time"
 
@@ -325,6 +326,21 @@ func (a *App) handleAgentRuntimeCommand(parent context.Context, cmdType string, 
 		// - Sessões interativas (screen, all, terminal) exigem desktop/sessão
 		//   interativa e são roteadas para o worker SYSTEM spawnado pelo serviço.
 		if a.RuntimeFlags.ServiceMode {
+			// Em plataformas não-Windows (Linux headless) não existe sessão 0 nem
+			// worker interativo Win32: todo comando de sessão remota (terminal,
+			// files, processes, services e rejeição explícita de screen/all) vai
+			// diretamente para o RemoteSessionMgr in-process.
+			if runtime.GOOS != "windows" {
+				if a.RemoteSessionMgr == nil {
+					log.Printf("[remote-session] ERRO: remoteSessionMgr nil em ServiceMode — sessao %s (%s)\n", sid, kind)
+					return true, 1, "", "remote session manager nao inicializado"
+				}
+				handled, errMsg := a.RemoteSessionMgr.HandleCommand(parent, parsedPayload)
+				if handled {
+					return true, 0, "ok", errMsg
+				}
+				return true, 1, "", "remotesession: " + errMsg
+			}
 			switch {
 			case act == "stop":
 				if a.RemoteSessionMgr != nil && sid != "" && a.RemoteSessionMgr.HasSession(sid) {

@@ -23,8 +23,6 @@ const (
 	backoffFirstFailure   = 5 * time.Minute
 	backoffSecondFailure  = 30 * time.Minute
 	backoffThirdOrGreater = 2 * time.Hour
-	platformWindows       = "windows"
-	architectureAMD64     = "amd64"
 	artifactInstaller     = "Installer"
 	reportTimeout         = 30 * time.Second
 	manifestTimeout       = 30 * time.Second
@@ -367,6 +365,8 @@ type pendingInstallState struct {
 	CorrelationID   string  `json:"correlationId"`
 	RecordedAtUTC   string  `json:"recordedAtUtc"`
 	InstallAttempts int     `json:"installAttempts"`
+	PreviousCommit  string  `json:"previousCommit,omitempty"`
+	TargetCommit    string  `json:"targetCommit,omitempty"`
 	InstalledCommit string  `json:"installedCommit"`
 	InstallerPath   string  `json:"installerPath,omitempty"`
 	InstallerPID    uint32  `json:"installerPid,omitempty"`
@@ -697,9 +697,10 @@ func (u *Updater) CheckAndUpdate(ctx context.Context, force bool) error {
 			TargetVersion:  targetVersion,
 			CorrelationID:  correlationID,
 			RecordedAtUTC:  time.Now().UTC().Format(time.RFC3339),
+			PreviousCommit: effCommit,
+			TargetCommit:   serverCommit,
 			// M-fix loop: grava o commit que está sendo INSTALADO (oferecido
-			// pelo servidor) — antes gravava o commit do processo antigo
-			// ("unknown" em builds sem -X), o que impedia a detecção de sucesso.
+			// pelo servidor) para o marker pós-install.
 			InstalledCommit: serverCommit,
 			InstallerPath:   tempPath,
 		}); err != nil {
@@ -783,6 +784,7 @@ func (u *Updater) checkAndUpdateFallback(ctx context.Context, force bool, curren
 	}
 
 	currentCommit := strings.TrimSpace(buildinfo.Commit)
+	_, effCommit := u.effectiveCurrent(currentVersion, currentCommit)
 	// ── Verifica maxInstallAttempts ANTES de persistir ──
 	if existing, loadErr := u.loadPendingInstallState(); loadErr == nil &&
 		existing.TargetVersion == targetVersion &&
@@ -800,6 +802,7 @@ func (u *Updater) checkAndUpdateFallback(ctx context.Context, force bool, curren
 		TargetVersion:   targetVersion,
 		CorrelationID:   correlationID,
 		RecordedAtUTC:   time.Now().UTC().Format(time.RFC3339),
+		PreviousCommit:  effCommit,
 		InstalledCommit: currentCommit,
 		InstallerPath:   tempPath,
 	}); err != nil {

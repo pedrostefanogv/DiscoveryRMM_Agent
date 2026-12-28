@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows || linux
 
 package remotesession
 
@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"runtime"
 	"time"
 
 	"discovery/app/core/fileserver"
@@ -54,7 +55,11 @@ func (sf *SessionFiles) HandleWebRtcRequest(reqData []byte) {
 // NewSessionFiles cria um gerenciador de sessão de arquivos.
 func NewSessionFiles(sessionID string, natsStream *NatsStreamHandler, rootPath string) *SessionFiles {
 	if rootPath == "" {
-		rootPath = "C:\\"
+		if runtime.GOOS == "windows" {
+			rootPath = "C:\\"
+		} else {
+			rootPath = "/"
+		}
 	}
 	srv := fileserver.NewServer(rootPath)
 	// M29: auditoria das operações mutantes de arquivo — log local + evento ao

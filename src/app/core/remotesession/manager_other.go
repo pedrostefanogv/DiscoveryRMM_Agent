@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package remotesession
 
@@ -52,4 +52,14 @@ func (m *Manager) Startup(_ context.Context) error {
 // Shutdown é um no-op em plataformas não-Windows.
 func (m *Manager) Shutdown() error {
 	return nil
+}
+
+// CountActive retorna 0 no stub não-Windows.
+func (m *Manager) CountActive() int {
+	return 0
+}
+
+// HasSession retorna false no stub não-Windows.
+func (m *Manager) HasSession(_ string) bool {
+	return false
 }

@@ -1,3 +1,5 @@
+//go:build windows
+
 package app
 
 // Circuit breaker de MUTAÇÕES do canal admin (P2.11 do

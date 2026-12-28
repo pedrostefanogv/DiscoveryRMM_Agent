@@ -1,14 +1,18 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -89,9 +93,86 @@ func (u *Updater) ResumePendingInstallReport(ctx context.Context) {
 	}
 
 	// ── Decisao baseada em commit (preferencial) ──
-	// Se o estado pendente tem installedCommit, comparamos commits ao inves
-	// de versoes. Isso funciona mesmo quando a versao nao muda (rebuilds em dev).
-	if state.InstalledCommit != "" && effCommit != "" && !strings.EqualFold(effCommit, "unknown") {
+	// Comparamos o commit atual (effCommit) com TargetCommit (quando conhecido,
+	// caso normal via /version) ou PreviousCommit (fallback sem /version).
+	// Isso funciona mesmo quando a versao nao muda (rebuilds em dev) e sem
+	// depender do installer.log do NSIS (essencial no Linux).
+	hasValidEffCommit := effCommit != "" && !strings.EqualFold(effCommit, "unknown")
+	targetCommit := strings.TrimSpace(state.TargetCommit)
+	prevCommit := strings.TrimSpace(state.PreviousCommit)
+
+	if targetCommit != "" && !strings.EqualFold(targetCommit, "unknown") && hasValidEffCommit {
+		if strings.EqualFold(effCommit, targetCommit) {
+			u.logf("estado pendente de install resolvido: commit atual %s corresponde ao alvo %s (instalacao OK)",
+				effCommit, targetCommit)
+			u.saveInstalledMarker(state.TargetVersion, effCommit)
+			u.clearPendingInstallState()
+			return
+		}
+		// Se o commit mudou em relacao ao anterior E a versao ja e >= alvo
+		// (ex.: upgrade manual para build ainda mais novo), considera resolvido.
+		if prevCommit != "" && !strings.EqualFold(prevCommit, "unknown") &&
+			!strings.EqualFold(effCommit, prevCommit) &&
+			compareVersions(effVersion, state.TargetVersion) >= 0 {
+			u.logf("estado pendente de install resolvido: commit mudou de %s para %s com versao %s >= %s (instalacao OK)",
+				prevCommit, effCommit, effVersion, state.TargetVersion)
+			u.saveInstalledMarker(effVersion, effCommit)
+			u.clearPendingInstallState()
+			return
+		}
+		// Commit ainda nao atingiu o alvo → instalacao falhou ou nao foi aplicada
+		u.logf("estado pendente de install: commit atual (%s) difere do alvo (%s) — instalacao falhou? tentativas=%d/%d",
+			effCommit, targetCommit, state.InstallAttempts, maxInstallAttempts)
+		if state.InstallAttempts >= maxInstallAttempts {
+			u.logf("estado pendente de install: maximo de %d tentativas excedido (commit=%s targetCommit=%s target=%s). Possivel loop de instalacao.",
+				maxInstallAttempts, currentCommit, targetCommit, state.TargetVersion)
+			u.clearPendingInstallState()
+			u.reportInstallFailed(ctx, state, "install-loop: commit nao atingiu alvo apos "+strconv.Itoa(state.InstallAttempts)+" tentativas")
+			return
+		}
+		u.logf("estado pendente de install mantido: commit ainda %s targetCommit=%s target=%s (tentativa %d/%d)",
+			currentCommit, targetCommit, state.TargetVersion, state.InstallAttempts, maxInstallAttempts)
+		return
+	}
+
+	if prevCommit != "" && !strings.EqualFold(prevCommit, "unknown") && hasValidEffCommit {
+		if !strings.EqualFold(effCommit, prevCommit) {
+			u.logf("estado pendente de install resolvido: commit mudou de %s para %s (instalacao OK)",
+				prevCommit, effCommit)
+			u.saveInstalledMarker(state.TargetVersion, effCommit)
+			u.clearPendingInstallState()
+			return
+		}
+		// Mesmo commit → binario nao mudou → falhou
+		u.logf("estado pendente de install: commit nao mudou (%s) — instalacao falhou? tentativas=%d/%d",
+			effCommit, state.InstallAttempts, maxInstallAttempts)
+		if state.InstallAttempts >= maxInstallAttempts {
+			u.logf("estado pendente de install: maximo de %d tentativas excedido (commit=%s target=%s). Possivel loop de instalacao.",
+				maxInstallAttempts, currentCommit, state.TargetVersion)
+			u.clearPendingInstallState()
+			u.reportInstallFailed(ctx, state, "install-loop: commit nao mudou apos "+strconv.Itoa(state.InstallAttempts)+" tentativas")
+			return
+		}
+		u.logf("estado pendente de install mantido: commit ainda %s target=%s (tentativa %d/%d)",
+			currentCommit, state.TargetVersion, state.InstallAttempts, maxInstallAttempts)
+		return
+	}
+
+	// Compatibilidade com estados legados sem TargetCommit/PreviousCommit
+	// (ex.: InstallFromURL ou pending gravado por versao anterior do agente).
+	if state.InstalledCommit != "" && !strings.EqualFold(state.InstalledCommit, "unknown") && hasValidEffCommit {
+		// Upgrade a partir de versao anterior que gravava InstalledCommit=serverCommit:
+		// se a versao avancou de CurrentVersion para >= TargetVersion e o commit bate, e sucesso.
+		if strings.EqualFold(effCommit, state.InstalledCommit) &&
+			state.CurrentVersion != "" &&
+			compareVersions(effVersion, state.CurrentVersion) > 0 &&
+			compareVersions(effVersion, state.TargetVersion) >= 0 {
+			u.logf("estado pendente de install resolvido: versao avancou (%s -> %s) com commit %s (instalacao OK)",
+				state.CurrentVersion, effVersion, effCommit)
+			u.saveInstalledMarker(state.TargetVersion, effCommit)
+			u.clearPendingInstallState()
+			return
+		}
 		if !strings.EqualFold(effCommit, state.InstalledCommit) {
 			u.logf("estado pendente de install resolvido: commit mudou de %s para %s (instalacao OK)",
 				state.InstalledCommit, effCommit)
@@ -142,11 +223,15 @@ type AgentVersionInfo struct {
 	Sha256     string `json:"sha256"`
 }
 
+func (u *Updater) platformQuery() string {
+	return "?platform=" + runtime.GOOS + "&architecture=" + runtime.GOARCH
+}
+
 // fetchAgentVersion consulta o endpoint /api/v1/download/agent/version
 // para obter (version, commitHash, sha256) do build atual no servidor.
 // Retorna erro se o endpoint nao existir (404) — o caller faz fallback.
 func (u *Updater) fetchAgentVersion(ctx context.Context) (AgentVersionInfo, error) {
-	endpoint := u.apiScheme() + "://" + u.apiServer() + "/api/v1/download/agent/version"
+	endpoint := u.apiScheme() + "://" + u.apiServer() + "/api/v1/download/agent/version" + u.platformQuery()
 	ctxReq, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
@@ -178,7 +263,7 @@ func (u *Updater) fetchAgentVersion(ctx context.Context) (AgentVersionInfo, erro
 // fetchPublicSHA256 obtem o SHA256 do build atual sem baixar o binario.
 // Usa o endpoint /api/v1/download/agent/sha256 que retorna text/plain.
 func (u *Updater) fetchPublicSHA256(ctx context.Context) (string, error) {
-	endpoint := u.apiScheme() + "://" + u.apiServer() + "/api/v1/download/agent/sha256"
+	endpoint := u.apiScheme() + "://" + u.apiServer() + "/api/v1/download/agent/sha256" + u.platformQuery()
 	ctxReq, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
@@ -245,9 +330,11 @@ func (u *Updater) downloadFromCacheOrPublic(ctx context.Context, expectedSHA256 
 	// baixaram o update antes do registro de sidecar existir.
 	if u.FindPeersByReleaseID != nil && u.DownloadFromPeer != nil {
 		artifactIDs := []string{artifactID}
-		legacyID := "name:selfupdate-" + expectedSHA256 + ".exe"
-		if !strings.EqualFold(legacyID, artifactID) {
-			artifactIDs = append(artifactIDs, legacyID)
+		if runtime.GOOS == "windows" {
+			legacyID := "name:selfupdate-" + expectedSHA256 + ".exe"
+			if !strings.EqualFold(legacyID, artifactID) {
+				artifactIDs = append(artifactIDs, legacyID)
+			}
 		}
 		for _, tryID := range artifactIDs {
 			peers, findErr := u.FindPeersByReleaseID(ctx, tryID)
@@ -288,7 +375,7 @@ func (u *Updater) downloadFromCacheOrPublic(ctx context.Context, expectedSHA256 
 	}
 
 	// ── HTTP download do endpoint publico ──
-	downloadURL := u.apiScheme() + "://" + u.apiServer() + "/api/v1/download/agent"
+	downloadURL := u.apiScheme() + "://" + u.apiServer() + "/api/v1/download/agent" + u.platformQuery()
 	path, sha, err = u.downloadFromURL(ctx, downloadURL)
 	if err != nil {
 		return "", "", false, err
@@ -339,7 +426,8 @@ func (u *Updater) downloadFromURL(ctx context.Context, downloadURL string) (stri
 		return "", "", err
 	}
 
-	path := filepath.Join(u.TempDir, fmt.Sprintf("discovery-update-%s.exe", uuid.NewString()))
+	tempExt := defaultTempDownloadExt(runtime.GOOS)
+	path := filepath.Join(u.TempDir, fmt.Sprintf("discovery-update-%s%s", uuid.NewString(), tempExt))
 	f, err := os.Create(path)
 	if err != nil {
 		return "", "", err
@@ -402,10 +490,17 @@ func (u *Updater) downloadFromURL(ctx context.Context, downloadURL string) (stri
 		return "", "", err
 	}
 
-	// Renomeia para o nome canônico P2P (selfupdate-<sha256>.exe).
+	// Determina a extensao apropriada por plataforma:
+	// - Windows: .exe (NSIS + indice P2P legado selfupdate-<sha256>.exe)
+	// - Linux/outros: detecta .deb / .rpm / .tar.gz / .tgz via Content-Disposition,
+	//   URL, Content-Type ou magic bytes, com fallback .bin (nunca .exe), para
+	//   que apt-get/dnf aceitem pacotes locais.
+	ext := resolveDownloadArtifactExt(runtime.GOOS, downloadURL, resp.Header, path)
+
+	// Renomeia para o nome canônico P2P (selfupdate-<sha256><ext>).
 	// Isso coloca o arquivo no P2P_Temp com o nome que o gossip scanner
 	// reconhece e registra no índice, sem precisar de cópia extra.
-	canonicalPath := filepath.Join(u.TempDir, fmt.Sprintf("selfupdate-%s.exe", strings.ToLower(sha)))
+	canonicalPath := filepath.Join(u.TempDir, fmt.Sprintf("selfupdate-%s%s", strings.ToLower(sha), ext))
 	// Se o arquivo canônico já existe com o mesmo conteúdo (ex.: download
 	// concorrente via InvalidateCh), reusa-o e remove o duplicado UUID.
 	if existing, statErr := os.Stat(canonicalPath); statErr == nil && existing.Size() > 0 {
@@ -430,6 +525,103 @@ func (u *Updater) downloadFromURL(ctx context.Context, downloadURL string) (stri
 	u.logf("[selfupdate] download concluido: path=%s sha256=%s", path, shortHash(sha))
 	u.incDownloadOK()
 	return path, sha, nil
+}
+
+func defaultTempDownloadExt(goos string) string {
+	if goos == "windows" {
+		return ".exe"
+	}
+	return ".bin"
+}
+
+func extractKnownLinuxExt(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case strings.HasSuffix(lower, ".tar.gz"):
+		return ".tar.gz"
+	case strings.HasSuffix(lower, ".tgz"):
+		return ".tgz"
+	case strings.HasSuffix(lower, ".deb"):
+		return ".deb"
+	case strings.HasSuffix(lower, ".rpm"):
+		return ".rpm"
+	case strings.HasSuffix(lower, ".bin"):
+		return ".bin"
+	default:
+		return ""
+	}
+}
+
+func detectDownloadExtFromMagic(filePath string) string {
+	if strings.TrimSpace(filePath) == "" {
+		return ""
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	var hdr [8]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return ""
+	}
+	magic := hdr[:n]
+	switch {
+	case len(magic) >= 8 && bytes.HasPrefix(magic, []byte("!<arch>\n")):
+		return ".deb"
+	case len(magic) >= 4 && bytes.HasPrefix(magic, []byte{0xed, 0xab, 0xee, 0xdb}):
+		return ".rpm"
+	case len(magic) >= 2 && bytes.HasPrefix(magic, []byte{0x1f, 0x8b}):
+		return ".tar.gz"
+	case len(magic) >= 4 && bytes.HasPrefix(magic, []byte{0x7f, 'E', 'L', 'F'}):
+		return ".bin"
+	default:
+		return ""
+	}
+}
+
+func resolveDownloadArtifactExt(goos, downloadURL string, headers http.Header, filePath string) string {
+	if goos == "windows" {
+		return ".exe"
+	}
+
+	if headers != nil {
+		if cd := strings.TrimSpace(headers.Get("Content-Disposition")); cd != "" {
+			if _, params, err := mime.ParseMediaType(cd); err == nil {
+				if ext := extractKnownLinuxExt(params["filename"]); ext != "" {
+					return ext
+				}
+			}
+		}
+	}
+
+	if parsed, err := url.Parse(downloadURL); err == nil {
+		if ext := extractKnownLinuxExt(parsed.Path); ext != "" {
+			return ext
+		}
+	}
+
+	if headers != nil {
+		if ct := strings.TrimSpace(headers.Get("Content-Type")); ct != "" {
+			if mediaType, _, err := mime.ParseMediaType(ct); err == nil {
+				switch strings.ToLower(mediaType) {
+				case "application/vnd.debian.binary-package", "application/x-deb", "application/x-debian-package":
+					return ".deb"
+				case "application/x-rpm", "application/x-redhat-package-manager":
+					return ".rpm"
+				case "application/gzip", "application/x-gzip", "application/x-gtar":
+					return ".tar.gz"
+				}
+			}
+		}
+	}
+
+	if ext := detectDownloadExtFromMagic(filePath); ext != "" {
+		return ext
+	}
+	return ".bin"
 }
 
 // reportEvent is a no-op — o endpoint /api/v1/agent-auth/me/update/report nao existe na API.

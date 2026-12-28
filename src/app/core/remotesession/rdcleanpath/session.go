@@ -31,6 +31,13 @@ type Transport interface {
 	Close() error
 }
 
+// RecvWithContext e implementado por transports que respeitam cancelamento
+// NATIVAMENTE. Quando presente, Session a usa em vez do fallback com goroutine,
+// evitando goroutines orfas e perda de blocos no timeout.
+type RecvWithContext interface {
+	RecvContext(ctx context.Context) ([]byte, error)
+}
+
 // SessionState e a fase da sessao RDCleanPath.
 type SessionState int32
 

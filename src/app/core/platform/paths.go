@@ -14,7 +14,9 @@ import (
 // ─── Diretórios Base ───────────────────────────────────────────────
 
 // DataDir retorna o diretório de dados principal.
-// No Windows, usa exclusivamente ProgramData\Discovery.
+// Windows: ProgramData\Discovery
+// Linux (root/daemon): /var/lib/discovery-rmm (padrão FHS)
+// Outros / usuário não-root: $HOME/.discovery
 func DataDir() string {
 	if runtime.GOOS == "windows" {
 		pd := envutil.ProgramData()
@@ -23,14 +25,24 @@ func DataDir() string {
 		}
 		return filepath.Join(pd, "Discovery")
 	}
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		return "/var/lib/discovery-rmm"
+	}
 	if home := envutil.HomeDir(); home != "" {
 		return filepath.Join(home, ".discovery")
 	}
 	return "."
 }
 
-// ConfigDir retorna DataDir() — alias para clareza semântica.
-func ConfigDir() string { return DataDir() }
+// ConfigDir retorna o diretório de configuração.
+// Linux (root/daemon): /etc/discovery-rmm (padrão FHS)
+// Demais casos: DataDir()
+func ConfigDir() string {
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		return "/etc/discovery-rmm"
+	}
+	return DataDir()
+}
 
 // UIDataDir retorna o diretório gravável por usuário para o processo companion UI
 // (WebView2 UDF, logs e stack dumps da UI), isolado de %ProgramData%\Discovery.
@@ -138,13 +150,14 @@ func InstallerOverridePathCandidates() []string {
 
 // SharedConfigPath retorna o caminho primário para a configuração compartilhada.
 // Windows: %ProgramData%\Discovery\config.json
+// Linux (root): /etc/discovery-rmm/config.json
 func SharedConfigPath() string {
 	if runtime.GOOS == "windows" {
 		if pd := envutil.ProgramData(); pd != "" {
 			return filepath.Join(pd, "Discovery", "config.json")
 		}
 	}
-	return filepath.Join(DataDir(), "config.json")
+	return filepath.Join(ConfigDir(), "config.json")
 }
 
 // LogFilePath retorna o caminho para o arquivo de log do agente.
@@ -300,6 +313,18 @@ func collectPathCandidates(filename string) []string {
 			pd = `C:\ProgramData`
 		}
 		return []string{filepath.Join(pd, "Discovery", filename)}
+	}
+
+	if runtime.GOOS == "linux" {
+		paths = append(paths, filepath.Join(ConfigDir(), filename))
+		if dataDir := DataDir(); dataDir != ConfigDir() {
+			paths = append(paths, filepath.Join(dataDir, filename))
+		}
+		if home := envutil.HomeDir(); home != "" {
+			paths = append(paths, filepath.Join(home, ".discovery", filename))
+		}
+		paths = append(paths, filepath.Join(".", filename))
+		return paths
 	}
 
 	if exeDir := envutil.ExeDir(); exeDir != "" {
