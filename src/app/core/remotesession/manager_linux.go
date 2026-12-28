@@ -5,6 +5,7 @@ package remotesession
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -14,9 +15,19 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"discovery/app/core/netproxy"
+	"discovery/app/core/safego"
 	"discovery/app/core/sessioncontrol"
 	"discovery/app/core/sessionlive"
 )
+
+type linuxSessionCloseReasonError struct {
+	reason string
+	err    error
+}
+
+func (e *linuxSessionCloseReasonError) Error() string { return e.err.Error() }
+func (e *linuxSessionCloseReasonError) Unwrap() error { return e.err }
 
 // Session representa uma sessão remota ativa no agente Linux headless.
 type Session struct {
@@ -61,7 +72,7 @@ func (s *Session) unsubControl() {
 	})
 }
 
-// Manager gerencia sessões remotas headless no Linux (terminal, files, processes/services).
+// Manager gerencia sessões remotas headless no Linux (terminal, files, processes/services, proxy).
 type Manager struct {
 	mu       sync.RWMutex
 	nc       *nats.Conn
@@ -69,9 +80,18 @@ type Manager struct {
 	siteID   string
 	agentID  string
 
-	sessions  map[string]*Session
-	onStarted func(sessionID, kind string)
-	onEnded   func(sessionID, reason string)
+	sessions           map[string]*Session
+	onStarted          func(sessionID, kind string)
+	onEnded            func(sessionID, reason string)
+	proxyAuditReporter func(ctx context.Context, sessionID, host string, port int, allowed bool, reason, mode string) error
+}
+
+// SetProxyAuditReporter injeta o reporte de destino do proxy ao servidor
+// (HTTP agent-auth). Sem ele a auditoria de conexão do proxy fica inativa.
+func (m *Manager) SetProxyAuditReporter(fn func(ctx context.Context, sessionID, host string, port int, allowed bool, reason, mode string) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.proxyAuditReporter = fn
 }
 
 func NewManager(nc *nats.Conn) *Manager {
@@ -267,9 +287,16 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 		return false, "conexão NATS indisponível para sessão remota"
 	}
 
+	rights := ParseRemoteSessionRights(payload["rights"])
+
 	switch kind {
 	case "screen", "all", "rdp", "registry":
 		return false, fmt.Sprintf("sessão %q não suportada em host Linux headless (Fase 1)", kind)
+	case KindProxy:
+		if rights.Has(RightsNoProxy) {
+			log.Printf("[remote-session-linux] startSession: proxy bloqueado por rights (NoProxy) sessionId=%s", sessionID)
+			return false, "proxy bloqueado por restrição da sessão (NoProxy)"
+		}
 	case "terminal", "files", "processes", "services":
 	default:
 		return false, fmt.Sprintf("tipo de sessão remota não suportado no Linux: %q", kind)
@@ -384,6 +411,152 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 		sess.rtc = rtc
 		sess.stopFn = sp.Stop
 		runFn = func() error { return sp.Start(sctx) }
+	case KindProxy:
+		policy := ParseProxyPolicy(payload, KindProxy)
+		allowlist, err := BuildProxyAllowlist(policy, KindProxy, 0)
+		if err != nil {
+			sess.unsubControl()
+			cancel()
+			_ = stream.PublishEvent(sessionID, "error", map[string]string{
+				"scope": "proxy",
+				"error": err.Error(),
+			})
+			_ = stream.PublishEvent(sessionID, "closed", map[string]string{"reason": "policy-invalid"})
+			return false, "política de proxy inválida: " + err.Error()
+		}
+
+		var (
+			proxyMu      sync.Mutex
+			proxyStopped bool
+			httpProxy    *netproxy.Proxy
+			proxySub     *nats.Subscription
+			tunnel       *SessionTunnel
+		)
+		cleanupProxy := func() {
+			proxyMu.Lock()
+			proxyStopped = true
+			hp := httpProxy
+			sub := proxySub
+			tn := tunnel
+			httpProxy = nil
+			proxySub = nil
+			tunnel = nil
+			proxyMu.Unlock()
+
+			if hp != nil {
+				_ = hp.Close()
+			}
+			if sub != nil {
+				_ = sub.Unsubscribe()
+			}
+			if tn != nil {
+				_ = tn.Close()
+			}
+		}
+
+		sess.stopFn = func() {
+			cancel()
+			cleanupProxy()
+		}
+
+		runFn = func() error {
+			defer cleanupProxy()
+
+			m.mu.RLock()
+			reporter := m.proxyAuditReporter
+			m.mu.RUnlock()
+
+			hp := netproxy.NewProxyWithConfig(allowlist, netproxy.ProxyConfig{
+				MaxResponseBytes:      policy.MaxResponseBytes,
+				NatsMaxPayloadBytes:   stream.EffectiveMaxPayloadBytes(),
+				InsecureTLSSkipVerify: policy.InsecureSkipVerify,
+				Audit: func(host string, port int, allowed bool, reason, mode string) {
+					m.mu.RLock()
+					r := m.proxyAuditReporter
+					m.mu.RUnlock()
+					if r == nil {
+						r = reporter
+					}
+					if r == nil {
+						return
+					}
+					safego.Go(func() {
+						auditCtx, auditCancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer auditCancel()
+						if err := r(auditCtx, sessionID, host, port, allowed, reason, mode); err != nil {
+							log.Printf("[remote-session-proxy-linux] auditoria de destino %s:%d falhou: %v", host, port, err)
+						}
+					}, nil)
+				},
+			})
+
+			proxyMu.Lock()
+			if proxyStopped {
+				proxyMu.Unlock()
+				_ = hp.Close()
+				return sctx.Err()
+			}
+			httpProxy = hp
+			proxyMu.Unlock()
+
+			tn := NewSessionTunnel(stream, TunnelConfig{
+				SessionID: sessionID,
+				Mode:      KindProxy,
+				Allowlist: allowlist,
+			})
+
+			proxyMu.Lock()
+			if proxyStopped {
+				proxyMu.Unlock()
+				_ = tn.Close()
+				return sctx.Err()
+			}
+			tunnel = tn
+			proxyMu.Unlock()
+
+			sub, subErr := stream.SubscribeToProxyReqStream(sessionID, func(reqData []byte, emit func([]byte) error) {
+				_ = hp.HandleRequestStream(sctx, reqData, emit)
+			})
+			if subErr != nil {
+				log.Printf("[remote-session-proxy-linux] ERRO ao subscrever proxy.req sessao %s: %v", sessionID, subErr)
+				_ = stream.PublishEvent(sessionID, "error", map[string]string{
+					"scope": "proxy",
+					"error": subErr.Error(),
+				})
+				return &linuxSessionCloseReasonError{reason: "subscribe-proxy-failed", err: subErr}
+			}
+
+			proxyMu.Lock()
+			if proxyStopped {
+				proxyMu.Unlock()
+				_ = sub.Unsubscribe()
+				return sctx.Err()
+			}
+			proxySub = sub
+			proxyMu.Unlock()
+
+			if err := tn.Subscribe(sctx); err != nil {
+				log.Printf("[remote-session-proxy-linux] ERRO ao subscrever tunnel.in sessao %s: %v", sessionID, err)
+				_ = stream.PublishEvent(sessionID, "error", map[string]string{
+					"scope": "tunnel",
+					"error": err.Error(),
+				})
+				return &linuxSessionCloseReasonError{reason: "subscribe-tunnel-failed", err: err}
+			}
+
+			_ = stream.PublishProxyReady(sessionID, map[string]any{
+				"status":           "ready",
+				"mode":             KindProxy,
+				"http":             true,
+				"ws":               true,
+				"tunnel":           true,
+				"protocolVersion":  1,
+				"allowLoopback":    policy.AllowLoopback,
+				"maxResponseBytes": policy.MaxResponseBytes,
+			})
+
+			return tn.Run(sctx)
+		}
 	}
 
 	sess.runner = sessionlive.NewRunner(livePeer, sessionlive.RunnerOptions{
@@ -416,6 +589,7 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 	go sess.runner.Run(sctx)
 
 	go func() {
+		closeReason := "ended"
 		defer func() {
 			if sess.runner != nil {
 				sess.runner.Stop()
@@ -435,12 +609,16 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 			m.mu.Unlock()
 
 			if removed {
-				m.sendControl(stream, sess, "closed", map[string]any{"reason": "ended"})
-				_ = stream.PublishEvent(sessionID, "closed", map[string]any{"reason": "ended"})
+				m.sendControl(stream, sess, "closed", map[string]any{"reason": closeReason})
+				_ = stream.PublishEvent(sessionID, "closed", map[string]any{"reason": closeReason})
 			}
-			sess.notifyEnded(onEnded, "ended")
+			sess.notifyEnded(onEnded, closeReason)
 		}()
 		if err := runFn(); err != nil && sctx.Err() == nil {
+			var reasonErr *linuxSessionCloseReasonError
+			if errors.As(err, &reasonErr) && reasonErr.reason != "" {
+				closeReason = reasonErr.reason
+			}
 			log.Printf("[remote-session-linux] sessão %s (%s) encerrada com erro: %v", sessionID, kind, err)
 		}
 	}()

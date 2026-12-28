@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"discovery/app/agentcommands"
@@ -29,6 +30,9 @@ func IsSoftwareInstallCommandType(cmdType string) bool {
 // fluxo nativo de pacotes (router com P2P + switches silenciosos do catálogo)
 // via InventorySvc.InstallFromSource.
 func (a *App) handleSoftwareInstallCommand(_ context.Context, payload any) (bool, int, string, string) {
+	if runtime.GOOS != "windows" {
+		return true, 126, "", fmt.Sprintf("instalação de software via Loja Windows (Winget/Chocolatey/Custom) não é suportada em %s", runtime.GOOS)
+	}
 	payloadJSON, err := agentcommands.NormalizePayloadJSON(payload)
 	if err != nil {
 		return true, 2, "", "payload softwareinstall inválido: " + err.Error()

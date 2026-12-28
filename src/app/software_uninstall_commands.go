@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -34,6 +35,9 @@ func IsSoftwareUninstallCommandType(cmdType string) bool {
 //  2. MSI pelo ProductCode (installId) → msiexec /x;
 //  3. UninstallString do registro (installSource/serial) → cmd /C.
 func (a *App) handleSoftwareUninstallCommand(ctx context.Context, payload any) (bool, int, string, string) {
+	if runtime.GOOS != "windows" {
+		return true, 126, "", fmt.Sprintf("desinstalação de software via Loja Windows (Winget/Chocolatey/MSI) não é suportada em %s", runtime.GOOS)
+	}
 	payloadJSON, err := agentcommands.NormalizePayloadJSON(payload)
 	if err != nil {
 		return true, 2, "", "payload softwareuninstall inválido: " + err.Error()

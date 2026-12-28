@@ -34,22 +34,66 @@ func validSessionIDCharset(id string) bool {
 	return true
 }
 
+// DefaultMaxPayloadBytes é o padrão (2MB), alinhado ao servidor NATS.
+const DefaultMaxPayloadBytes = 2 * 1024 * 1024
+
 // NatsStreamHandler gerencia subjects NATS bidirecionais de sessões remotas no Linux.
 type NatsStreamHandler struct {
-	nc           *nats.Conn
-	tenantID     string
-	siteID       string
-	agentID      string
-	transportSeq atomic.Uint64
+	nc              *nats.Conn
+	tenantID        string
+	siteID          string
+	agentID         string
+	maxPayloadBytes int
+	transportSeq    atomic.Uint64
 }
 
 func NewNatsStreamHandler(nc *nats.Conn, tenantID, siteID, agentID string) *NatsStreamHandler {
-	return &NatsStreamHandler{
-		nc:       nc,
-		tenantID: stripHyphens(tenantID),
-		siteID:   stripHyphens(siteID),
-		agentID:  stripHyphens(agentID),
+	maxPayload := DefaultMaxPayloadBytes
+	if nc != nil {
+		if mp := int(nc.MaxPayload()); mp > 0 && mp < maxPayload {
+			maxPayload = mp
+		}
 	}
+	return &NatsStreamHandler{
+		nc:              nc,
+		tenantID:        stripHyphens(tenantID),
+		siteID:          stripHyphens(siteID),
+		agentID:         stripHyphens(agentID),
+		maxPayloadBytes: maxPayload,
+	}
+}
+
+// EffectiveMaxPayloadBytes retorna o menor limite entre o configurado e nc.MaxPayload().
+func (h *NatsStreamHandler) EffectiveMaxPayloadBytes() int {
+	limit := DefaultMaxPayloadBytes
+	if h != nil && h.maxPayloadBytes > 0 {
+		limit = h.maxPayloadBytes
+	}
+	if h != nil && h.nc != nil {
+		if mp := int(h.nc.MaxPayload()); mp > 0 && mp < limit {
+			limit = mp
+		}
+	}
+	return limit
+}
+
+// BufferedBytes retorna o total de bytes em buffer na conexão NATS (para backpressure).
+func (h *NatsStreamHandler) BufferedBytes() (int, error) {
+	if h == nil || h.nc == nil {
+		return 0, fmt.Errorf("nats connection unavailable")
+	}
+	return h.nc.Buffered()
+}
+
+// FlushTimeout aguarda a drenagem do buffer NATS até o timeout informado.
+func (h *NatsStreamHandler) FlushTimeout(timeout time.Duration) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats connection unavailable")
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	return h.nc.FlushTimeout(timeout)
 }
 
 func (h *NatsStreamHandler) subject(sessionID, suffix string) string {
@@ -290,6 +334,109 @@ func (h *NatsStreamHandler) PublishProcResp(sessionID string, data []byte) error
 		return fmt.Errorf("nats indisponível")
 	}
 	subj := h.subject(sessionID, "proc.resp")
+	if subj == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	return h.nc.Publish(subj, data)
+}
+
+// ── Proxy HTTP/WS & Tunnel TCP/SSH ──
+
+// SubscribeToProxyReqStream subscreve a requisições de proxy HTTP/WebSocket com
+// concorrência limitada e suporte a múltiplas respostas (streaming/WS) em .proxy.resp.
+func (h *NatsStreamHandler) SubscribeToProxyReqStream(sessionID string, handler func([]byte, func([]byte) error)) (*nats.Subscription, error) {
+	if h == nil || h.nc == nil {
+		return nil, fmt.Errorf("nats connection unavailable")
+	}
+	pattern := h.subject(sessionID, "proxy.req")
+	respSubj := h.subject(sessionID, "proxy.resp")
+	if pattern == "" || respSubj == "" {
+		return nil, fmt.Errorf("sessionId inválido")
+	}
+
+	const maxConcurrentProxyReqs = 16
+	sem := make(chan struct{}, maxConcurrentProxyReqs)
+
+	sub, err := h.nc.Subscribe(pattern, func(msg *nats.Msg) {
+		dataCopy := make([]byte, len(msg.Data))
+		copy(dataCopy, msg.Data)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem }()
+			handler(dataCopy, func(frame []byte) error {
+				if frame == nil {
+					return nil
+				}
+				return h.PublishProxyResp(sessionID, frame)
+			})
+		}()
+	})
+	if err != nil {
+		log.Printf("[remote-session-nats] SubscribeToProxyReqStream erro: pattern=%s err=%v", pattern, err)
+	} else {
+		_ = h.nc.Flush()
+		log.Printf("[remote-session-nats] SubscribeToProxyReqStream ok: pattern=%s", pattern)
+	}
+	return sub, err
+}
+
+// PublishProxyReady notifica o viewer que a sessão de proxy está pronta
+// (subscrições em proxy.req e tunnel.in ativas).
+func (h *NatsStreamHandler) PublishProxyReady(sessionID string, data any) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats connection unavailable")
+	}
+	subj := h.subject(sessionID, "proxy.ready")
+	if subj == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	log.Printf("[remote-session-nats] PublishProxyReady: subject=%s", subj)
+	return h.nc.Publish(subj, payload)
+}
+
+// PublishProxyResp publica um frame de resposta de proxy HTTP/WS em .proxy.resp.
+func (h *NatsStreamHandler) PublishProxyResp(sessionID string, data []byte) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats connection unavailable")
+	}
+	subj := h.subject(sessionID, "proxy.resp")
+	if subj == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	return h.nc.Publish(subj, data)
+}
+
+// SubscribeToTunnelIn subscreve ao canal de entrada do túnel TCP/SSH (.tunnel.in).
+func (h *NatsStreamHandler) SubscribeToTunnelIn(sessionID string, handler func([]byte)) (*nats.Subscription, error) {
+	if h == nil || h.nc == nil {
+		return nil, fmt.Errorf("nats connection unavailable")
+	}
+	pattern := h.subject(sessionID, "tunnel.in")
+	if pattern == "" {
+		return nil, fmt.Errorf("sessionId inválido")
+	}
+	sub, err := h.nc.Subscribe(pattern, func(msg *nats.Msg) {
+		handler(msg.Data)
+	})
+	if err != nil {
+		log.Printf("[remote-session-nats] SubscribeToTunnelIn erro: pattern=%s err=%v", pattern, err)
+	} else {
+		_ = h.nc.Flush()
+		log.Printf("[remote-session-nats] SubscribeToTunnelIn ok: pattern=%s", pattern)
+	}
+	return sub, err
+}
+
+// PublishTunnelOut publica dados binários (0x01) ou controle JSON (0x7B) no canal .tunnel.out.
+func (h *NatsStreamHandler) PublishTunnelOut(sessionID string, data []byte) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats connection unavailable")
+	}
+	subj := h.subject(sessionID, "tunnel.out")
 	if subj == "" {
 		return fmt.Errorf("sessionId inválido")
 	}

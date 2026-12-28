@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"discovery/app/agentcommands"
@@ -29,6 +30,9 @@ func IsSoftwareUpdateCommandType(cmdType string) bool {
 // fluxo nativo de pacotes (router com P2P + switches silenciosos do catálogo)
 // via InventorySvc.UpgradeFromSource.
 func (a *App) handleSoftwareUpdateCommand(_ context.Context, payload any) (bool, int, string, string) {
+	if runtime.GOOS != "windows" {
+		return true, 126, "", fmt.Sprintf("atualização de software via Loja Windows (Winget/Chocolatey) não é suportada em %s", runtime.GOOS)
+	}
 	payloadJSON, err := agentcommands.NormalizePayloadJSON(payload)
 	if err != nil {
 		return true, 2, "", "payload softwareupdate inválido: " + err.Error()

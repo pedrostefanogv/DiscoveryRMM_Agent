@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -222,6 +223,26 @@ func (a *App) runCoreStartup(ctx context.Context) {
 	// resposta ao comando) antes de religar o core.
 	a.resumeAgentDecommissionIfPending()
 
+	if a.RemoteSessionMgr != nil && runtime.GOOS == "linux" {
+		a.RemoteSessionMgr.SetProxyAuditReporter(func(ctx context.Context, sessionID, host string, port int, allowed bool, reason, mode string) error {
+			cfg := a.getDebugConfigInternal()
+			scheme := strings.TrimSpace(cfg.ApiScheme)
+			if scheme == "" {
+				scheme = "https"
+			}
+			server := strings.TrimSpace(cfg.ApiServer)
+			apiBase := ""
+			if server != "" {
+				if strings.Contains(server, "://") {
+					apiBase = strings.TrimRight(server, "/")
+				} else {
+					apiBase = scheme + "://" + strings.TrimRight(server, "/")
+				}
+			}
+			return reportRemoteProxyDestinationWithEndpoint(ctx, apiBase, cfg.AuthToken, cfg.AgentID, sessionID, host, port, allowed, reason, mode)
+		})
+	}
+
 	log.Println("[service] core ativo — staged startup iniciando")
 
 	a.startNetCostWatcher(ctx)
@@ -357,9 +378,9 @@ func (a *App) runStagedStartup(ctx context.Context) {
 			})
 		}
 
-		// Auto-update da Loja (F2): SÓ em ServiceMode — na UI companion quem
-		// executa é o serviço. Warm-up de 5 min + ciclos de 6h com jitter ≤ 30 min.
-		if a.AutoUpdateSvc != nil && a.RuntimeFlags.ServiceMode {
+		// Auto-update da Loja (F2): SÓ em ServiceMode e exclusivamente no Windows —
+		// Winget/Chocolatey não existem no Linux. Warm-up de 5 min + ciclos de 6h com jitter ≤ 30 min.
+		if runtime.GOOS == "windows" && a.AutoUpdateSvc != nil && a.RuntimeFlags.ServiceMode {
 			a.safeGo(func() {
 				a.AutoUpdateSvc.Run(ctx)
 			})
@@ -535,76 +556,79 @@ func (a *App) runStagedStartup(ctx context.Context) {
 	})
 
 	// ── Gerenciador de Patches do Windows (WUA) ─────────────────────────
-	// Scan completo periódico: atraso inicial com jitter (evita tempestade de
-	// scans de WUA na frota logo após o boot) e ciclo configurável (default 6h).
-	// É a REDE DE SEGURANÇA: o caminho rápido é a sonda de estado abaixo.
-	a.safeGo(func() {
-		initialDelay := windowsUpdateInitialDelay(ctx, a)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(initialDelay):
-		}
-		for {
-			a.runWindowsUpdateScan(ctx)
-			interval := a.windowsUpdateScanInterval()
-			// Jitter em TODOS os ciclos (não só no primeiro): frota provisionada
-			// pela mesma imagem fazia rajada de scans a cada 6h.
-			next := windowsUpdateScanIntervalWithJitter(strings.TrimSpace(a.getDebugConfigInternal().AgentID), interval)
-			log.Printf("[windows-update] proximo scan completo em %s (intervalo base %s)",
-				next.Round(time.Second), interval)
+	// Exclusivo de Windows: evita loops desnecessários em agentes Linux.
+	if runtime.GOOS == "windows" {
+		// Scan completo periódico: atraso inicial com jitter (evita tempestade de
+		// scans de WUA na frota logo após o boot) e ciclo configurável (default 6h).
+		// É a REDE DE SEGURANÇA: o caminho rápido é a sonda de estado abaixo.
+		a.safeGo(func() {
+			initialDelay := windowsUpdateInitialDelay(ctx, a)
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(next):
+			case <-time.After(initialDelay):
 			}
-		}
-	})
+			for {
+				a.runWindowsUpdateScan(ctx)
+				interval := a.windowsUpdateScanInterval()
+				// Jitter em TODOS os ciclos (não só no primeiro): frota provisionada
+				// pela mesma imagem fazia rajada de scans a cada 6h.
+				next := windowsUpdateScanIntervalWithJitter(strings.TrimSpace(a.getDebugConfigInternal().AgentID), interval)
+				log.Printf("[windows-update] proximo scan completo em %s (intervalo base %s)",
+					next.Round(time.Second), interval)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(next):
+				}
+			}
+		})
 
-	// Sonda BARATA de estado do Windows Update (~5 min, configurável). Lê
-	// registro/log/SCM em poucos ms e, quando a assinatura muda — download
-	// concluído, reboot pendente, KB instalada, serviço caiu — dispara scan
-	// completo + upload na hora. Sem isso o servidor ficava até 6h com dado
-	// velho ("Baixando - 0%", "Instalação pendente").
-	a.safeGo(func() {
-		initialDelay := 2 * time.Minute
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(initialDelay):
-		}
-		a.runWindowsUpdateStateProbe(ctx)
-		for {
-			interval := a.windowsUpdateStateInterval()
+		// Sonda BARATA de estado do Windows Update (~5 min, configurável). Lê
+		// registro/log/SCM em poucos ms e, quando a assinatura muda — download
+		// concluído, reboot pendente, KB instalada, serviço caiu — dispara scan
+		// completo + upload na hora. Sem isso o servidor ficava até 6h com dado
+		// velho ("Baixando - 0%", "Instalação pendente").
+		a.safeGo(func() {
+			initialDelay := 2 * time.Minute
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(interval):
+			case <-time.After(initialDelay):
 			}
 			a.runWindowsUpdateStateProbe(ctx)
-		}
-	})
+			for {
+				interval := a.windowsUpdateStateInterval()
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(interval):
+				}
+				a.runWindowsUpdateStateProbe(ctx)
+			}
+		})
 
-	// Sonda de apps de terceiros (~3h, jitter): compara o inventário com o
-	// último upload e dispara scan+upload quando um app passa a ter atualização.
-	// Sem isso o app só apareceria no scan completo de 6h.
-	a.safeGo(func() {
-		initialDelay := 25*time.Minute + windowsUpdateAgentJitter(strings.TrimSpace(a.getDebugConfigInternal().AgentID), 10*time.Minute)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(initialDelay):
-		}
-		for {
-			a.runThirdPartyInventoryProbe(ctx)
-			next := thirdPartyProbeInterval(strings.TrimSpace(a.getDebugConfigInternal().AgentID))
+		// Sonda de apps de terceiros (~3h, jitter): compara o inventário com o
+		// último upload e dispara scan+upload quando um app passa a ter atualização.
+		// Sem isso o app só apareceria no scan completo de 6h.
+		a.safeGo(func() {
+			initialDelay := 25*time.Minute + windowsUpdateAgentJitter(strings.TrimSpace(a.getDebugConfigInternal().AgentID), 10*time.Minute)
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(next):
+			case <-time.After(initialDelay):
 			}
-		}
-	})
+			for {
+				a.runThirdPartyInventoryProbe(ctx)
+				next := thirdPartyProbeInterval(strings.TrimSpace(a.getDebugConfigInternal().AgentID))
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(next):
+				}
+			}
+		})
+	}
 
 	// Sonda de reinício pendente: barata (somente registro), reportada só em
 	// mudança. Alimenta o badge "Reinício pendente" em /agents.

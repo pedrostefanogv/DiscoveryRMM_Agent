@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -70,6 +71,7 @@ func executeSensorProcess(parent context.Context, executable string, args []stri
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, executable, args...)
 	processutil.HideWindow(cmd)
+	configureSensorProcessGroup(cmd)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if len(extraEnv) > 0 {
@@ -102,6 +104,14 @@ func executeSensorProcess(parent context.Context, executable string, args []stri
 
 // ── Resolução do script (catálogo x inline) ──
 
+// defaultSensorScriptType retorna o tipo de script padrão do SO atual.
+func defaultSensorScriptType() AutomationScriptType {
+	if runtime.GOOS == "windows" {
+		return ScriptPowerShell
+	}
+	return ScriptShell
+}
+
 // sensorScriptSource resolve QUAL script executar e de onde ele veio.
 //
 //	scriptType   — tipo efetivo (PowerShell/Batch/Shell/Python/Custom)
@@ -132,7 +142,7 @@ func sensorScriptSource(cfg *SensorConfig) (scriptType AutomationScriptType, con
 	if useCatalog {
 		scriptType = cfg.Policy.Script.ScriptType
 		if scriptType == "" {
-			scriptType = ScriptPowerShell
+			scriptType = defaultSensorScriptType()
 		}
 		return scriptType, cfg.Policy.Script.Content, true, nil
 	}
@@ -156,14 +166,14 @@ func sensorInlineScript(cfg *SensorConfig) (AutomationScriptType, string, error)
 
 	if content == "" && shellRaw != "" && scriptType == "" {
 		content = shellRaw
-		scriptType = ScriptPowerShell
+		scriptType = defaultSensorScriptType()
 	}
 	if content == "" {
 		return "", "", fmt.Errorf("sensor de script sem conteudo (script do catalogo nao sincronizado e nenhum inlineContent nas opcoes)")
 	}
 	if scriptType == "" {
-		// Tipo ausente/desconhecido: PowerShell é o shell padrão do produto.
-		scriptType = ScriptPowerShell
+		// Tipo ausente/desconhecido: PowerShell no Windows, Shell no Linux.
+		scriptType = defaultSensorScriptType()
 	}
 	return scriptType, content, nil
 }
@@ -250,51 +260,7 @@ func sensorScriptEnvVars(cfg *SensorConfig) []string {
 	return out
 }
 
-// sensorScriptCommand monta executável + argumentos por tipo de script.
-//
-// Os "arguments" do OptionsJson são ANEXADOS ao comando: aqui o script chega ao
-// shell como TEXTO (-Command, /C ou -c), então não existe argv separado para o
-// conteúdo — anexar ao texto é a única forma de entregá-los:
-//   - PowerShell: -Command "<content> <arg1> <arg2>" (arg escapado; sem
-//     argumentos o texto é byte-a-byte o conteúdo, que é o caso comum);
-//   - cmd (/C): "<content> <arg1> <arg2>" com quoting defensivo;
-//   - Python: prefixo do interpretador RESOLVIDO + "-c <content>" + argv reais
-//     (não há shell no meio: os argumentos vão como elementos de argv mesmo).
-//
-// O último retorno (resolvedInterpreter) só é significativo para Python: false
-// significa que nenhum candidato passou na prova e o fallback "python" foi usado.
-func sensorScriptCommand(scriptType AutomationScriptType, content string, arguments []string) (string, []string, bool, error) {
-	switch scriptType {
-	case ScriptPowerShell:
-		command := content
-		if len(arguments) > 0 {
-			command = content + " " + strings.Join(escapePowerShellArguments(arguments), " ")
-		}
-		return "powershell", []string{"-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", command}, true, nil
-	case ScriptBatch, ScriptShell, ScriptCustom:
-		command := content
-		if len(arguments) > 0 {
-			command = content + " " + strings.Join(escapeCommandLineArguments(arguments), " ")
-		}
-		return "cmd", []string{"/C", command}, true, nil
-	case ScriptPython:
-		// Reusa a resolução do executor (py -3, python3, caminhos comuns, stub da
-		// Microsoft Store rejeitado). "python" fixo quebrava em máquina onde só
-		// existe o launcher.
-		interpreter, resolved := resolvePythonInterpreter()
-		args := pythonCommandArgs(interpreter, content)
-		args = append(args, arguments...)
-		return interpreter.name, args, resolved, nil
-	default:
-		// Tipo desconhecido (servidor mais novo): cai em PowerShell, o shell
-		// padrão dos scripts do produto.
-		command := content
-		if len(arguments) > 0 {
-			command = content + " " + strings.Join(escapePowerShellArguments(arguments), " ")
-		}
-		return "powershell", []string{"-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", command}, true, nil
-	}
-}
+// ── Comando específico por SO (ver sensors_script_windows.go / sensors_script_linux.go) ──
 
 // verifySensorScriptIntegrity confere o hash declarado pelo servidor (mesmo
 // algoritmo da automação: SHA256 do UTF-8 do conteúdo cru, hex lower).
@@ -331,9 +297,12 @@ func runSensorScript(ctx context.Context, cfg *SensorConfig) sensorCollection {
 	arguments := cfg.Options.Strings("arguments", "args")
 	envVars := sensorScriptEnvVars(cfg)
 
-	executable, args, resolvedInterpreter, err := sensorScriptCommand(scriptType, content, arguments)
+	executable, args, resolvedInterpreter, cleanup, err := sensorScriptCommandWithCleanup(scriptType, content, arguments)
 	if err != nil {
 		return sensorCollection{Err: err.Error()}
+	}
+	if cleanup != nil {
+		defer cleanup()
 	}
 
 	process := executeSensorProcess(ctx, executable, args, cfg.Timeout, envVars)

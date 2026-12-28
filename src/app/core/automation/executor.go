@@ -111,6 +111,15 @@ func executePackageAction(ctx context.Context, packages PackageManager, authoriz
 		installationType = InstallationWinget
 	}
 
+	if runtime.GOOS != "windows" && (installationType == InstallationWinget || installationType == InstallationChocolatey) {
+		return ExecutionResult{
+			Success:      false,
+			ExitCode:     126,
+			ExitCodeSet:  true,
+			ErrorMessage: fmt.Sprintf("ação de pacote %q (%s) não é suportada em %s (exclusivo de Windows)", installationType, operation, runtime.GOOS),
+		}
+	}
+
 	if authorize != nil {
 		if err := authorize(ctx, installationType, packageID, operation); err != nil {
 			return ExecutionResult{Success: false, ExitCode: 13, ExitCodeSet: true, ErrorMessage: err.Error()}
