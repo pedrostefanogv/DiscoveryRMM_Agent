@@ -242,6 +242,11 @@ func mergeHeartbeatMetrics(dst *agentconn.AgentHeartbeatMetrics, src *agentconn.
 	dst.NetworkRoaming = src.NetworkRoaming
 	dst.NetworkOverDataLimit = src.NetworkOverDataLimit
 	dst.NetworkCostSeverity = src.NetworkCostSeverity
+
+	dst.HasGraphicalSession = src.HasGraphicalSession
+	if src.DisplayServer != "" {
+		dst.DisplayServer = src.DisplayServer
+	}
 }
 
 func (a *App) getKnownP2PPeers() int {

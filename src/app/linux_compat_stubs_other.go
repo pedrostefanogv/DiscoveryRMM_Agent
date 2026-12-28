@@ -31,7 +31,6 @@ func configureRemoteConsentBrand(_ string)                  {}
 func configureRemoteConsentBrandColor(_ string)             {}
 func workerAPIBase(_ WorkerDebugConfig) string              { return "" }
 func wireRemoteConsentManager(_ *remotesession.Manager)     {}
-func reportAgentInitiatedCloseIfNeeded(_, _ string)         {}
 
 // WorkerDebugConfig é o stub não-Windows de WorkerDebugConfig.
 type WorkerDebugConfig struct {

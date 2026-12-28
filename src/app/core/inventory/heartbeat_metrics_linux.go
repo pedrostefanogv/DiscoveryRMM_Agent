@@ -346,4 +346,8 @@ func collectHeartbeatMetricsLinux(ctx context.Context, metrics *agentconn.AgentH
 	if _, _, swapPct, ok := CollectLinuxSwapUsage(); ok {
 		metrics.SwapUsedPercent = &swapPct
 	}
+	gs := DetectGraphicalSession(ctx)
+	hasGS := gs.Active && (gs.DisplayServer == "x11" || gs.DisplayServer == "wayland")
+	metrics.HasGraphicalSession = &hasGS
+	metrics.DisplayServer = gs.DisplayServer
 }

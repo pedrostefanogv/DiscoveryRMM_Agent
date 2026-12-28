@@ -224,7 +224,7 @@ func (a *App) runCoreStartup(ctx context.Context) {
 	a.resumeAgentDecommissionIfPending()
 
 	if a.RemoteSessionMgr != nil && runtime.GOOS == "linux" {
-		a.RemoteSessionMgr.SetProxyAuditReporter(func(ctx context.Context, sessionID, host string, port int, allowed bool, reason, mode string) error {
+		getEndpoint := func() (string, string, string) {
 			cfg := a.getDebugConfigInternal()
 			scheme := strings.TrimSpace(cfg.ApiScheme)
 			if scheme == "" {
@@ -239,8 +239,13 @@ func (a *App) runCoreStartup(ctx context.Context) {
 					apiBase = scheme + "://" + strings.TrimRight(server, "/")
 				}
 			}
-			return reportRemoteProxyDestinationWithEndpoint(ctx, apiBase, cfg.AuthToken, cfg.AgentID, sessionID, host, port, allowed, reason, mode)
+			return apiBase, cfg.AuthToken, cfg.AgentID
+		}
+		a.RemoteSessionMgr.SetProxyAuditReporter(func(ctx context.Context, sessionID, host string, port int, allowed bool, reason, mode string) error {
+			apiBase, token, agentID := getEndpoint()
+			return reportRemoteProxyDestinationWithEndpoint(ctx, apiBase, token, agentID, sessionID, host, port, allowed, reason, mode)
 		})
+		wireLinuxRemoteConsentManager(a.RemoteSessionMgr, getEndpoint)
 	}
 
 	log.Println("[service] core ativo — staged startup iniciando")

@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows || linux
 
 package remotesession
 
@@ -13,9 +13,16 @@ import (
 // ── Gate de consentimento ───────────────────────────────────────────────────
 
 func (m *Manager) cancelPendingConsent() bool {
+	return m.cancelPendingConsentFor("")
+}
+
+func (m *Manager) cancelPendingConsentFor(sessionID string) bool {
 	m.consentMu.Lock()
 	defer m.consentMu.Unlock()
 	if m.consentCancel == nil {
+		return false
+	}
+	if sessionID != "" && m.consentSessionID != sessionID {
 		return false
 	}
 	m.consentCancel()
@@ -67,24 +74,26 @@ func (m *Manager) runConsentGate(ctx context.Context, sessionID string, payload 
 		m.consentMu.Unlock()
 	}()
 
+	m.mu.RLock()
+	interactiveUser := m.interactiveUser
+	consentPrompt := m.consentPrompt
+	consentReporter := m.consentReporter
+	m.mu.RUnlock()
+
 	decision := ConsentDecision{}
-	if m.interactiveUser != nil && strings.TrimSpace(m.interactiveUser()) == "" {
+	if interactiveUser != nil && strings.TrimSpace(interactiveUser()) == "" {
 		decision = cfg.TimeoutDecision("no-interactive-user")
-		decision.Outcome = "no-user-denied"
-		if decision.Accepted {
-			decision.Outcome = "no-user-granted"
-		}
-	} else if m.consentPrompt == nil {
+	} else if consentPrompt == nil {
 		decision = ConsentDecision{
 			Accepted:      false,
 			Auto:          true,
-			Outcome:       "prompt-unavailable",
+			Outcome:       "denied",
 			Reason:        "prompt unavailable",
 			PromptBackend: "none",
 			DecidedAt:     time.Now().UTC(),
 		}
 	} else {
-		decision = m.consentPrompt(promptCtx, cfg.PromptRequest(sessionID))
+		decision = consentPrompt(promptCtx, cfg.PromptRequest(sessionID))
 		// Deadline vencido = aplica a ação de timeout configurada. Cancelamento
 		// explícito (stop do servidor/worker) vira recusa auditável.
 		switch {
@@ -116,13 +125,13 @@ func (m *Manager) runConsentGate(ctx context.Context, sessionID string, payload 
 		decision.Reason = decision.Outcome
 	}
 
-	if m.consentReporter == nil {
+	if consentReporter == nil {
 		log.Printf("[remote-consent] reporter não configurado sessionId=%s\n", sessionID)
 		return false, "consentimento indisponível: reporter não configurado"
 	}
 
 	reportCtx, reportCancel := context.WithTimeout(context.Background(), 20*time.Second)
-	err := m.consentReporter(reportCtx, sessionID, decision)
+	err := consentReporter(reportCtx, sessionID, decision)
 	reportCancel()
 	if err != nil {
 		log.Printf("[remote-consent] falha ao reportar decisão sessionId=%s: %v\n", sessionID, err)

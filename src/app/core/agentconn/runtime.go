@@ -160,6 +160,9 @@ type AgentHeartbeat struct {
 	Load5m          *float64 `json:"load5m,omitempty"`
 	Load15m         *float64 `json:"load15m,omitempty"`
 	SwapUsedPercent *float64 `json:"swapUsedPercent,omitempty"`
+	// ── Sessão Gráfica Linux (Desktop vs Headless) ──
+	HasGraphicalSession *bool  `json:"hasGraphicalSession,omitempty"`
+	DisplayServer       string `json:"displayServer,omitempty"`
 }
 
 // AgentHeartbeatMetrics is a lightweight struct for collecting
@@ -221,6 +224,10 @@ type AgentHeartbeatMetrics struct {
 	Load5m          *float64
 	Load15m         *float64
 	SwapUsedPercent *float64
+
+	// ── Sessão Gráfica Linux (Desktop vs Headless) ──
+	HasGraphicalSession *bool
+	DisplayServer       string
 }
 
 type natsResultEnvelope struct {
@@ -756,6 +763,8 @@ func (r *Runtime) collectHeartbeat(cfg Config, ipAddr string) AgentHeartbeat {
 		hb.Load5m = m.Load5m
 		hb.Load15m = m.Load15m
 		hb.SwapUsedPercent = m.SwapUsedPercent
+		hb.HasGraphicalSession = m.HasGraphicalSession
+		hb.DisplayServer = m.DisplayServer
 	}
 	return hb
 }

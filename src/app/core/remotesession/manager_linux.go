@@ -42,6 +42,8 @@ type Session struct {
 
 	cancel     context.CancelFunc
 	stopFn     func()
+	banner     SessionBanner
+	screenSess *LinuxScreenSession
 	live       *sessionlive.Peer
 	runner     *sessionlive.Runner
 	controlSub *nats.Subscription
@@ -80,10 +82,20 @@ type Manager struct {
 	siteID   string
 	agentID  string
 
-	sessions           map[string]*Session
-	onStarted          func(sessionID, kind string)
-	onEnded            func(sessionID, reason string)
-	proxyAuditReporter func(ctx context.Context, sessionID, host string, port int, allowed bool, reason, mode string) error
+	sessions              map[string]*Session
+	onStarted             func(sessionID, kind string)
+	onEnded               func(sessionID, reason string)
+	proxyAuditReporter    func(ctx context.Context, sessionID, host string, port int, allowed bool, reason, mode string) error
+	consentPrompt         func(context.Context, ConsentRequest) ConsentDecision
+	consentReporter       func(context.Context, string, ConsentDecision) error
+	interactiveUser       func() string
+	newBanner             func(BannerOptions) (SessionBanner, error)
+	sessionStatus         RemoteSessionStatusFetcher
+	screenCapturerFactory LinuxScreenCapturerFactory
+
+	consentMu        sync.Mutex
+	consentCancel    context.CancelFunc
+	consentSessionID string
 }
 
 // SetProxyAuditReporter injeta o reporte de destino do proxy ao servidor
@@ -92,6 +104,47 @@ func (m *Manager) SetProxyAuditReporter(fn func(ctx context.Context, sessionID, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.proxyAuditReporter = fn
+}
+
+func (m *Manager) SetConsentPrompt(fn func(context.Context, ConsentRequest) ConsentDecision) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.consentPrompt = fn
+}
+
+func (m *Manager) SetConsentReporter(fn func(context.Context, string, ConsentDecision) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.consentReporter = fn
+}
+
+func (m *Manager) SetInteractiveUser(fn func() string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.interactiveUser = fn
+}
+
+func (m *Manager) SetBannerFactory(fn func(BannerOptions) (SessionBanner, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.newBanner = fn
+}
+
+func (m *Manager) SetSessionStatusFetcher(fn RemoteSessionStatusFetcher) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sessionStatus = fn
+}
+
+func (m *Manager) SetScreenCapturerFactory(fn LinuxScreenCapturerFactory) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.screenCapturerFactory = fn
+}
+
+// StopByUser encerra a sessão a pedido do usuário local (banner).
+func (m *Manager) StopByUser(sessionID, reason string) {
+	m.stopSession(sessionID, reason)
 }
 
 func NewManager(nc *nats.Conn) *Manager {
@@ -122,6 +175,7 @@ func (m *Manager) ServiceName() string { return "remotesession.Manager(linux)" }
 func (m *Manager) Startup(_ context.Context) error { return nil }
 
 func (m *Manager) Shutdown() error {
+	m.cancelPendingConsent()
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.sessions))
 	for id := range m.sessions {
@@ -163,9 +217,58 @@ func (m *Manager) HandleCommand(ctx context.Context, payload map[string]any) (bo
 		return true, ""
 	case "start", "":
 		return m.startSession(ctx, sessionID, kind, payload)
+	case "quality":
+		return m.handleQuality(sessionID, payload)
+	case "bandwidth":
+		return m.handleBandwidth(sessionID, payload)
 	default:
 		return false, fmt.Sprintf("ação remota desconhecida: %s", action)
 	}
+}
+
+func (m *Manager) handleQuality(sessionID string, payload map[string]any) (bool, string) {
+	m.mu.RLock()
+	sess, ok := m.sessions[sessionID]
+	m.mu.RUnlock()
+	if !ok || sess.screenSess == nil {
+		return false, "sessão de tela não encontrada"
+	}
+	qm := sess.screenSess.QualityManager()
+	if qm == nil {
+		return false, "quality manager indisponível"
+	}
+	if profile := strings.TrimSpace(toString(payload["quality"])); profile != "" {
+		qm.SetProfile(profile)
+	}
+	if imageQ := toInt(payload["imageQuality"], 0); imageQ > 0 {
+		qm.SetImageQuality(imageQ)
+	}
+	if maxFps, ok := payload["maxFps"]; ok {
+		qm.SetMaxFps(toInt(maxFps, 0))
+	}
+	return true, ""
+}
+
+func (m *Manager) handleBandwidth(sessionID string, payload map[string]any) (bool, string) {
+	m.mu.RLock()
+	sess, ok := m.sessions[sessionID]
+	m.mu.RUnlock()
+	if !ok || sess.screenSess == nil {
+		return false, "sessão de tela não encontrada"
+	}
+	bg := sess.screenSess.BandwidthGate()
+	if bg == nil {
+		return false, "bandwidth gate indisponível"
+	}
+	kbps := toInt(payload["maxKbps"], -1)
+	if mode := strings.TrimSpace(toString(payload["mode"])); mode != "" {
+		bg.SetMode(BandwidthMode(strings.ToLower(mode)), float64(kbps))
+		return true, ""
+	}
+	if kbps >= 0 {
+		bg.SetCeiling(float64(kbps))
+	}
+	return true, ""
 }
 
 type linuxLivenessConfig struct {
@@ -269,6 +372,10 @@ func (m *Manager) handleControlFrame(stream *NatsStreamHandler, sess *Session, r
 			}
 		}
 		m.sendControl(stream, sess, "pong", replyPayload)
+	case "keyframe":
+		if sess.screenSess != nil {
+			sess.screenSess.RequestKeyFrame()
+		}
 	case ControlTypeWebRtcReady:
 		if env.From == sessioncontrol.RoleViewer && sess.rtc != nil {
 			log.Printf("[webrtc-linux] viewer pronto: reenviando transport_info session=%s", sess.ID)
@@ -277,10 +384,12 @@ func (m *Manager) handleControlFrame(stream *NatsStreamHandler, sess *Session, r
 	}
 }
 
-func (m *Manager) startSession(_ context.Context, sessionID, kind string, payload map[string]any) (bool, string) {
+func (m *Manager) startSession(ctx context.Context, sessionID, kind string, payload map[string]any) (bool, string) {
 	m.mu.RLock()
 	nc, tenantID, siteID, agentID := m.nc, m.tenantID, m.siteID, m.agentID
 	onStarted, onEnded := m.onStarted, m.onEnded
+	bannerFactory := m.newBanner
+	screenFactory := m.screenCapturerFactory
 	m.mu.RUnlock()
 
 	if nc == nil || tenantID == "" || siteID == "" || agentID == "" {
@@ -290,8 +399,16 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 	rights := ParseRemoteSessionRights(payload["rights"])
 
 	switch kind {
-	case "screen", "all", "rdp", "registry":
-		return false, fmt.Sprintf("sessão %q não suportada em host Linux headless (Fase 1)", kind)
+	case "rdp", "registry":
+		return false, fmt.Sprintf("sessão %q não suportada em host Linux", kind)
+	case KindScreen, KindAll:
+		if screenFactory == nil {
+			return false, "captura de tela Linux não disponível neste host"
+		}
+		// Consentimento obrigatório (fail-closed) para screen/all antes de abrir sessão.
+		if ok, reason := m.runConsentGate(ctx, sessionID, payload); !ok {
+			return false, reason
+		}
 	case KindProxy:
 		if rights.Has(RightsNoProxy) {
 			log.Printf("[remote-session-linux] startSession: proxy bloqueado por rights (NoProxy) sessionId=%s", sessionID)
@@ -370,6 +487,39 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 	var runFn func() error
 	var rtc *linuxWebRtcHandle
 	switch kind {
+	case KindScreen, KindAll:
+		deps, derr := screenFactory(sctx, sessionID, payload)
+		if derr != nil {
+			sess.unsubControl()
+			cancel()
+			_ = stream.PublishEvent(sessionID, "error", map[string]string{
+				"scope": "screen",
+				"error": derr.Error(),
+			})
+			_ = stream.PublishEvent(sessionID, "closed", map[string]string{"reason": "screen-init-failed"})
+			return false, "iniciar captura de tela Linux: " + derr.Error()
+		}
+		ss := NewLinuxScreenSession(sessionID, stream, deps)
+		sess.screenSess = ss
+		rtc = attachLinuxWebRtcWithControl(stream, sessionID, kind, payload, ss.HandleWebRtcInput, nil, nil, nil)
+		sess.rtc = rtc
+		if rtc != nil {
+			ss.SetWebRtcSendFrame(rtc.SendMediaFrame)
+		}
+		if bannerCfg := ParseBannerConfig(payload); bannerCfg != nil && bannerCfg.Enabled && bannerFactory != nil {
+			if b, berr := bannerFactory(BannerOptions{
+				SessionID:       sessionID,
+				Operator:        bannerCfg.Operator,
+				Text:            bannerCfg.Text,
+				BrandName:       bannerCfg.BrandName,
+				AccentColor:     bannerCfg.AccentColor,
+				AllowDisconnect: bannerCfg.AllowDisconnect,
+			}); berr == nil {
+				sess.banner = b
+			}
+		}
+		sess.stopFn = ss.Stop
+		runFn = func() error { return ss.Start(sctx) }
 	case "terminal":
 		shellKind := toString(payload["shell"])
 		st := NewSessionTerminalLinux(sessionID, stream, shellKind)
@@ -594,6 +744,9 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 			if sess.runner != nil {
 				sess.runner.Stop()
 			}
+			if sess.banner != nil {
+				sess.banner.Close()
+			}
 			if rtc != nil {
 				rtc.close()
 			}
@@ -655,6 +808,10 @@ func (m *Manager) tickLiveness(stream *NatsStreamHandler, sess *Session) {
 }
 
 func (m *Manager) stopSession(sessionID, reason string) {
+	if m.cancelPendingConsentFor(sessionID) {
+		log.Printf("[remote-session-linux] consentimento pendente cancelado por stop (%s) sessionId=%s", reason, sessionID)
+	}
+
 	m.mu.Lock()
 	sess, ok := m.sessions[sessionID]
 	if ok {
@@ -669,6 +826,9 @@ func (m *Manager) stopSession(sessionID, reason string) {
 	}
 	if sess.runner != nil {
 		sess.runner.Stop()
+	}
+	if sess.banner != nil {
+		sess.banner.Close()
 	}
 	if nc != nil && tenantID != "" && siteID != "" && agentID != "" {
 		stream := NewNatsStreamHandler(nc, tenantID, siteID, agentID)

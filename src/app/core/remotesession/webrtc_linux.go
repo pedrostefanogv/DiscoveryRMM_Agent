@@ -65,6 +65,22 @@ func (h *linuxWebRtcHandle) setState(state, reason string) {
 	h.publishTransportInfo()
 }
 
+func (h *linuxWebRtcHandle) SendMediaFrame(data []byte) bool {
+	if h == nil || h.stack == nil || len(data) == 0 {
+		return false
+	}
+	h.mu.RLock()
+	connected := h.state == "webrtc"
+	h.mu.RUnlock()
+	if !connected {
+		return false
+	}
+	// WebRTC conectado: envia pelo DataChannel; em caso de congestão/backpressure
+	// descarta o frame em vez de transbordar fora de ordem para NATS.
+	_ = h.stack.Send(WebRtcChannelMedia, data)
+	return true
+}
+
 func (h *linuxWebRtcHandle) close() {
 	if h == nil {
 		return
@@ -82,6 +98,19 @@ func attachLinuxWebRtc(
 	sessionID string,
 	kind string,
 	payload map[string]any,
+	onFiles func([]byte),
+	onTerminal func([]byte),
+	onProcesses func([]byte),
+) *linuxWebRtcHandle {
+	return attachLinuxWebRtcWithControl(stream, sessionID, kind, payload, nil, onFiles, onTerminal, onProcesses)
+}
+
+func attachLinuxWebRtcWithControl(
+	stream *NatsStreamHandler,
+	sessionID string,
+	kind string,
+	payload map[string]any,
+	onControl func([]byte),
 	onFiles func([]byte),
 	onTerminal func([]byte),
 	onProcesses func([]byte),
@@ -107,9 +136,9 @@ func attachLinuxWebRtc(
 	stack := NewWebRtcMediaStack(
 		sessionID,
 		policy,
-		nil, // no video/media track in headless Linux
-		nil, // control stays on NATS
-		nil, // tunnel not wired yet
+		nil,       // frames enviados via DataChannel "media" (SendMediaFrame)
+		onControl, // DataChannel "control" -> input handler (screen/all)
+		nil,       // tunnel not wired yet
 		onFiles,
 		func(state string) {
 			log.Printf("[webrtc-linux] sessionId=%s kind=%s state=%s", sessionID, kind, state)

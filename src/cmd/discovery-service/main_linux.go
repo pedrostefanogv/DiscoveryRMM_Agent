@@ -16,6 +16,7 @@ import (
 	"discovery/app/core/buildinfo"
 	"discovery/app/core/memlimit"
 	"discovery/app/core/platform"
+	"discovery/app/core/screen"
 )
 
 func hasArg(arg string) bool {
@@ -28,6 +29,10 @@ func hasArg(arg string) bool {
 }
 
 func main() {
+	if hasArg("--wayland-portal-worker") {
+		os.Exit(screen.RunWaylandPortalWorker())
+	}
+
 	log.SetFlags(log.LstdFlags | log.LUTC)
 
 	if hasArg("--version") || hasArg("-version") || hasArg("-v") {

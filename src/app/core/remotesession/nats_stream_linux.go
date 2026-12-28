@@ -3,6 +3,7 @@
 package remotesession
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -45,6 +46,7 @@ type NatsStreamHandler struct {
 	agentID         string
 	maxPayloadBytes int
 	transportSeq    atomic.Uint64
+	fragSeq         atomic.Uint32
 }
 
 func NewNatsStreamHandler(nc *nats.Conn, tenantID, siteID, agentID string) *NatsStreamHandler {
@@ -158,6 +160,186 @@ func (h *NatsStreamHandler) SubscribeToControl(sessionID string, handler func([]
 	}
 	sub, err := h.nc.Subscribe(subj, func(msg *nats.Msg) {
 		handler(msg.Data)
+	})
+	if err == nil {
+		_ = h.nc.Flush()
+	}
+	return sub, err
+}
+
+// ── Screen / Input / Cursor / Clipboard ──
+
+// PublishFrame envia um frame de tela para o viewer (.frame).
+// Se exceder EffectiveMaxPayloadBytes(), fragmenta em .frame.frag com header DFR2 (20 bytes):
+//   [4B magic "DFR2"][4B frameSeq BE][4B totalLen BE][4B offset BE][2B fragIdx BE][2B fragCnt BE][payload]
+func (h *NatsStreamHandler) PublishFrame(sessionID string, frameData []byte) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats indisponível")
+	}
+	maxPayload := h.EffectiveMaxPayloadBytes()
+	if len(frameData) <= maxPayload {
+		subj := h.subject(sessionID, "frame")
+		if subj == "" {
+			return fmt.Errorf("sessionId inválido")
+		}
+		return h.nc.Publish(subj, frameData)
+	}
+
+	const fragHeaderLen = 20
+	maxFrag := maxPayload - 32 - fragHeaderLen
+	if maxFrag <= 64 {
+		maxFrag = 64
+	}
+
+	total := len(frameData)
+	count := (total + maxFrag - 1) / maxFrag
+	if count > 65535 {
+		count = 65535
+	}
+
+	seq := h.fragSeq.Add(1)
+	base := h.subject(sessionID, "frame.frag")
+	if base == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	for i := 0; i < count; i++ {
+		start := i * maxFrag
+		end := start + maxFrag
+		if end > total {
+			end = total
+		}
+		part := frameData[start:end]
+
+		buf := make([]byte, fragHeaderLen+len(part))
+		copy(buf[0:4], "DFR2")
+		binary.BigEndian.PutUint32(buf[4:8], seq)
+		binary.BigEndian.PutUint32(buf[8:12], uint32(total))
+		binary.BigEndian.PutUint32(buf[12:16], uint32(start))
+		binary.BigEndian.PutUint16(buf[16:18], uint16(i))
+		binary.BigEndian.PutUint16(buf[18:20], uint16(count))
+		copy(buf[fragHeaderLen:], part)
+
+		if err := h.nc.Publish(base, buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SubscribeToInput subscreve a eventos de input (mouse/teclado) do viewer (.input).
+func (h *NatsStreamHandler) SubscribeToInput(sessionID string, handler func([]byte)) (*nats.Subscription, error) {
+	if h == nil || h.nc == nil {
+		return nil, fmt.Errorf("nats indisponível")
+	}
+	subj := h.subject(sessionID, "input")
+	if subj == "" {
+		return nil, fmt.Errorf("sessionId inválido")
+	}
+	sub, err := h.nc.Subscribe(subj, func(msg *nats.Msg) {
+		handler(msg.Data)
+	})
+	if err == nil {
+		_ = h.nc.Flush()
+	}
+	return sub, err
+}
+
+// PublishMonitors envia a lista de monitores do agent para o viewer (.monitors).
+// Formato JSON: [{index, x, y, width, height, name, isPrimary}].
+func (h *NatsStreamHandler) PublishMonitors(sessionID string, monitors any) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats indisponível")
+	}
+	subj := h.subject(sessionID, "monitors")
+	if subj == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	payload, err := json.Marshal(monitors)
+	if err != nil {
+		return err
+	}
+	return h.nc.Publish(subj, payload)
+}
+
+// PublishCursor envia a posição/estado do cursor separadamente do frame (.cursor).
+// Formato: 6 bytes (flags | x int16 | y int16 | reserved).
+func (h *NatsStreamHandler) PublishCursor(sessionID string, cursorData []byte) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats indisponível")
+	}
+	subj := h.subject(sessionID, "cursor")
+	if subj == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	return h.nc.Publish(subj, cursorData)
+}
+
+// CursorImagePayload representa o bitmap PNG do cursor para publicação em .cursor.img.
+type CursorImagePayload struct {
+	PNG    []byte
+	Width  int
+	Height int
+	HotX   int
+	HotY   int
+}
+
+// PublishCursorImage envia o bitmap do cursor (PNG) quando a forma muda (.cursor.img).
+// Formato binário: [4B width BE][4B height BE][4B hotX BE][4B hotY BE][PNG bytes].
+func (h *NatsStreamHandler) PublishCursorImage(sessionID string, img *CursorImagePayload) error {
+	if img == nil || len(img.PNG) == 0 {
+		return nil
+	}
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats indisponível")
+	}
+	subj := h.subject(sessionID, "cursor.img")
+	if subj == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	buf := make([]byte, 16+len(img.PNG))
+	binary.BigEndian.PutUint32(buf[0:4], uint32(img.Width))
+	binary.BigEndian.PutUint32(buf[4:8], uint32(img.Height))
+	binary.BigEndian.PutUint32(buf[8:12], uint32(img.HotX))
+	binary.BigEndian.PutUint32(buf[12:16], uint32(img.HotY))
+	copy(buf[16:], img.PNG)
+	return h.nc.Publish(subj, buf)
+}
+
+// PublishClipboard envia o conteúdo do clipboard da máquina remota para o viewer (.clipboard).
+func (h *NatsStreamHandler) PublishClipboard(sessionID, text string) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats indisponível")
+	}
+	subj := h.subject(sessionID, "clipboard")
+	if subj == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	payload, err := json.Marshal(map[string]any{"text": text})
+	if err != nil {
+		return err
+	}
+	return h.nc.Publish(subj, payload)
+}
+
+// SubscribeToClipboardReq subscreve a pedidos de set/clipboard do viewer (.clipboard.req).
+func (h *NatsStreamHandler) SubscribeToClipboardReq(sessionID string, handler func(text string, paste bool)) (*nats.Subscription, error) {
+	if h == nil || h.nc == nil {
+		return nil, fmt.Errorf("nats indisponível")
+	}
+	subj := h.subject(sessionID, "clipboard.req")
+	if subj == "" {
+		return nil, fmt.Errorf("sessionId inválido")
+	}
+	sub, err := h.nc.Subscribe(subj, func(msg *nats.Msg) {
+		var req struct {
+			Text  string `json:"text"`
+			Paste bool   `json:"paste"`
+		}
+		if err := json.Unmarshal(msg.Data, &req); err != nil {
+			log.Printf("[remote-session-nats] clipboard.req inválido: %v", err)
+			return
+		}
+		handler(req.Text, req.Paste)
 	})
 	if err == nil {
 		_ = h.nc.Flush()
