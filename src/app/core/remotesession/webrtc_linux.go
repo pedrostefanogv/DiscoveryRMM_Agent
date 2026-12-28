@@ -3,15 +3,66 @@
 package remotesession
 
 import (
-	"encoding/json"
 	"log"
+	"sync"
+	"sync/atomic"
 
 	"github.com/nats-io/nats.go"
 )
 
 type linuxWebRtcHandle struct {
-	stack *WebRtcMediaStack
-	sub   *nats.Subscription
+	mu        sync.RWMutex
+	sessionID string
+	kind      string
+	policy    WebRtcPolicy
+	stream    *NatsStreamHandler
+	stack     *WebRtcMediaStack
+	sub       *nats.Subscription
+	state     string
+	reason    string
+	gen       atomic.Int64
+}
+
+func (h *linuxWebRtcHandle) transportInfo() TransportInfo {
+	if h == nil {
+		return TransportInfo{
+			State:     "nats",
+			Requested: "nats",
+			Active:    "nats",
+		}
+	}
+	h.mu.RLock()
+	state := h.state
+	reason := h.reason
+	h.mu.RUnlock()
+	active := "nats"
+	if state == "webrtc" {
+		active = "webrtc"
+	}
+	return TransportInfo{
+		State:     state,
+		Requested: "webrtc",
+		Active:    active,
+		Reason:    reason,
+	}
+}
+
+func (h *linuxWebRtcHandle) publishTransportInfo() {
+	if h == nil || h.stream == nil {
+		return
+	}
+	_ = h.stream.PublishTransportInfo(h.sessionID, h.transportInfo())
+}
+
+func (h *linuxWebRtcHandle) setState(state, reason string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.state = state
+	h.reason = reason
+	h.mu.Unlock()
+	h.publishTransportInfo()
 }
 
 func (h *linuxWebRtcHandle) close() {
@@ -36,12 +87,24 @@ func attachLinuxWebRtc(
 	onProcesses func([]byte),
 ) *linuxWebRtcHandle {
 	policy := ParseWebRtcPolicy(payload["webrtc"])
-	if !policy.Enabled || !policy.AllowsKind(kind) {
+	if !policy.Enabled {
+		log.Printf("[webrtc-linux] sessionId=%s kind=%s desabilitado pela política (raw=%v)", sessionID, kind, payload["webrtc"] != nil)
+		return nil
+	}
+	if !policy.AllowsKind(kind) {
+		log.Printf("[webrtc-linux] sessionId=%s kind=%s não autorizado em policy.Kinds=%v", sessionID, kind, policy.Kinds)
 		return nil
 	}
 
-	var stack *WebRtcMediaStack
-	stack = NewWebRtcMediaStack(
+	handle := &linuxWebRtcHandle{
+		sessionID: sessionID,
+		kind:      kind,
+		policy:    policy,
+		stream:    stream,
+		state:     "nats",
+	}
+
+	stack := NewWebRtcMediaStack(
 		sessionID,
 		policy,
 		nil, // no video/media track in headless Linux
@@ -50,6 +113,16 @@ func attachLinuxWebRtc(
 		onFiles,
 		func(state string) {
 			log.Printf("[webrtc-linux] sessionId=%s kind=%s state=%s", sessionID, kind, state)
+			switch state {
+			case "connected":
+				handle.setState("webrtc", "")
+			case "failed", "closed":
+				handle.setState("webrtc-fallback", "webrtc-"+state)
+			case "disconnected":
+				handle.setState("nats", "webrtc-disconnected")
+			default:
+				handle.setState("nats", "")
+			}
 		},
 	)
 	if onTerminal != nil {
@@ -58,50 +131,64 @@ func attachLinuxWebRtc(
 	if onProcesses != nil {
 		stack.SetProcessesHandler(onProcesses)
 	}
+	handle.stack = stack
 
-	publishSignal := func(msg map[string]any) {
-		if raw, err := json.Marshal(msg); err == nil {
-			_ = stream.PublishWebRtcOut(sessionID, raw)
+	publishSignal := func(frame SignalFrame) {
+		raw, err := EncodeSignalFrame(frame)
+		if err != nil {
+			log.Printf("[webrtc-linux] sessionId=%s encode signal erro: %v", sessionID, err)
+			return
+		}
+		if err := stream.PublishWebRtcOut(sessionID, raw); err != nil {
+			log.Printf("[webrtc-linux] sessionId=%s publish webrtc.out erro: %v", sessionID, err)
 		}
 	}
 
 	stack.SetOnLocalCandidate(func(candidate string) {
-		publishSignal(map[string]any{
-			"kind":      SignalKindCandidate,
-			"candidate": candidate,
+		publishSignal(SignalFrame{
+			Kind:       SignalKindCandidate,
+			Candidate:  candidate,
+			Generation: int(handle.gen.Load()),
 		})
 	})
 
 	sub, err := stream.SubscribeToWebRtcIn(sessionID, func(raw []byte) {
-		var env struct {
-			Kind      string `json:"kind"`
-			SDP       string `json:"sdp"`
-			Candidate string `json:"candidate"`
-		}
-		if err := json.Unmarshal(raw, &env); err != nil {
+		frame, derr := DecodeSignalFrame(raw)
+		if derr != nil {
+			log.Printf("[webrtc-linux] sessionId=%s decode signal erro: %v", sessionID, derr)
 			return
 		}
-		switch env.Kind {
+		switch frame.Kind {
 		case SignalKindOffer:
-			answer, nerr := stack.Negociate(env.SDP)
+			if frame.Generation > 0 {
+				handle.gen.Store(int64(frame.Generation))
+			}
+			handle.setState("nats", "")
+			answer, nerr := stack.Negociate(frame.SDP)
 			if nerr != nil {
 				log.Printf("[webrtc-linux] sessionId=%s negociacao falhou: %v", sessionID, nerr)
-				publishSignal(map[string]any{
-					"kind":   SignalKindError,
-					"reason": nerr.Error(),
+				handle.setState("webrtc-fallback", nerr.Error())
+				publishSignal(SignalFrame{
+					Kind:       SignalKindError,
+					Reason:     nerr.Error(),
+					Generation: int(handle.gen.Load()),
 				})
 				return
 			}
-			publishSignal(map[string]any{
-				"kind": SignalKindAnswer,
-				"sdp":  answer,
+			publishSignal(SignalFrame{
+				Kind:       SignalKindAnswer,
+				SDP:        answer,
+				Generation: int(handle.gen.Load()),
 			})
 		case SignalKindCandidate:
-			if env.Candidate != "" {
-				if cerr := stack.AddCandidate(env.Candidate); cerr != nil {
+			if frame.Candidate != "" {
+				if cerr := stack.AddCandidate(frame.Candidate); cerr != nil {
 					log.Printf("[webrtc-linux] sessionId=%s add candidate falhou: %v", sessionID, cerr)
 				}
 			}
+		case SignalKindError:
+			log.Printf("[webrtc-linux] sessionId=%s erro do viewer: %s", sessionID, frame.Reason)
+			handle.setState("webrtc-fallback", frame.Reason)
 		}
 	})
 	if err != nil {
@@ -109,7 +196,9 @@ func attachLinuxWebRtc(
 		stack.Close()
 		return nil
 	}
+	handle.sub = sub
 
-	log.Printf("[webrtc-linux] DataChannel WebRTC habilitado para sessionId=%s kind=%s", sessionID, kind)
-	return &linuxWebRtcHandle{stack: stack, sub: sub}
+	log.Printf("[webrtc-linux] DataChannel WebRTC habilitado para sessionId=%s kind=%s iceServers=%d", sessionID, kind, len(policy.IceServers))
+	handle.publishTransportInfo()
+	return handle
 }

@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
+
+	"discovery/app/core/sessioncontrol"
 )
 
 func stripHyphens(id string) string {
@@ -33,10 +36,11 @@ func validSessionIDCharset(id string) bool {
 
 // NatsStreamHandler gerencia subjects NATS bidirecionais de sessões remotas no Linux.
 type NatsStreamHandler struct {
-	nc       *nats.Conn
-	tenantID string
-	siteID   string
-	agentID  string
+	nc           *nats.Conn
+	tenantID     string
+	siteID       string
+	agentID      string
+	transportSeq atomic.Uint64
 }
 
 func NewNatsStreamHandler(nc *nats.Conn, tenantID, siteID, agentID string) *NatsStreamHandler {
@@ -320,4 +324,52 @@ func (h *NatsStreamHandler) PublishWebRtcOut(sessionID string, data []byte) erro
 		return fmt.Errorf("sessionId inválido")
 	}
 	return h.nc.Publish(subj, data)
+}
+
+const (
+	ControlTypeWebRtcReady   = "webrtcReady"
+	ControlTypeTransportInfo = "transport_info"
+)
+
+// TransportInfo espelha o contrato JSON de manager.go (Windows) para o selo
+// NATS/WebRTC do console web.
+type TransportInfo struct {
+	State     string `json:"state"`
+	Requested string `json:"requested"`
+	Active    string `json:"active"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func (h *NatsStreamHandler) PublishTransportInfo(sessionID string, info TransportInfo) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats indisponível")
+	}
+	subj := h.subject(sessionID, "control")
+	if subj == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	seq := h.transportSeq.Add(1)
+	env := sessioncontrol.NewEnvelope(
+		sessioncontrol.RoleAgent,
+		ControlTypeTransportInfo,
+		sessionID,
+		seq,
+		map[string]any{"transport": info},
+	)
+	payload, err := sessioncontrol.Encode(env, sessioncontrol.RemoteSessionTypes)
+	if err != nil {
+		info.Reason = ""
+		env = sessioncontrol.NewEnvelope(
+			sessioncontrol.RoleAgent,
+			ControlTypeTransportInfo,
+			sessionID,
+			seq,
+			map[string]any{"transport": info},
+		)
+		payload, err = sessioncontrol.Encode(env, sessioncontrol.RemoteSessionTypes)
+		if err != nil {
+			return err
+		}
+	}
+	return h.nc.Publish(subj, payload)
 }

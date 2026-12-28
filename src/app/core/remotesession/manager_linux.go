@@ -38,6 +38,7 @@ type Session struct {
 
 	endOnce   sync.Once
 	closeOnce sync.Once
+	rtc       *linuxWebRtcHandle
 }
 
 func (s *Session) notifyEnded(cb func(sessionID, reason string), reason string) {
@@ -248,6 +249,11 @@ func (m *Manager) handleControlFrame(stream *NatsStreamHandler, sess *Session, r
 			}
 		}
 		m.sendControl(stream, sess, "pong", replyPayload)
+	case ControlTypeWebRtcReady:
+		if env.From == sessioncontrol.RoleViewer && sess.rtc != nil {
+			log.Printf("[webrtc-linux] viewer pronto: reenviando transport_info session=%s", sess.ID)
+			sess.rtc.publishTransportInfo()
+		}
 	}
 }
 
@@ -344,6 +350,7 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 		rows := toInt(payload["termRows"], 40)
 		st.SetInitialSize(cols, rows)
 		rtc = attachLinuxWebRtc(stream, sessionID, kind, payload, nil, st.HandleWebRtcInput, nil)
+		sess.rtc = rtc
 		if rtc != nil {
 			st.SetWebRtcSend(func(b []byte) bool {
 				return rtc.stack.Send(WebRtcChannelTerminal, b)
@@ -355,6 +362,7 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 		rootPath := toString(payload["rootPath"])
 		sf := NewSessionFiles(sessionID, stream, rootPath)
 		rtc = attachLinuxWebRtc(stream, sessionID, kind, payload, sf.HandleWebRtcRequest, nil, nil)
+		sess.rtc = rtc
 		if rtc != nil {
 			sf.SetWebRtcSend(func(b []byte) bool {
 				return rtc.stack.Send(WebRtcChannelFiles, b)
@@ -373,6 +381,7 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 				_ = stream.PublishProcResp(sessionID, resp)
 			}
 		})
+		sess.rtc = rtc
 		sess.stopFn = sp.Stop
 		runFn = func() error { return sp.Start(sctx) }
 	}
