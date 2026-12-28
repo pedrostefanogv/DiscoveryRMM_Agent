@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"runtime"
 
 	"discovery/app/core/models"
 )
@@ -21,8 +22,11 @@ func (a *App) GetPendingUpdates() ([]models.UpgradeItem, error) {
 
 // pendingUpdatesForInventory expõe os updates pendentes (winget + chocolatey)
 // ao inventário de software, que os usa para reportar a versão disponível por
-// app. Best-effort: sem o serviço de updates retorna vazio.
+// app. Best-effort: sem o serviço de updates ou fora do Windows retorna vazio.
 func (a *App) pendingUpdatesForInventory(_ context.Context) ([]models.UpgradeItem, error) {
+	if runtime.GOOS != "windows" {
+		return nil, nil
+	}
 	if a == nil || a.UpdatesSvc == nil {
 		return nil, nil
 	}
@@ -31,8 +35,11 @@ func (a *App) pendingUpdatesForInventory(_ context.Context) ([]models.UpgradeIte
 
 // installedPackagesForInventory expõe o "winget list" (Name/Id/Version) ao
 // inventário, que o usa para correlacionar apps de registro ao Id real do
-// pacote. Best-effort: sem o serviço de updates retorna vazio.
+// pacote. Best-effort: sem o serviço de updates ou fora do Windows retorna vazio.
 func (a *App) installedPackagesForInventory(_ context.Context) ([]models.InstalledPackage, error) {
+	if runtime.GOOS != "windows" {
+		return nil, nil
+	}
 	if a == nil || a.UpdatesSvc == nil {
 		return nil, nil
 	}

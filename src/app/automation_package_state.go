@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -182,8 +183,33 @@ func packageInFinalStateCached(now time.Time, packageID string, compute func() b
 	return final
 }
 
+// isWindowsOnlyP2PArtifact detects P2P artifacts that only apply to Windows
+// endpoints so Linux agents never waste bandwidth/elections pulling them.
+func isWindowsOnlyP2PArtifact(artifactID, artifactName string) bool {
+	id := strings.ToLower(strings.TrimSpace(artifactID))
+	name := strings.ToLower(strings.TrimSpace(artifactName))
+	if strings.HasPrefix(id, "winget:") || strings.HasPrefix(id, "choco:") || strings.HasPrefix(id, "chocolatey:") {
+		return true
+	}
+	for _, s := range []string{id, name} {
+		if s == "" {
+			continue
+		}
+		if strings.HasSuffix(s, ".exe") || strings.HasSuffix(s, ".msi") || strings.HasSuffix(s, ".msix") || strings.HasSuffix(s, ".msixbundle") {
+			return true
+		}
+		if s == "selfupdate-guard.json" || s == "name:selfupdate-guard.json" || s == "selfupdate-installed.json" || s == "name:selfupdate-installed.json" {
+			return true
+		}
+	}
+	return false
+}
+
 // artifactFetchUseful é o gate injetado no P2P (fetch/re-seed).
 func (a *App) artifactFetchUseful(artifactID, artifactName string) bool {
+	if runtime.GOOS != "windows" && isWindowsOnlyP2PArtifact(artifactID, artifactName) {
+		return false
+	}
 	return artifactFetchDecision(artifactID, artifactName, a.knownTaskPackagesByKey(), a.packageInFinalState)
 }
 

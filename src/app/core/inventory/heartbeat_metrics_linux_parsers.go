@@ -7,16 +7,22 @@ import (
 	"time"
 )
 
-// linuxDiskStatSample aggregates cumulative I/O counters across primary block
-// devices parsed from /proc/diskstats.
-type linuxDiskStatSample struct {
+// linuxDiskDeviceStat holds cumulative I/O counters for a single block device
+// parsed from /proc/diskstats.
+type linuxDiskDeviceStat struct {
 	readsCompleted  uint64
 	writesCompleted uint64
 	readMs          uint64
 	writeMs         uint64
 	ioMs            uint64
-	at              time.Time
-	valid           bool
+}
+
+// linuxDiskStatSample holds per-device cumulative I/O counters parsed from
+// /proc/diskstats along with the sample timestamp.
+type linuxDiskStatSample struct {
+	devices map[string]linuxDiskDeviceStat
+	at      time.Time
+	valid   bool
 }
 
 // parseLinuxLoadAvg parses the first three load average values (1m, 5m, 15m)
@@ -125,24 +131,25 @@ func isFiniteNonNegative(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
 }
 
-// parseLinuxDiskStats aggregates primary block device counters from /proc/diskstats.
+// parseLinuxDiskStats collects per-device counters for primary block devices
+// from /proc/diskstats.
 // Column indices (0-based, per Linux Documentation/admin-guide/iostats.rst):
 //
 //	2:  device name
 //	3:  reads completed successfully
-//	6:  time spent reading (ms)
+//	6:  time spent reading (ms) — cumulative request duration (can exceed wall clock!)
 //	7:  writes completed
-//	10: time spent writing (ms)
-//	12: time spent doing I/Os (ms)
+//	10: time spent writing (ms) — cumulative request duration (can exceed wall clock!)
+//	12: time spent doing I/Os (ms) — wall-clock busy time (io_ticks, max elapsedMs/device)
 func parseLinuxDiskStats(raw string) (linuxDiskStatSample, bool) {
-	var sample linuxDiskStatSample
-	matched := 0
+	devices := make(map[string]linuxDiskDeviceStat)
 	for _, line := range strings.Split(raw, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 13 {
 			continue
 		}
-		if !isLinuxPrimaryBlockDevice(fields[2]) {
+		name := fields[2]
+		if !isLinuxPrimaryBlockDevice(name) {
 			continue
 		}
 		reads, errR := strconv.ParseUint(fields[3], 10, 64)
@@ -153,43 +160,103 @@ func parseLinuxDiskStats(raw string) (linuxDiskStatSample, bool) {
 		if errR != nil || errRM != nil || errW != nil || errWM != nil || errIO != nil {
 			continue
 		}
-		sample.readsCompleted += reads
-		sample.readMs += readMs
-		sample.writesCompleted += writes
-		sample.writeMs += writeMs
-		sample.ioMs += ioMs
-		matched++
+		devices[name] = linuxDiskDeviceStat{
+			readsCompleted:  reads,
+			writesCompleted: writes,
+			readMs:          readMs,
+			writeMs:         writeMs,
+			ioMs:            ioMs,
+		}
 	}
-	if matched == 0 {
+	if len(devices) == 0 {
 		return linuxDiskStatSample{}, false
 	}
-	sample.valid = true
-	return sample, true
+	return linuxDiskStatSample{
+		devices: devices,
+		valid:   true,
+	}, true
 }
 
-// computeLinuxDiskIODelta computes read/write utilization percentages (clamped
-// to [0, 100]) and average I/O response time (ms, or -1 if no I/Os completed)
-// between two /proc/diskstats samples separated by elapsedMs.
+// computeLinuxDiskIODelta computes read/write utilization percentages (bounded
+// to [0, 100] with readPct+writePct <= 100) and average I/O response time (ms,
+// or -1 if no I/Os completed) between two /proc/diskstats samples separated by
+// elapsedMs.
+//
+// In Linux /proc/diskstats, fields 6 (read_ticks) and 10 (write_ticks) are
+// cumulative request durations across ALL concurrent in-flight requests (queue
+// depth * elapsedMs), NOT wall-clock busy time. Only field 12 (io_ticks) is
+// wall-clock busy time per device. Using read_ticks/elapsedMs directly or
+// summing across multiple disks pins utilization at 100% under light concurrent
+// I/O or multi-disk/NVMe/ZFS hosts.
+//
+// Instead, we compute each device's true wall-clock utilization from io_ticks,
+// select the busiest device (matching Windows/iostat %util semantics without
+// multiplying by N disks), and split that utilization proportionally between
+// read and write using the request-duration delta (falling back to I/O count
+// share when duration deltas are zero).
 func computeLinuxDiskIODelta(prev, cur linuxDiskStatSample, elapsedMs float64) (readPct, writePct, avgRespMs float64, ok bool) {
-	if !prev.valid || !cur.valid || !isFiniteNonNegative(elapsedMs) || elapsedMs <= 0 {
+	if !prev.valid || !cur.valid || len(prev.devices) == 0 || len(cur.devices) == 0 || !isFiniteNonNegative(elapsedMs) || elapsedMs <= 0 {
 		return -1, -1, -1, false
 	}
-	// Guard against counter resets or device removal.
-	if cur.readMs < prev.readMs || cur.writeMs < prev.writeMs || cur.readsCompleted < prev.readsCompleted || cur.writesCompleted < prev.writesCompleted {
+
+	var (
+		matched      int
+		bestName     string
+		maxUtilPct   float64
+		busiestRead  float64
+		busiestWrite float64
+		totalIOs     uint64
+		totalReqMs   uint64
+	)
+
+	for name, c := range cur.devices {
+		p, exists := prev.devices[name]
+		if !exists {
+			continue
+		}
+		// Guard against counter resets or device hot-swap.
+		if c.ioMs < p.ioMs || c.readMs < p.readMs || c.writeMs < p.writeMs || c.readsCompleted < p.readsCompleted || c.writesCompleted < p.writesCompleted {
+			continue
+		}
+		matched++
+
+		dIoMs := float64(c.ioMs - p.ioMs)
+		dReadMs := float64(c.readMs - p.readMs)
+		dWriteMs := float64(c.writeMs - p.writeMs)
+		dReads := c.readsCompleted - p.readsCompleted
+		dWrites := c.writesCompleted - p.writesCompleted
+
+		totalIOs += dReads + dWrites
+		totalReqMs += (c.readMs - p.readMs) + (c.writeMs - p.writeMs)
+
+		utilPct := clampPercent((dIoMs / elapsedMs) * 100.0)
+		if bestName == "" || utilPct > maxUtilPct || (utilPct == maxUtilPct && name < bestName) {
+			bestName = name
+			maxUtilPct = utilPct
+			var rPct, wPct float64
+			if utilPct > 0 {
+				if sumMs := dReadMs + dWriteMs; sumMs > 0 {
+					rPct = utilPct * (dReadMs / sumMs)
+					wPct = utilPct * (dWriteMs / sumMs)
+				} else if sumIOs := float64(dReads + dWrites); sumIOs > 0 {
+					rPct = utilPct * (float64(dReads) / sumIOs)
+					wPct = utilPct * (float64(dWrites) / sumIOs)
+				}
+			}
+			busiestRead = clampPercent(rPct)
+			busiestWrite = clampPercent(wPct)
+		}
+	}
+
+	if matched == 0 {
 		return -1, -1, -1, false
 	}
-	dReadMs := float64(cur.readMs - prev.readMs)
-	dWriteMs := float64(cur.writeMs - prev.writeMs)
 
-	readPct = clampPercent((dReadMs / elapsedMs) * 100.0)
-	writePct = clampPercent((dWriteMs / elapsedMs) * 100.0)
-
-	dIOs := (cur.readsCompleted - prev.readsCompleted) + (cur.writesCompleted - prev.writesCompleted)
 	avgRespMs = -1
-	if dIOs > 0 && cur.ioMs >= prev.ioMs {
-		avgRespMs = math.Round((float64(cur.ioMs-prev.ioMs)/float64(dIOs))*1000) / 1000
+	if totalIOs > 0 {
+		avgRespMs = math.Round((float64(totalReqMs)/float64(totalIOs))*1000) / 1000
 	}
-	return readPct, writePct, avgRespMs, true
+	return busiestRead, busiestWrite, avgRespMs, true
 }
 
 func clampPercent(pct float64) float64 {

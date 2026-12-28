@@ -46,7 +46,11 @@ func readLinuxCPUSample() (linuxCPUSample, bool) {
 			return linuxCPUSample{}, false
 		}
 		var total, idle uint64
-		for i := 1; i < len(fields); i++ {
+		limit := len(fields)
+		if limit > 9 {
+			limit = 9 // user..steal (fields[1..8]); exclui guest (9) e guest_nice (10)
+		}
+		for i := 1; i < limit; i++ {
 			v, err := strconv.ParseUint(fields[i], 10, 64)
 			if err != nil {
 				continue

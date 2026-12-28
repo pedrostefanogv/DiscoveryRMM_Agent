@@ -104,18 +104,26 @@ func TestParseAndComputeLinuxDiskStatsDelta(t *testing.T) {
 	if !ok {
 		t.Fatal("expected ok=true parsing raw2")
 	}
-	// Delta across sda + nvme0n1 (partitions & loop0 excluded):
-	// readMs: (900+300) - (500+200) = 500 ms
-	// writeMs: (1600+500) - (1000+100) = 1000 ms
-	// ioMs: (2000+650) - (1200+250) = 1200 ms
-	// reads+writes: (50+50) + (50+50) = 200 I/Os -> avgRespMs = 1200/200 = 6.0 ms
-	// Over elapsedMs = 2000 ms: readPct = 25.0, writePct = 50.0.
+	// Per-device deltas (partitions & loop0 excluded):
+	// sda:     dRead=400, dWrite=600, dIOs=100, dIoMs=800 -> util=800/2000=40.0% (read 40% of util = 16.0%, write 60% = 24.0%)
+	// nvme0n1: dRead=100, dWrite=400, dIOs=100, dIoMs=400 -> util=400/2000=20.0%
+	// Busiest device is sda (40.0%): readPct=16.0, writePct=24.0
+	// Total avgReqMs across both: (400+600+100+400) / (100+100) = 1500/200 = 7.5 ms
 	readPct, writePct, respMs, ok := computeLinuxDiskIODelta(s1, s2, 2000)
 	if !ok {
 		t.Fatal("expected ok=true for valid delta")
 	}
-	if readPct != 25.0 || writePct != 50.0 || respMs != 6.0 {
+	if readPct != 16.0 || writePct != 24.0 || respMs != 7.5 {
 		t.Fatalf("unexpected delta: readPct=%v writePct=%v respMs=%v", readPct, writePct, respMs)
+	}
+
+	// High queue-depth concurrency: read_ticks/write_ticks far exceed elapsedMs
+	// (e.g. 16 concurrent requests), but wall-clock io_ticks is only 500ms/2000ms = 25%.
+	q1, _ := parseLinuxDiskStats("   8       0 sda 0 0 0 0 0 0 0 0 0 0 0\n")
+	q2, _ := parseLinuxDiskStats("   8       0 sda 100 0 0 8000 100 0 0 24000 0 500 32000\n")
+	qr, qw, qresp, qok := computeLinuxDiskIODelta(q1, q2, 2000)
+	if !qok || qr != 6.3 || qw != 18.8 || qresp != 160.0 {
+		t.Fatalf("unexpected queue-depth delta: readPct=%v writePct=%v respMs=%v ok=%v", qr, qw, qresp, qok)
 	}
 
 	// Counter reset guard.
