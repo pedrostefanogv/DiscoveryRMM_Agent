@@ -123,11 +123,17 @@ func (a *App) executeSystemPowerAction(ctx context.Context, action string, delay
 	msg := strings.TrimSpace(message)
 
 	var label, shutdownFlag, systemctlVerb string
+	var systemctlExtraArgs []string
 	switch act {
 	case "restart", "reboot":
 		label = "restart"
 		shutdownFlag = "-r"
 		systemctlVerb = "reboot"
+	case powerActionRestartFirmware:
+		label = "restart-firmware"
+		shutdownFlag = "-r"
+		systemctlVerb = "reboot"
+		systemctlExtraArgs = []string{"--firmware-setup"}
 	case "shutdown":
 		label = "shutdown"
 		shutdownFlag = "-h"
@@ -165,7 +171,7 @@ func (a *App) executeSystemPowerAction(ctx context.Context, action string, delay
 	}
 
 	if systemctl := findLinuxPowerCommand("systemctl"); systemctl != "" {
-		args := []string{"--no-block", systemctlVerb}
+		args := append([]string{"--no-block", systemctlVerb}, systemctlExtraArgs...)
 		a.appendPowerLog(fmt.Sprintf("[agent] %s-action [EXEC] exe=%s args=%s", label, systemctl, strings.Join(args, " ")))
 		out, err := exec.CommandContext(cmdCtx, systemctl, args...).CombinedOutput()
 		output := strings.TrimSpace(string(out))
