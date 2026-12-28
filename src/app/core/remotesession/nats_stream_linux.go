@@ -280,3 +280,44 @@ func (h *NatsStreamHandler) PublishProcReady(sessionID string, data any) error {
 	}
 	return h.nc.Publish(subj, raw)
 }
+
+func (h *NatsStreamHandler) PublishProcResp(sessionID string, data []byte) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats indisponível")
+	}
+	subj := h.subject(sessionID, "proc.resp")
+	if subj == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	return h.nc.Publish(subj, data)
+}
+
+// ── WebRTC Signaling (.webrtc.in / .webrtc.out) ──
+
+func (h *NatsStreamHandler) SubscribeToWebRtcIn(sessionID string, handler func([]byte)) (*nats.Subscription, error) {
+	if h == nil || h.nc == nil {
+		return nil, fmt.Errorf("nats indisponível")
+	}
+	subj := h.subject(sessionID, "webrtc.in")
+	if subj == "" {
+		return nil, fmt.Errorf("sessionId inválido")
+	}
+	sub, err := h.nc.Subscribe(subj, func(msg *nats.Msg) {
+		handler(msg.Data)
+	})
+	if err == nil {
+		_ = h.nc.Flush()
+	}
+	return sub, err
+}
+
+func (h *NatsStreamHandler) PublishWebRtcOut(sessionID string, data []byte) error {
+	if h == nil || h.nc == nil {
+		return fmt.Errorf("nats indisponível")
+	}
+	subj := h.subject(sessionID, "webrtc.out")
+	if subj == "" {
+		return fmt.Errorf("sessionId inválido")
+	}
+	return h.nc.Publish(subj, data)
+}

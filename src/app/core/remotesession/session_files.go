@@ -54,10 +54,15 @@ func (sf *SessionFiles) HandleWebRtcRequest(reqData []byte) {
 
 // NewSessionFiles cria um gerenciador de sessão de arquivos.
 func NewSessionFiles(sessionID string, natsStream *NatsStreamHandler, rootPath string) *SessionFiles {
-	if rootPath == "" {
-		if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" {
+		if rootPath == "" {
 			rootPath = "C:\\"
-		} else {
+		}
+	} else {
+		// Defesa em profundidade: servidores/clientes antigos ainda podem enviar
+		// rootPath="C:\" (default Windows) ao abrir uma sessão em host Linux.
+		// No Linux isso vira caminho relativo e rejeita "/" como "fora do sandbox".
+		if rootPath == "" || (len(rootPath) >= 2 && rootPath[1] == ':' && ((rootPath[0] >= 'A' && rootPath[0] <= 'Z') || (rootPath[0] >= 'a' && rootPath[0] <= 'z'))) {
 			rootPath = "/"
 		}
 	}

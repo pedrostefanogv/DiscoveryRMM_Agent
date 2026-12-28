@@ -335,6 +335,7 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 	sess.controlSub = ctrlSub
 
 	var runFn func() error
+	var rtc *linuxWebRtcHandle
 	switch kind {
 	case "terminal":
 		shellKind := toString(payload["shell"])
@@ -342,15 +343,36 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 		cols := toInt(payload["termCols"], 120)
 		rows := toInt(payload["termRows"], 40)
 		st.SetInitialSize(cols, rows)
+		rtc = attachLinuxWebRtc(stream, sessionID, kind, payload, nil, st.HandleWebRtcInput, nil)
+		if rtc != nil {
+			st.SetWebRtcSend(func(b []byte) bool {
+				return rtc.stack.Send(WebRtcChannelTerminal, b)
+			})
+		}
 		sess.stopFn = st.Stop
 		runFn = func() error { return st.Start(sctx) }
 	case "files":
 		rootPath := toString(payload["rootPath"])
 		sf := NewSessionFiles(sessionID, stream, rootPath)
+		rtc = attachLinuxWebRtc(stream, sessionID, kind, payload, sf.HandleWebRtcRequest, nil, nil)
+		if rtc != nil {
+			sf.SetWebRtcSend(func(b []byte) bool {
+				return rtc.stack.Send(WebRtcChannelFiles, b)
+			})
+		}
 		sess.stopFn = sf.Stop
 		runFn = func() error { return sf.Start(sctx) }
 	case "processes", "services":
 		sp := NewSessionProcesses(sessionID, stream)
+		rtc = attachLinuxWebRtc(stream, sessionID, kind, payload, nil, nil, func(reqData []byte) {
+			resp := sp.HandleRequest(reqData)
+			if resp == nil {
+				return
+			}
+			if rtc == nil || !rtc.stack.Send(WebRtcChannelProcesses, resp) {
+				_ = stream.PublishProcResp(sessionID, resp)
+			}
+		})
 		sess.stopFn = sp.Stop
 		runFn = func() error { return sp.Start(sctx) }
 	}
@@ -388,6 +410,9 @@ func (m *Manager) startSession(_ context.Context, sessionID, kind string, payloa
 		defer func() {
 			if sess.runner != nil {
 				sess.runner.Stop()
+			}
+			if rtc != nil {
+				rtc.close()
 			}
 			sess.unsubControl()
 			cancel()

@@ -115,9 +115,29 @@ type SessionTerminalLinux struct {
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 
-	outMu  sync.Mutex
-	seq    atomic.Int64
-	replay *linuxTermReplayRing
+	outMu      sync.Mutex
+	seq        atomic.Int64
+	replay     *linuxTermReplayRing
+	webrtcSend func([]byte) bool
+}
+
+// SetWebRtcSend registra o callback de envio pelo DataChannel WebRTC ("terminal").
+// Quando retorna false (canal fechado ou congestionado), cai automaticamente para NATS.
+func (st *SessionTerminalLinux) SetWebRtcSend(fn func([]byte) bool) {
+	if st == nil {
+		return
+	}
+	st.outMu.Lock()
+	st.webrtcSend = fn
+	st.outMu.Unlock()
+}
+
+// HandleWebRtcInput processa uma mensagem recebida pelo DataChannel WebRTC ("terminal").
+func (st *SessionTerminalLinux) HandleWebRtcInput(raw []byte) {
+	if st == nil || len(raw) == 0 {
+		return
+	}
+	st.handleInput(raw)
 }
 
 func NewSessionTerminalLinux(sessionID string, natsStream *NatsStreamHandler, shellKind string) *SessionTerminalLinux {
@@ -155,7 +175,8 @@ func (st *SessionTerminalLinux) publishTermFrame(seq int64, payload []byte, reco
 	if recordInReplay && st.replay != nil {
 		st.replay.add(seq, payload)
 	}
-	if st.natsStream != nil {
+	sentWebRtc := st.webrtcSend != nil && st.webrtcSend(payload)
+	if !sentWebRtc && st.natsStream != nil {
 		if err := st.natsStream.PublishTermOutput(st.sessionID, payload); err != nil {
 			log.Printf("[session-term-linux] erro ao publicar term.out: %v", err)
 		}
