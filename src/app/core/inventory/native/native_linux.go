@@ -145,24 +145,32 @@ func (linuxCollector) CollectSystemInfo(context.Context) (models.HardwareInfo, m
 		serial = readTrimmedFile("/etc/machine-id")
 	}
 
+	classification := classifyLinuxMachine(collectLinuxMachineSignals(osr))
+
 	hw := models.HardwareInfo{
-		Hostname:     hostname,
-		Manufacturer: readTrimmedFile("/sys/class/dmi/id/sys_vendor"),
-		Model:        readTrimmedFile("/sys/class/dmi/id/product_name"),
-		SerialNumber: serial,
-		CPU:          cpuModel,
-		Cores:        cpuCores,
-		LogicalCores: runtime.NumCPU(),
-		MemoryGB:     readMemTotalGB(),
-		BIOSVendor:   readTrimmedFile("/sys/class/dmi/id/bios_vendor"),
-		BIOSVersion:  readTrimmedFile("/sys/class/dmi/id/bios_version"),
+		Hostname:        hostname,
+		Manufacturer:    readTrimmedFile("/sys/class/dmi/id/sys_vendor"),
+		Model:           readTrimmedFile("/sys/class/dmi/id/product_name"),
+		SerialNumber:    serial,
+		CPU:             cpuModel,
+		Cores:           cpuCores,
+		LogicalCores:    runtime.NumCPU(),
+		MemoryGB:        readMemTotalGB(),
+		BIOSVendor:      readTrimmedFile("/sys/class/dmi/id/bios_vendor"),
+		BIOSVersion:     readTrimmedFile("/sys/class/dmi/id/bios_version"),
 		BIOSReleaseDate: readTrimmedFile("/sys/class/dmi/id/bios_date"),
-		MachineType:  models.MachineTypeServer,
+		MachineType:     classification.MachineType,
+		IsLaptop:        classification.IsLaptop,
+		HasBattery:      classification.HasBattery,
 	}
 
 	osName := osr["NAME"]
 	if osName == "" {
 		osName = "Linux"
+	}
+	productType := ProductTypeWorkstation
+	if classification.IsServer {
+		productType = ProductTypeServerNT
 	}
 	osInfo := models.OperatingSystem{
 		Name:           osName,
@@ -171,8 +179,8 @@ func (linuxCollector) CollectSystemInfo(context.Context) (models.HardwareInfo, m
 		DisplayVersion: osr["VERSION"],
 		Build:          kernel,
 		Architecture:   runtime.GOARCH,
-		IsServer:       true,
-		ProductType:    ProductTypeServerNT,
+		IsServer:       classification.IsServer,
+		ProductType:    productType,
 	}
 	return hw, osInfo, nil
 }
@@ -395,5 +403,10 @@ func (linuxCollector) CollectBattery(context.Context) ([]models.BatteryInfo, err
 }
 
 func (linuxCollector) CollectMachineProfile(context.Context, bool) (models.MachineProfile, error) {
-	return models.MachineProfile{MachineType: models.MachineTypeServer}, nil
+	classification := classifyLinuxMachine(collectLinuxMachineSignals(parseOSRelease()))
+	return models.MachineProfile{
+		MachineType: classification.MachineType,
+		IsLaptop:    classification.IsLaptop,
+		HasBattery:  classification.HasBattery,
+	}, nil
 }
