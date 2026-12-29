@@ -763,7 +763,23 @@ async function runAction(action, id, displayID) {
       // best effort: falha ao atualizar o contexto não invalida a ação.
     }
   } catch (error) {
-    showFeedback(String(error), true);
+    var errorText = String(error);
+    if (installedOutputEl) {
+      installedOutputEl.textContent = errorText;
+    }
+    // Para install via serviço (IPC store:install), o backend já emite a
+    // notificação amigável (install_failed) via showToast. Exibir showFeedback
+    // aqui geraria um segundo toast vermelho com o erro técnico cru.
+    var alreadyNotifiedByService = silentAction && errorText.indexOf('ipc request store:install falhou:') !== -1;
+    if (alreadyNotifiedByService) {
+      if (feedbackEl) {
+        feedbackEl.textContent = errorText;
+        var rootStyles = getComputedStyle(document.documentElement);
+        feedbackEl.style.color = rootStyles.getPropertyValue('--danger').trim();
+      }
+    } else {
+      showFeedback(errorText, true);
+    }
   } finally {
     delete runningStoreActions[actionKey];
     renderCards();

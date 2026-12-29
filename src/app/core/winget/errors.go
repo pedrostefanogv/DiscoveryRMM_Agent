@@ -12,6 +12,8 @@ import (
 // final: a mensagem traduzida evita abertura de chamado para falhas que são
 // transitórias ou do próprio catálogo winget (ex.: instalador rolling cujo
 // hash ainda não foi atualizado no repositório).
+const friendlyHashMismatchMessage = "Não foi possível instalar este aplicativo porque a verificação de segurança do arquivo falhou. O fornecedor pode ter atualizado o instalador recentemente. Tente novamente mais tarde."
+
 var friendlyWingetErrors = map[string]string{
 	// APPINSTALLER_CLI_ERROR_INSTALLER_HASH_MISMATCH — o instalador baixado da
 	// URL oficial não bate com o SHA256 do manifesto. Típico de instaladores
@@ -20,7 +22,7 @@ var friendlyWingetErrors = map[string]string{
 	// até o repositório atualizar. Como admin/SYSTEM o winget RECUSA ignorar
 	// o hash ("cannot be overridden when running as admin"), então não há
 	// flag que contorne — só aguardar a atualização do catálogo.
-	"0x8a150011": "Hash do instalador não confere com o catálogo (catálogo winget provavelmente desatualizado). Tente novamente mais tarde.",
+	"0x8a150011": friendlyHashMismatchMessage,
 
 	// APPINSTALLER_CLI_ERROR_NO_APPLICABLE_INSTALLER — nenhum instalador do
 	// manifesto se aplica ao escopo/contexto pedido (ex.: --scope machine em
@@ -47,7 +49,7 @@ var friendlyWingetErrors = map[string]string{
 // quando o código não aparece no erro do processo (o winget às vezes imprime o
 // motivo no stdout e sai com outro código genérico).
 var friendlyWingetTextMarkers = map[string]string{
-	"installer hash does not match": "Hash do instalador não confere com o catálogo (catálogo winget provavelmente desatualizado). Tente novamente mais tarde.",
+	"installer hash does not match": friendlyHashMismatchMessage,
 	"no applicable installer":       "Nenhum instalador aplicável a este escopo no catálogo do pacote.",
 }
 
@@ -82,4 +84,17 @@ func FriendlyFailure(texts ...string) (code, message string, ok bool) {
 		}
 	}
 	return "", "", false
+}
+
+// IsInstallerHashMismatch informa se o erro ou saída do winget indica
+// divergência de SHA-256 entre o instalador baixado e o manifesto do catálogo
+// (0x8a150011 / APPINSTALLER_CLI_ERROR_INSTALLER_HASH_MISMATCH).
+//
+// Esse erro é fatal em qualquer escopo/sessão (o winget recusa ignorar o hash
+// como admin/SYSTEM), então repetir a operação via fallback de escopo ou sessão
+// do usuário apenas desperdiça banda e tempo.
+func IsInstallerHashMismatch(texts ...string) bool {
+	joined := strings.ToLower(strings.Join(texts, "\n"))
+	return strings.Contains(joined, "0x8a150011") ||
+		strings.Contains(joined, "installer hash does not match")
 }

@@ -20,6 +20,7 @@ import (
 	"discovery/app/core/platform"
 	"discovery/app/core/processutil"
 	"discovery/app/core/services"
+	"discovery/app/core/winget"
 	p2pmeta "discovery/app/p2pmeta"
 )
 
@@ -100,6 +101,9 @@ func (m *automationPackageManagerRouter) Install(ctx context.Context, id string)
 				return output, nil
 			}
 			m.logf("[automation][p2p] instalador baixado concluiu sem instalar o pacote, fallback para winget direto packageId=%s", strings.TrimSpace(id))
+		} else if winget.IsInstallerHashMismatch(dlErr.Error()) {
+			m.logf("[automation][p2p] hash do instalador nao confere com o catalogo winget (0x8a150011) - abortando sem fallback packageId=%s motivo=%v", strings.TrimSpace(id), dlErr)
+			return output, fmt.Errorf("p2p e winget falharam: p2p=%v; winget=%w", p2pErr, dlErr)
 		} else {
 			m.logf("[automation][p2p] download+cache falhou, fallback para winget direto packageId=%s motivo=%v", strings.TrimSpace(id), dlErr)
 		}
@@ -169,6 +173,9 @@ func (m *automationPackageManagerRouter) Upgrade(ctx context.Context, id string)
 				return output, nil
 			}
 			m.logf("[automation][p2p] instalador baixado concluiu sem atualizar o pacote, fallback para winget direto packageId=%s", strings.TrimSpace(id))
+		} else if winget.IsInstallerHashMismatch(dlErr.Error()) {
+			m.logf("[automation][p2p] hash do instalador nao confere com o catalogo winget (0x8a150011) - abortando sem fallback packageId=%s motivo=%v", strings.TrimSpace(id), dlErr)
+			return output, fmt.Errorf("p2p e winget falharam: p2p=%v; winget=%w", p2pErr, dlErr)
 		} else {
 			m.logf("[automation][p2p] download+cache falhou, fallback para winget direto packageId=%s motivo=%v", strings.TrimSpace(id), dlErr)
 		}
@@ -198,6 +205,10 @@ func (m *automationPackageManagerRouter) installMachineThenUser(ctx context.Cont
 	if err == nil {
 		return out, nil
 	}
+	if winget.IsInstallerHashMismatch(out, err.Error()) {
+		m.logf("[automation][p2p] hash do instalador nao confere com o catalogo winget (0x8a150011) - sem fallback na sessao do usuario packageId=%s", strings.TrimSpace(id))
+		return out, err
+	}
 	// Falha do winget com a instalação de máquina EFETIVADA (exit code ruidoso)
 	// não pode gerar uma SEGUNDA cópia, agora por usuário: confirma o estado —
 	// e, com sessão interativa, que o USUÁRIO logado também enxerga o pacote.
@@ -219,6 +230,10 @@ func (m *automationPackageManagerRouter) upgradeMachineThenUser(ctx context.Cont
 	out, err := m.fallback.UpgradeWithSwitches(ctx, id, silent, silentWithProgress)
 	if err == nil {
 		return out, nil
+	}
+	if winget.IsInstallerHashMismatch(out, err.Error()) {
+		m.logf("[automation][p2p] hash do instalador nao confere com o catalogo winget (0x8a150011) - sem fallback na sessao do usuario packageId=%s", strings.TrimSpace(id))
+		return out, err
 	}
 	userCtx, cleanup, ok := activeUserTokenFn(ctx)
 	if !ok {
