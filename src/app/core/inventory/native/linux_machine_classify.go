@@ -218,11 +218,28 @@ func detectLinuxHasInstalledGraphicalSessions() bool {
 }
 
 func detectLinuxDefaultTarget() string {
-	target, err := os.Readlink("/etc/systemd/system/default.target")
-	if err != nil {
-		return ""
+	candidates := []string{
+		"/etc/systemd/system/default.target",
+		"/run/systemd/system/default.target",
+		"/usr/lib/systemd/system/default.target",
+		"/lib/systemd/system/default.target",
 	}
-	return filepath.Base(target)
+	for _, candidate := range candidates {
+		if target, err := os.Readlink(candidate); err == nil && target != "" {
+			return filepath.Base(target)
+		}
+	}
+	return ""
+}
+
+func detectLinuxActiveGraphicalSocket() bool {
+	if matches, err := filepath.Glob("/tmp/.X11-unix/X*"); err == nil && len(matches) > 0 {
+		return true
+	}
+	if matches, err := filepath.Glob("/run/user/*/wayland-*"); err == nil && len(matches) > 0 {
+		return true
+	}
+	return false
 }
 
 func readFileTrimmedSafe(path string) string {
@@ -241,6 +258,7 @@ func collectLinuxMachineSignals(osr map[string]string) LinuxMachineSignals {
 		HasServerAppliance:  detectLinuxHasServerAppliance(),
 		HasDisplayManager:   detectLinuxHasDisplayManager(),
 		HasGraphicalSession: detectLinuxHasInstalledGraphicalSessions(),
+		ActiveGraphical:     detectLinuxActiveGraphicalSocket(),
 		DefaultTarget:       detectLinuxDefaultTarget(),
 	}
 }
