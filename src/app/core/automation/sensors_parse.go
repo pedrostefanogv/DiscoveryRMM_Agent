@@ -29,6 +29,9 @@ const (
 	mdzMessagePrefix    = "MDZ_MESSAGE:"
 	mdzMetricPrefix     = "MDZ_METRIC:"
 	mdzMetricJSONPrefix = "MDZ_METRIC_JSON:"
+	mdzMetaPrefix       = "MDZ_META:"
+	mdzMetaJSONPrefix   = "MDZ_META_JSON:"
+	sensorUTF8BOM       = "\xef\xbb\xbf"
 )
 
 // sensorParsedOutput é o resultado do parsing do stdout de um sensor.
@@ -38,6 +41,7 @@ type sensorParsedOutput struct {
 	Status   string // OK|WARNING|CRITICAL|UNKNOWN (último MDZ_STATUS)
 	Message  string // MDZ_MESSAGE (último)
 	Channels map[string]float64
+	Meta     map[string]string
 }
 
 // ── OptionsJson ──
@@ -290,16 +294,27 @@ func parseSensorExtractors(raw string) []sensorExtractor {
 // ── Parser ──
 
 // parseSensorStdout consome o protocolo MDZ do stdout e aplica os extratores.
-// declared = canais declarados pelo sensor (filtro); vazio = aceita qualquer um.
+// Mantida por compatibilidade (strict=false, sem meta).
 func parseSensorStdout(stdout string, declared map[string]bool, extractors []sensorExtractor) sensorParsedOutput {
-	result := sensorParsedOutput{Channels: make(map[string]float64)}
+	return parseSensorStdoutWithOptions(stdout, declared, nil, extractors, false)
+}
+
+// parseSensorStdoutWithOptions consome o protocolo MDZ (incluindo MDZ_META)
+// removendo UTF-8 BOM inicial e aplicando allowlists estritas quando strict=true.
+func parseSensorStdoutWithOptions(stdout string, declared map[string]bool, declaredMeta map[string]bool, extractors []sensorExtractor, strict bool) sensorParsedOutput {
+	stdout = strings.TrimPrefix(stdout, sensorUTF8BOM)
+	result := sensorParsedOutput{
+		Channels: make(map[string]float64),
+		Meta:     make(map[string]string),
+	}
 	metrics := make(map[string]float64)
+	metaRaw := make(map[string]string)
 
 	lines := strings.Split(stdout, "\n")
 	kept := make([]string, 0, len(lines))
 	for _, rawLine := range lines {
 		line := strings.TrimRight(rawLine, "\r")
-		trimmed := strings.TrimSpace(line)
+		trimmed := strings.TrimSpace(strings.TrimPrefix(line, sensorUTF8BOM))
 		upper := strings.ToUpper(trimmed)
 		switch {
 		case strings.HasPrefix(upper, mdzStatusPrefix):
@@ -318,6 +333,12 @@ func parseSensorStdout(stdout string, declared map[string]bool, extractors []sen
 		case strings.HasPrefix(upper, mdzMetricPrefix):
 			mergeMDZMetricLine(trimmed[len(mdzMetricPrefix):], metrics)
 			continue
+		case strings.HasPrefix(upper, mdzMetaJSONPrefix):
+			mergeMDZMetaJSON(trimmed[len(mdzMetaJSONPrefix):], metaRaw)
+			continue
+		case strings.HasPrefix(upper, mdzMetaPrefix):
+			mergeMDZMetaLine(trimmed[len(mdzMetaPrefix):], metaRaw)
+			continue
 		}
 		kept = append(kept, line)
 	}
@@ -325,10 +346,28 @@ func parseSensorStdout(stdout string, declared map[string]bool, extractors []sen
 
 	// Métricas MDZ: último valor vence (map já sobrescreve).
 	for key, value := range metrics {
-		if !sensorChannelDeclared(declared, key) {
+		if !sensorChannelDeclaredStrict(declared, key, strict) {
 			continue
 		}
 		putSensorChannel(result.Channels, key, value)
+	}
+
+	// Metadados MDZ (String/DateTime/Enum): estritamente filtrados pelos declarados.
+	for key, value := range metaRaw {
+		if len(declaredMeta) == 0 {
+			continue
+		}
+		if _, ok := declaredMeta[strings.ToLower(strings.TrimSpace(key))]; !ok {
+			continue
+		}
+		trimmedVal := strings.TrimSpace(value)
+		if trimmedVal == "" {
+			continue
+		}
+		if len(trimmedVal) > 256 {
+			trimmedVal = trimmedVal[:256]
+		}
+		result.Meta[strings.TrimSpace(key)] = trimmedVal
 	}
 
 	// Extratores: aplicados na ordem declarada; o último que escrever no canal
@@ -349,13 +388,60 @@ func parseSensorStdout(stdout string, declared map[string]bool, extractors []sen
 		if !found {
 			continue
 		}
-		if !sensorChannelDeclared(declared, extractor.Channel) {
+		if !sensorChannelDeclaredStrict(declared, extractor.Channel, strict) {
 			continue
 		}
 		putSensorChannel(result.Channels, extractor.Channel, value*extractor.Scale)
 	}
 
+	if len(result.Meta) == 0 {
+		result.Meta = nil
+	}
+
 	return result
+}
+
+func sensorChannelDeclaredStrict(declared map[string]bool, channel string, strict bool) bool {
+	if len(declared) == 0 {
+		return !strict
+	}
+	if _, ok := declared[strings.ToLower(strings.TrimSpace(channel))]; ok {
+		return true
+	}
+	if _, ok := declared[channel]; ok {
+		return true
+	}
+	return false
+}
+
+// mergeMDZMetaLine processa "chave=valor".
+func mergeMDZMetaLine(payload string, meta map[string]string) {
+	pair := strings.SplitN(payload, "=", 2)
+	if len(pair) != 2 {
+		return
+	}
+	key := strings.TrimSpace(pair[0])
+	if key == "" {
+		return
+	}
+	meta[key] = strings.TrimSpace(pair[1])
+}
+
+// mergeMDZMetaJSON processa "MDZ_META_JSON: {"chave": "valor", ...}".
+func mergeMDZMetaJSON(payload string, meta map[string]string) {
+	trimmed := strings.TrimSpace(payload)
+	if trimmed == "" {
+		return
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return
+	}
+	for key, value := range parsed {
+		if str, ok := value.(string); ok {
+			meta[strings.TrimSpace(key)] = strings.TrimSpace(str)
+		}
+	}
 }
 
 // sensorChannelDeclared informa se o canal pode ser enviado. Conjunto vazio de

@@ -144,20 +144,31 @@ func buildSensorConfig(policy SensorPolicy, defaultInterval time.Duration) Senso
 		timeout = sensorMaxTimeout
 	}
 	declared := make(map[string]bool, len(policy.Channels))
+	declaredMeta := make(map[string]bool)
 	for _, channel := range policy.Channels {
 		key := strings.ToLower(strings.TrimSpace(channel.Key))
-		if key != "" {
+		if key == "" {
+			continue
+		}
+		if channel.Store != nil && !*channel.Store {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(channel.DataType)) {
+		case "string", "datetime", "enum":
+			declaredMeta[key] = true
+		default:
 			declared[key] = true
 		}
 	}
 	return SensorConfig{
-		Policy:           policy,
-		Interval:         interval,
-		Timeout:          timeout,
-		Jitter:           sensorJitterFor(policy.SensorID),
-		Options:          parseSensorOptions(policy.OptionsJSON),
-		Extractors:       parseSensorExtractors(policy.ExtractorsJSON),
-		DeclaredChannels: declared,
+		Policy:             policy,
+		Interval:           interval,
+		Timeout:            timeout,
+		Jitter:             sensorJitterFor(policy.SensorID),
+		Options:            parseSensorOptions(policy.OptionsJSON),
+		Extractors:         parseSensorExtractors(policy.ExtractorsJSON),
+		DeclaredChannels:   declared,
+		DeclaredMetaFields: declaredMeta,
 	}
 }
 
@@ -825,6 +836,7 @@ func (s *Service) runSensor(parent context.Context, cfg SensorConfig) {
 			DurationMs:      sensorInt(durationMs),
 			Measure:         collection.Measure,
 			Channels:        collection.Channels,
+			Meta:            collection.Meta,
 			Error:           collection.Err,
 			DeclaredStatus:  collection.DeclaredStatus,
 			DeclaredMessage: collection.DeclaredMessage,

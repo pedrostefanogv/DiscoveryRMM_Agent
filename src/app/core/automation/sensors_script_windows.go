@@ -3,25 +3,42 @@
 package automation
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 )
 
+const windowsScriptUTF8BOM = "\xef\xbb\xbf"
+
 func configureSensorProcessGroup(_ *exec.Cmd) {}
 
+// buildWindowsPowerShellFileCommand grava o script em um arquivo .ps1 temporário
+// e executa via -File, garantindo suporte real a param(...), exit codes ($LASTEXITCODE)
+// e encoding UTF-8 limpo (espelhando o .sh temporário do Linux).
+func buildWindowsPowerShellFileCommand(content string, arguments []string) (string, []string, bool, func(), error) {
+	stripped := strings.TrimPrefix(content, windowsScriptUTF8BOM)
+	// Garante saída UTF-8 sem poluir o stdout se o script já tiver param(...) no topo.
+	tmpFile, err := os.CreateTemp("", "discovery-sensor-*.ps1")
+	if err != nil {
+		return "", nil, false, nil, fmt.Errorf("falha ao criar script PowerShell temporario do sensor: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	_, writeErr := tmpFile.WriteString(stripped)
+	closeErr := tmpFile.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", nil, false, nil, fmt.Errorf("falha ao gravar script PowerShell temporario do sensor")
+	}
+
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	args := make([]string, 0, 7+len(arguments))
+	args = append(args, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", tmpPath)
+	args = append(args, arguments...)
+	return "powershell", args, true, cleanup, nil
+}
+
 // sensorScriptCommand monta executável + argumentos por tipo de script no Windows.
-//
-// Os "arguments" do OptionsJson são ANEXADOS ao comando: aqui o script chega ao
-// shell como TEXTO (-Command, /C ou -c), então não existe argv separado para o
-// conteúdo — anexar ao texto é a única forma de entregá-los:
-//   - PowerShell: -Command "<content> <arg1> <arg2>" (arg escapado; sem
-//     argumentos o texto é byte-a-byte o conteúdo, que é o caso comum);
-//   - cmd (/C): "<content> <arg1> <arg2>" com quoting defensivo;
-//   - Python: prefixo do interpretador RESOLVIDO + "-c <content>" + argv reais
-//     (não há shell no meio: os argumentos vão como elementos de argv mesmo).
-//
-// O último retorno (resolvedInterpreter) só é significativo para Python: false
-// significa que nenhum candidato passou na prova e o fallback "python" foi usado.
 func sensorScriptCommand(scriptType AutomationScriptType, content string, arguments []string) (string, []string, bool, error) {
 	switch scriptType {
 	case ScriptPowerShell:
@@ -37,16 +54,11 @@ func sensorScriptCommand(scriptType AutomationScriptType, content string, argume
 		}
 		return "cmd", []string{"/C", command}, true, nil
 	case ScriptPython:
-		// Reusa a resolução do executor (py -3, python3, caminhos comuns, stub da
-		// Microsoft Store rejeitado). "python" fixo quebrava em máquina onde só
-		// existe o launcher.
 		interpreter, resolved := resolvePythonInterpreter()
 		args := pythonCommandArgs(interpreter, content)
 		args = append(args, arguments...)
 		return interpreter.name, args, resolved, nil
 	default:
-		// Tipo desconhecido (servidor mais novo): cai em PowerShell, o shell
-		// padrão dos scripts do produto.
 		command := content
 		if len(arguments) > 0 {
 			command = content + " " + strings.Join(escapePowerShellArguments(arguments), " ")
@@ -56,6 +68,16 @@ func sensorScriptCommand(scriptType AutomationScriptType, content string, argume
 }
 
 func sensorScriptCommandWithCleanup(scriptType AutomationScriptType, content string, arguments []string) (string, []string, bool, func(), error) {
+	if scriptType == ScriptPowerShell || scriptType == "" {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(content, windowsScriptUTF8BOM))
+		// Compatibilidade: scriptblocks inline no formato "& { param(...) ... }"
+		// esperam argumentos anexados via -Command (no -File os args ficam em $args do arquivo).
+		if strings.HasPrefix(trimmed, "& {") || strings.HasPrefix(trimmed, "&{") {
+			executable, args, resolved, err := sensorScriptCommand(ScriptPowerShell, content, arguments)
+			return executable, args, resolved, nil, err
+		}
+		return buildWindowsPowerShellFileCommand(content, arguments)
+	}
 	executable, args, resolved, err := sensorScriptCommand(scriptType, content, arguments)
 	return executable, args, resolved, nil, err
 }

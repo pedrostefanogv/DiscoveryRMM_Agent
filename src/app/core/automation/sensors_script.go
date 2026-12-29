@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -296,6 +297,13 @@ func runSensorScript(ctx context.Context, cfg *SensorConfig) sensorCollection {
 
 	arguments := cfg.Options.Strings("arguments", "args")
 	envVars := sensorScriptEnvVars(cfg)
+	// Injeta variáveis de contrato MDZ_* sem colidir com envVars do usuário.
+	envVars = append(envVars,
+		"MDZ_TARGET="+strings.TrimSpace(cfg.Policy.Target),
+		"MDZ_OS="+runtime.GOOS,
+		"MDZ_SENSOR_KEY="+strings.TrimSpace(cfg.Policy.Key),
+		"MDZ_TIMEOUT_SEC="+strconv.Itoa(int(cfg.Timeout.Seconds())),
+	)
 
 	executable, args, resolvedInterpreter, cleanup, err := sensorScriptCommandWithCleanup(scriptType, content, arguments)
 	if err != nil {
@@ -306,7 +314,16 @@ func runSensorScript(ctx context.Context, cfg *SensorConfig) sensorCollection {
 	}
 
 	process := executeSensorProcess(ctx, executable, args, cfg.Timeout, envVars)
-	parsed := parseSensorStdout(process.Stdout, cfg.DeclaredChannels, cfg.Extractors)
+	parsed := parseSensorStdoutWithOptions(
+		process.Stdout,
+		cfg.DeclaredChannels,
+		cfg.DeclaredMetaFields,
+		cfg.Extractors,
+		cfg.Policy.StrictSchema,
+	)
+
+	captureMode := strings.ToLower(strings.TrimSpace(cfg.Options.String("captureOutput")))
+	suppressOutput := captureMode == "none"
 
 	measure := SensorMeasure{TimedOut: process.TimedOut}
 	// Timeout não tem exit code confiável (o processo foi morto): o servidor
@@ -314,16 +331,17 @@ func runSensorScript(ctx context.Context, cfg *SensorConfig) sensorCollection {
 	if !process.TimedOut {
 		measure.ExitCode = sensorInt(process.ExitCode)
 	}
-	if strings.TrimSpace(parsed.Output) != "" {
+	if !suppressOutput && strings.TrimSpace(parsed.Output) != "" {
 		measure.Stdout = sensorString(parsed.Output)
 	}
-	if strings.TrimSpace(process.Stderr) != "" {
+	if !suppressOutput && strings.TrimSpace(process.Stderr) != "" {
 		measure.Stderr = sensorString(process.Stderr)
 	}
 
 	collection := sensorCollection{
 		Measure:         measure,
 		Channels:        parsed.Channels,
+		Meta:            parsed.Meta,
 		DeclaredStatus:  parsed.Status,
 		DeclaredMessage: parsed.Message,
 	}

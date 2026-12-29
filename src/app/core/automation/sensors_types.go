@@ -114,11 +114,13 @@ func (t *SensorType) UnmarshalJSON(data []byte) error {
 }
 
 // SensorChannel é um canal numérico declarado pelo sensor. O agente usa apenas
-// a Key (filtro de canais extraídos de script) e IsPrimary (ordem de exibição).
+// a Key (filtro de canais extraídos de script), DataType, Store e IsPrimary.
 type SensorChannel struct {
 	Key       string `json:"key"`
 	Label     string `json:"label,omitempty"`
 	IsPrimary bool   `json:"isPrimary,omitempty"`
+	DataType  string `json:"dataType,omitempty"`
+	Store     *bool  `json:"store,omitempty"`
 }
 
 // SensorScriptRef é a referência (e, quando pedido no sync, o corpo) do script
@@ -146,6 +148,7 @@ type SensorPolicy struct {
 	TimeoutSeconds  int              `json:"timeoutSeconds"`
 	OptionsJSON     string           `json:"optionsJson,omitempty"`
 	Channels        []SensorChannel  `json:"channels"`
+	StrictSchema    bool             `json:"strictSchema,omitempty"`
 	ExtractorsJSON  string           `json:"extractorsJson,omitempty"`
 	ExitCodeMapJSON string           `json:"exitCodeMapJson,omitempty"`
 	Script          *SensorScriptRef `json:"script,omitempty"`
@@ -304,6 +307,9 @@ type SensorResult struct {
 	// Channels: canais já extraídos no agente (MDZ_METRIC/extratores). Para
 	// sensores built-in é opcional — o servidor deriva de Measure.
 	Channels map[string]float64 `json:"channels,omitempty"`
+	// Meta: campos não-numéricos declarados (String/DateTime/Enum), extraídos
+	// de MDZ_META / MDZ_META_JSON.
+	Meta map[string]string `json:"meta,omitempty"`
 	// Error é ERRO DE COLETA: o servidor marca Unknown + evento RunError.
 	Error string `json:"error,omitempty"`
 	// DeclaredStatus/DeclaredMessage são o que o PRÓPRIO script declarou no
@@ -359,9 +365,10 @@ type SensorConfig struct {
 	Jitter time.Duration
 	// Options/Extractors/DeclaredChannels são o OptionsJson/ExtractorsJson/
 	// Channels já parseados (parse uma vez por sync, não por coleta).
-	Options          sensorOptions
-	Extractors       []sensorExtractor
-	DeclaredChannels map[string]bool
+	Options            sensorOptions
+	Extractors         []sensorExtractor
+	DeclaredChannels   map[string]bool
+	DeclaredMetaFields map[string]bool
 }
 
 // sensorCollection é o produto bruto de UMA coleta para UM alvo. O runner
@@ -370,6 +377,7 @@ type sensorCollection struct {
 	TargetKey string
 	Measure   SensorMeasure
 	Channels  map[string]float64
+	Meta      map[string]string
 	// Err é erro de coleta (servidor marca Unknown + RunError). Diferente de
 	// uma leitura "ruim": para um volume inexistente, por exemplo, devolvemos
 	// medida vazia (o servidor decide Failing), não Err.
