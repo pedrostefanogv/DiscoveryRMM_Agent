@@ -258,28 +258,27 @@ func collectLinuxProcessCount() int {
 
 func collectLinuxCPUTemperature() (float64, bool) {
 	zones, err := filepath.Glob("/sys/class/thermal/thermal_zone*/temp")
-	if err != nil {
-		return -1, false
-	}
 	var maxC float64 = -1
-	for _, z := range zones {
-		raw, err := os.ReadFile(z)
-		if err != nil {
-			continue
-		}
-		milli, err := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
-		if err != nil || milli <= 0 {
-			continue
-		}
-		c := milli / 1000.0
-		if c > 0 && c < 130 && c > maxC {
-			maxC = c
+	if err == nil {
+		for _, z := range zones {
+			raw, err := os.ReadFile(z)
+			if err != nil {
+				continue
+			}
+			milli, err := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
+			if err != nil || milli <= 0 {
+				continue
+			}
+			c := milli / 1000.0
+			if c > 0 && c < 130 && c > maxC {
+				maxC = c
+			}
 		}
 	}
-	if maxC < 0 {
-		return -1, false
+	if maxC >= 0 {
+		return math.Round(maxC*10) / 10, true
 	}
-	return math.Round(maxC*10) / 10, true
+	return readLinuxHwmonTemperature("/sys/class/hwmon")
 }
 
 func collectLinuxLoggedUser(ctx context.Context) string {

@@ -34,18 +34,24 @@ func CollectPrimaryLoggedInUser() string {
 }
 
 func CollectPrimaryLoggedInUserSession() PrimaryLoggedInUser {
-	out, err := exec.Command("who").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "who")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
 	if err != nil {
 		return PrimaryLoggedInUser{}
 	}
-	sc := bufio.NewScanner(bytes.NewReader(out))
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) > 0 && fields[0] != "" {
-			return PrimaryLoggedInUser{User: fields[0], LogonAt: time.Now()}
-		}
+	now := time.Now()
+	sessions := parseWhoOutput(out, now)
+	if len(sessions) == 0 {
+		return PrimaryLoggedInUser{}
 	}
-	return PrimaryLoggedInUser{}
+	logonAt := sessions[0].LogonAt
+	if !sessions[0].HasTime {
+		logonAt = now
+	}
+	return PrimaryLoggedInUser{User: sessions[0].User, LogonAt: logonAt}
 }
 
 func readTrimmedFile(path string) string {
@@ -225,7 +231,7 @@ func (linuxCollector) CollectDisks(context.Context) ([]models.DiskInfo, []models
 			continue
 		}
 		seen[mount] = true
-		logical = append(logical, models.DiskInfo{
+		disk := models.DiskInfo{
 			Device:        mount,
 			Label:         dev,
 			FileSystem:    fsType,
@@ -233,8 +239,15 @@ func (linuxCollector) CollectDisks(context.Context) ([]models.DiskInfo, []models
 			SizeGB:        math.Round((float64(totalBytes)/bytesPerGB)*100) / 100,
 			FreeGB:        math.Round((float64(freeBytes)/bytesPerGB)*100) / 100,
 			FreeKnown:     true,
-			BootPartition: mount == "/" || mount == "/boot",
-		})
+			BootPartition: mount == "/" || mount == "/boot" || mount == "/boot/efi",
+		}
+		if st.Files > 0 {
+			totalInodes := st.Files
+			freeInodes := st.Ffree
+			disk.InodesTotal = &totalInodes
+			disk.InodesFree = &freeInodes
+		}
+		logical = append(logical, disk)
 	}
 	return nil, logical, nil
 }
@@ -368,27 +381,35 @@ func (linuxCollector) CollectScheduledTasks(context.Context) ([]models.Scheduled
 	return nil, nil
 }
 
-func (linuxCollector) CollectLoggedInUsers(context.Context) ([]models.LoggedInUser, error) {
-	out, err := exec.Command("who").Output()
+func (linuxCollector) CollectLoggedInUsers(ctx context.Context) ([]models.LoggedInUser, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	whoCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(whoCtx, "who")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, nil
 	}
-	var users []models.LoggedInUser
-	sc := bufio.NewScanner(bytes.NewReader(out))
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) == 0 {
-			continue
-		}
-		tty := ""
-		if len(fields) > 1 {
-			tty = fields[1]
+	now := time.Now()
+	sessions := parseWhoOutput(out, now)
+	if len(sessions) == 0 {
+		return nil, nil
+	}
+	users := make([]models.LoggedInUser, 0, len(sessions))
+	for _, s := range sessions {
+		loginUnix := int64(0)
+		if s.HasTime {
+			loginUnix = s.LogonAt.Unix()
 		}
 		users = append(users, models.LoggedInUser{
-			User: fields[0],
+			User: s.User,
 			Type: "ssh/console",
-			TTY:  tty,
-			Time: time.Now().Unix(),
+			TTY:  s.TTY,
+			Host: s.Host,
+			Time: loginUnix,
 		})
 	}
 	return users, nil

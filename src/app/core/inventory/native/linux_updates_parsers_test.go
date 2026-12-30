@@ -48,3 +48,36 @@ foo.x86_64               2.0-1.el9              appstream
 		t.Fatalf("unexpected second update: %+v", updates[1])
 	}
 }
+
+func TestParseYumCheckUpdate(t *testing.T) {
+	sample := `Loaded plugins: fastestmirror
+Loading mirror speeds from cached hostfile
+
+bash.x86_64    4.2.46-35.el7_9    updates
+`
+	updates := parseYumCheckUpdate(sample)
+	if len(updates) != 1 {
+		t.Fatalf("got %d updates, want 1: %+v", len(updates), updates)
+	}
+	if updates[0].Name != "bash.x86_64" || updates[0].Source != "yum" || updates[0].Repository != "updates" {
+		t.Fatalf("unexpected yum update: %+v", updates[0])
+	}
+}
+
+func TestParseZypperListUpdates(t *testing.T) {
+	sample := `Loading repository data...
+Reading installed packages...
+
+S | Repository  | Name    | Current Version | Available Version | Arch
+--+-------------+---------+-----------------+-------------------+-------
+v | repo-update | openssl | 3.1.4-1.1       | 3.1.4-2.1         | x86_64
+v | repo-update | curl    | 8.6.0-1.1       | 8.7.0-1.1         | x86_64
+`
+	updates := parseZypperListUpdates(sample)
+	if len(updates) != 2 {
+		t.Fatalf("got %d updates, want 2: %+v", len(updates), updates)
+	}
+	if updates[0].Name != "openssl" || updates[0].CurrentVersion != "3.1.4-1.1" || updates[0].AvailableVersion != "3.1.4-2.1" || updates[0].Source != "zypper" {
+		t.Fatalf("unexpected first zypper update: %+v", updates[0])
+	}
+}

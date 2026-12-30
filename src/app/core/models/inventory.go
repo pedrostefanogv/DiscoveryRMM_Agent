@@ -24,6 +24,25 @@ type InventoryReport struct {
 	StartupItems   []StartupItem       `json:"startupItems"`
 	ScheduledTasks []ScheduledTaskInfo `json:"scheduledTasks"`
 	Autoexec       []AutoexecItem      `json:"autoexec"`
+	UpdateStatus   *UpdateStatus       `json:"updateStatus,omitempty"`
+}
+
+// PendingUpdate represents a package upgrade available on the host (e.g. apt,
+// dnf, yum or zypper on Linux).
+type PendingUpdate struct {
+	Name             string `json:"name"`
+	CurrentVersion   string `json:"currentVersion,omitempty"`
+	AvailableVersion string `json:"availableVersion"`
+	Repository       string `json:"repository,omitempty"`
+	Source           string `json:"source"`
+}
+
+// UpdateStatus summarizes pending reboot state and available package updates.
+type UpdateStatus struct {
+	PendingReboot bool            `json:"pendingReboot"`
+	RebootReason  string          `json:"rebootReason,omitempty"`
+	Updates       []PendingUpdate `json:"updates,omitempty"`
+	Source        string          `json:"source,omitempty"`
 }
 
 type NetworkConnectionsReport struct {
@@ -328,6 +347,10 @@ type DiskInfo struct {
 	TemperatureC       *int   `json:"temperatureC,omitempty"`
 	PowerOnHours       *int   `json:"powerOnHours,omitempty"`
 	ReallocatedSectors *int   `json:"reallocatedSectors,omitempty"`
+
+	// ── Inodes (opcional; preenchido no Linux via Statfs) ──
+	InodesTotal *uint64 `json:"inodesTotal,omitempty"`
+	InodesFree  *uint64 `json:"inodesFree,omitempty"`
 }
 
 type NetworkInfo struct {

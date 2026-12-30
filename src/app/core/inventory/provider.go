@@ -378,6 +378,7 @@ func (p *Provider) collectWithNative(ctx context.Context) (models.InventoryRepor
 		Software:       software,
 		StartupItems:   startupItems,
 		ScheduledTasks: scheduledTasks,
+		UpdateStatus:   collectLinuxUpdateStatus(ctx),
 	}
 
 	if len(report.Disks) == 0 {

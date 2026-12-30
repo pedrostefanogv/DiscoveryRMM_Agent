@@ -1,6 +1,12 @@
 package inventory
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"discovery/app/core/inventory/native"
+)
 
 func TestParseLinuxLoadAvg(t *testing.T) {
 	l1, l5, l15, ok := parseLinuxLoadAvg("0.42 0.37 0.31 2/512 12345\n")
@@ -137,5 +143,143 @@ func TestParseAndComputeLinuxDiskStatsDelta(t *testing.T) {
 	// Invalid previous sample guard.
 	if _, _, _, ok := computeLinuxDiskIODelta(linuxDiskStatSample{}, s2, 2000); ok {
 		t.Fatal("expected ok=false on invalid prev sample")
+	}
+}
+
+func TestIsLinuxVirtualBlockDevice(t *testing.T) {
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"dm-0", true},
+		{"dm-12", true},
+		{"dm-", false},
+		{"dm-abc", false},
+		{"md0", true},
+		{"md127", true},
+		{"md", false},
+		{"sda", false},
+		{"loop0", false},
+	}
+	for _, tc := range cases {
+		if got := isLinuxVirtualBlockDevice(tc.name); got != tc.want {
+			t.Errorf("isLinuxVirtualBlockDevice(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestParseLinuxDiskStatsVirtualFallback(t *testing.T) {
+	// When only dm-*/md* exist, parseLinuxDiskStats uses them.
+	onlyVirtual := ` 253       0 dm-0 100 0 2000 400 50 0 1000 600 0 500 1000
+   9       0 md0 20 0 400 50 10 0 200 50 0 100 100
+`
+	s, ok := parseLinuxDiskStats(onlyVirtual)
+	if !ok {
+		t.Fatal("expected ok=true when only dm-/md devices exist")
+	}
+	if len(s.devices) != 2 {
+		t.Fatalf("got %d devices, want 2: %+v", len(s.devices), s.devices)
+	}
+	if _, hasDM := s.devices["dm-0"]; !hasDM {
+		t.Fatal("expected dm-0 in fallback devices")
+	}
+	if _, hasMD := s.devices["md0"]; !hasMD {
+		t.Fatal("expected md0 in fallback devices")
+	}
+
+	// When physical primary disks are also present, dm-/md are excluded to avoid double-counting.
+	mixed := `   8       0 sda 100 0 2000 400 50 0 1000 600 0 500 1000
+ 253       0 dm-0 100 0 2000 400 50 0 1000 600 0 500 1000
+   9       0 md0 20 0 400 50 10 0 200 50 0 100 100
+`
+	sm, ok := parseLinuxDiskStats(mixed)
+	if !ok {
+		t.Fatal("expected ok=true for mixed diskstats")
+	}
+	if len(sm.devices) != 1 {
+		t.Fatalf("expected only primary device sda, got %+v", sm.devices)
+	}
+	if _, hasSDA := sm.devices["sda"]; !hasSDA {
+		t.Fatal("expected sda in mixed devices")
+	}
+}
+
+func TestReadLinuxHwmonTemperature(t *testing.T) {
+	base := t.TempDir()
+
+	writeSensor := func(dirName, driver string, temps map[string]string) {
+		t.Helper()
+		dir := filepath.Join(base, dirName)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if driver != "" {
+			if err := os.WriteFile(filepath.Join(dir, "name"), []byte(driver+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for file, val := range temps {
+			if err := os.WriteFile(filepath.Join(dir, file), []byte(val+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Generic sensor is hotter, but preferred CPU driver (coretemp) wins.
+	writeSensor("hwmon0", "nvme", map[string]string{"temp1_input": "72000"})
+	writeSensor("hwmon1", "coretemp", map[string]string{
+		"temp1_input": "54000",
+		"temp2_input": "61500",
+		"temp3_input": "200000", // out of range, ignored
+	})
+
+	temp, ok := readLinuxHwmonTemperature(base)
+	if !ok || temp != 61.5 {
+		t.Fatalf("got (%v, %v), want (61.5, true)", temp, ok)
+	}
+
+	// When no preferred driver exists, falls back to generic hwmon.
+	fallbackDir := t.TempDir()
+	h0 := filepath.Join(fallbackDir, "hwmon0")
+	if err := os.MkdirAll(h0, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h0, "name"), []byte("pch_cannonlake\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h0, "temp1_input"), []byte("48250\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	temp, ok = readLinuxHwmonTemperature(fallbackDir)
+	if !ok || temp != 48.3 {
+		t.Fatalf("got (%v, %v), want (48.3, true)", temp, ok)
+	}
+
+	// Missing directory is fail-soft.
+	if _, ok := readLinuxHwmonTemperature(filepath.Join(base, "does-not-exist")); ok {
+		t.Fatal("expected ok=false for missing hwmon directory")
+	}
+}
+
+func TestMapNativeLinuxUpdateStatus(t *testing.T) {
+	if got := mapNativeLinuxUpdateStatus(native.LinuxUpdateStatus{}); got != nil {
+		t.Fatalf("expected nil for empty status, got %+v", got)
+	}
+	mapped := mapNativeLinuxUpdateStatus(native.LinuxUpdateStatus{
+		PendingReboot: true,
+		RebootReason:  "/var/run/reboot-required",
+		Source:        "apt",
+		Updates: []native.LinuxPendingUpdate{
+			{
+				Name:             "openssl",
+				CurrentVersion:   "3.0.1",
+				AvailableVersion: "3.0.2",
+				Repository:       "noble-updates",
+				Source:           "apt",
+			},
+		},
+	})
+	if mapped == nil || !mapped.PendingReboot || mapped.Source != "apt" || len(mapped.Updates) != 1 || mapped.Updates[0].Name != "openssl" {
+		t.Fatalf("unexpected mapped status: %+v", mapped)
 	}
 }

@@ -2,6 +2,8 @@ package inventory
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -115,6 +117,84 @@ func isLinuxPrimaryBlockDevice(name string) bool {
 	return false
 }
 
+// isLinuxVirtualBlockDevice reports whether a /proc/diskstats device name is a
+// device-mapper (dm-*) or software RAID (md*) virtual block device. These are
+// only used as a fallback when no primary physical block devices are present to
+// avoid double-counting.
+func isLinuxVirtualBlockDevice(name string) bool {
+	if strings.HasPrefix(name, "dm-") && isAllDigits(name[len("dm-"):]) {
+		return true
+	}
+	if strings.HasPrefix(name, "md") && isAllDigits(name[len("md"):]) {
+		return true
+	}
+	return false
+}
+
+// preferredLinuxHwmonDrivers lists hwmon sensor names that correspond to CPU
+// package/core temperatures, checked before falling back to other hwmon sensors.
+var preferredLinuxHwmonDrivers = map[string]bool{
+	"coretemp":    true,
+	"k10temp":     true,
+	"zenpower":    true,
+	"cpu_thermal": true,
+	"acpitz":      true,
+}
+
+// readLinuxHwmonTemperature scans <baseDir>/hwmon*/temp*_input (typically
+// /sys/class/hwmon) and returns the maximum plausible CPU temperature (°C).
+// Preferred CPU drivers (coretemp, k10temp, zenpower, cpu_thermal, acpitz) take
+// precedence over generic hwmon sensors.
+func readLinuxHwmonTemperature(baseDir string) (float64, bool) {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return -1, false
+	}
+	var preferredMax float64 = -1
+	var fallbackMax float64 = -1
+
+	for _, e := range entries {
+		dir := filepath.Join(baseDir, e.Name())
+		nameBytes, _ := os.ReadFile(filepath.Join(dir, "name"))
+		driver := strings.ToLower(strings.TrimSpace(string(nameBytes)))
+		isPreferred := preferredLinuxHwmonDrivers[driver]
+
+		inputs, err := filepath.Glob(filepath.Join(dir, "temp*_input"))
+		if err != nil {
+			continue
+		}
+		for _, p := range inputs {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				continue
+			}
+			milli, err := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
+			if err != nil || milli <= 0 {
+				continue
+			}
+			c := milli / 1000.0
+			if c <= 0 || c >= 130 {
+				continue
+			}
+			if isPreferred {
+				if c > preferredMax {
+					preferredMax = c
+				}
+			} else if c > fallbackMax {
+				fallbackMax = c
+			}
+		}
+	}
+
+	if preferredMax >= 0 {
+		return math.Round(preferredMax*10) / 10, true
+	}
+	if fallbackMax >= 0 {
+		return math.Round(fallbackMax*10) / 10, true
+	}
+	return -1, false
+}
+
 func isAllDigits(s string) bool {
 	if s == "" {
 		return false
@@ -142,14 +222,17 @@ func isFiniteNonNegative(v float64) bool {
 //	10: time spent writing (ms) — cumulative request duration (can exceed wall clock!)
 //	12: time spent doing I/Os (ms) — wall-clock busy time (io_ticks, max elapsedMs/device)
 func parseLinuxDiskStats(raw string) (linuxDiskStatSample, bool) {
-	devices := make(map[string]linuxDiskDeviceStat)
+	primary := make(map[string]linuxDiskDeviceStat)
+	virtual := make(map[string]linuxDiskDeviceStat)
 	for _, line := range strings.Split(raw, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 13 {
 			continue
 		}
 		name := fields[2]
-		if !isLinuxPrimaryBlockDevice(name) {
+		isPrimary := isLinuxPrimaryBlockDevice(name)
+		isVirtual := !isPrimary && isLinuxVirtualBlockDevice(name)
+		if !isPrimary && !isVirtual {
 			continue
 		}
 		reads, errR := strconv.ParseUint(fields[3], 10, 64)
@@ -160,13 +243,22 @@ func parseLinuxDiskStats(raw string) (linuxDiskStatSample, bool) {
 		if errR != nil || errRM != nil || errW != nil || errWM != nil || errIO != nil {
 			continue
 		}
-		devices[name] = linuxDiskDeviceStat{
+		stat := linuxDiskDeviceStat{
 			readsCompleted:  reads,
 			writesCompleted: writes,
 			readMs:          readMs,
 			writeMs:         writeMs,
 			ioMs:            ioMs,
 		}
+		if isPrimary {
+			primary[name] = stat
+		} else {
+			virtual[name] = stat
+		}
+	}
+	devices := primary
+	if len(devices) == 0 {
+		devices = virtual
 	}
 	if len(devices) == 0 {
 		return linuxDiskStatSample{}, false

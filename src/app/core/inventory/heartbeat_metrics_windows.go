@@ -20,8 +20,9 @@ type memoryStatusEx struct {
 	ullAvailExtendedVirtual uint64
 }
 
-// collectWindowsMemoryNative reads memory metrics from GlobalMemoryStatusEx.
-func collectWindowsMemoryNative() (float64, float64, float64, bool) {
+// readWindowsMemoryStatusEx invokes GlobalMemoryStatusEx and returns the
+// populated memoryStatusEx struct.
+func readWindowsMemoryStatusEx() (memoryStatusEx, bool) {
 	kernel32 := syscall.NewLazyDLL("kernel32.dll")
 	globalMemoryStatusEx := kernel32.NewProc("GlobalMemoryStatusEx")
 
@@ -30,10 +31,15 @@ func collectWindowsMemoryNative() (float64, float64, float64, bool) {
 
 	r, _, _ := globalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&ms)))
 	if r == 0 {
-		return -1, -1, -1, false
+		return memoryStatusEx{}, false
 	}
+	return ms, true
+}
 
-	if ms.ullTotalPhys == 0 {
+// collectWindowsMemoryNative reads physical memory metrics from GlobalMemoryStatusEx.
+func collectWindowsMemoryNative() (float64, float64, float64, bool) {
+	ms, ok := readWindowsMemoryStatusEx()
+	if !ok || ms.ullTotalPhys == 0 {
 		return -1, -1, -1, false
 	}
 
@@ -43,6 +49,29 @@ func collectWindowsMemoryNative() (float64, float64, float64, bool) {
 	if usedBytes < 0 {
 		usedBytes = 0
 	}
+
+	totalGB := totalBytes / (1024.0 * 1024.0 * 1024.0)
+	usedGB := usedBytes / (1024.0 * 1024.0 * 1024.0)
+	percent := (usedBytes * 100.0) / totalBytes
+
+	return normalizeHeartbeatGigabytes(totalGB), normalizeHeartbeatGigabytes(usedGB), normalizeHeartbeatPercent(percent), true
+}
+
+// collectWindowsPageFileNative reads commit/pagefile usage (ullTotalPageFile /
+// ullAvailPageFile) from GlobalMemoryStatusEx without altering the signature of
+// collectWindowsMemoryNative. Returns (totalGB, usedGB, percent, ok).
+func collectWindowsPageFileNative() (float64, float64, float64, bool) {
+	ms, ok := readWindowsMemoryStatusEx()
+	if !ok || ms.ullTotalPageFile == 0 {
+		return -1, -1, -1, false
+	}
+
+	totalBytes := float64(ms.ullTotalPageFile)
+	availBytes := float64(ms.ullAvailPageFile)
+	if availBytes > totalBytes {
+		availBytes = totalBytes
+	}
+	usedBytes := totalBytes - availBytes
 
 	totalGB := totalBytes / (1024.0 * 1024.0 * 1024.0)
 	usedGB := usedBytes / (1024.0 * 1024.0 * 1024.0)

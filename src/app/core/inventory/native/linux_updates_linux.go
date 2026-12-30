@@ -86,6 +86,36 @@ func CollectLinuxPendingUpdates(ctx context.Context) ([]LinuxPendingUpdate, stri
 		return nil, ""
 	}
 
+	if yumBin, err := exec.LookPath("yum"); err == nil {
+		runCtx, cancel := context.WithTimeout(ctx, linuxPendingUpdatesTimeout)
+		defer cancel()
+
+		cmd := exec.CommandContext(runCtx, yumBin, "check-update", "-q")
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		out, runErr := cmd.Output()
+		if runErr == nil {
+			return nil, "yum"
+		}
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 100 {
+			return parseYumCheckUpdate(string(out)), "yum"
+		}
+		return nil, ""
+	}
+
+	if zypperBin, err := exec.LookPath("zypper"); err == nil {
+		runCtx, cancel := context.WithTimeout(ctx, linuxPendingUpdatesTimeout)
+		defer cancel()
+
+		cmd := exec.CommandContext(runCtx, zypperBin, "--non-interactive", "list-updates")
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		out, runErr := cmd.Output()
+		if runErr == nil {
+			return parseZypperListUpdates(string(out)), "zypper"
+		}
+		return nil, ""
+	}
+
 	return nil, ""
 }
 
