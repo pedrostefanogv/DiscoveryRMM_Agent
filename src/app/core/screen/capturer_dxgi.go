@@ -280,8 +280,10 @@ type dxgiCapturer struct {
 	// era um make([]byte, w*h*bpp) por frame — ~8 MB SDR / ~16 MB HDR @1080p
 	// a 30fps). c.mu protege o acesso; o consumidor copia antes do próximo
 	// acquire (mesmo contrato dos demais capturers).
-	frameBuf      []byte
-	forceFullCopy atomic.Bool
+	frameBuf            []byte
+	forceFullCopy       atomic.Bool
+	realDxgiFrames      atomic.Int64
+	consecutiveTimeouts atomic.Int32
 
 	mu     sync.Mutex
 	closed bool
@@ -568,13 +570,20 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 	var fi dxgiOutduplFrameInfo
 	var res unsafe.Pointer
 
+	// Timeout curto (16ms) no 1º frame ou pedido de keyframe evita esperar 200ms
+	// antes do snapshot GDI quando a tela está parada ou em VM sem DWM present.
+	timeoutMs := uintptr(200)
+	if !c.firstFrameDelivered || c.forceFullCopy.Load() {
+		timeoutMs = 16
+	}
 	hr, _, _ := comCall(c.duplication, slotDupAcquireNextFrame,
-		uintptr(200),
+		timeoutMs,
 		uintptr(unsafe.Pointer(&fi)),
 		uintptr(unsafe.Pointer(&res)),
 	)
 
 	if uint32(hr) == DXGI_ERROR_WAIT_TIMEOUT {
+		c.consecutiveTimeouts.Add(1)
 		// Garante 1º frame imediato em desktop 100% estático (evita deadlock
 		// quando o viewer pede keyframe antes de qualquer Present do DWM).
 		if !c.firstFrameDelivered || c.forceFullCopy.Load() {
@@ -758,6 +767,8 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 		c.calib.apply(frame)
 	}
 	c.firstFrameDelivered = true
+	c.realDxgiFrames.Add(1)
+	c.consecutiveTimeouts.Store(0)
 	return frame, nil
 }
 
@@ -1190,7 +1201,14 @@ func (c *dxgiCapturer) captureFirstFrameGDI() (*Frame, error) {
 	}, nil
 }
 
+// DXGIHealth informa quantos frames DXGI reais foram entregues e quantos
+// timeouts consecutivos ocorreram (para auto-fallback em VMs/displays virtuais).
+func (c *dxgiCapturer) DXGIHealth() (int64, int) {
+	return c.realDxgiFrames.Load(), int(c.consecutiveTimeouts.Load())
+}
+
 func (c *dxgiCapturer) Name() string { return "dxgi" }
 
 var _ Capturer = (*dxgiCapturer)(nil)
 var _ MoveRectsReporter = (*dxgiCapturer)(nil)
+var _ DXGIHealthReporter = (*dxgiCapturer)(nil)

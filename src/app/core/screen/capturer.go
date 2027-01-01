@@ -124,6 +124,14 @@ type HardwareDirtyRectsReporter interface {
 	HasHardwareDirtyRects() bool
 }
 
+// DXGIHealthReporter permite detectar outputs DXGI "mudos" (comum em VMs
+// Proxmox/VirtIO/QXL ou displays virtuais onde DuplicateOutput abre com S_OK
+// mas AcquireNextFrame retorna WAIT_TIMEOUT indefinidamente) para alternar
+// automaticamente para GDI + DirtyDetector 32x32.
+type DXGIHealthReporter interface {
+	DXGIHealth() (realFrames int64, consecutiveTimeouts int)
+}
+
 // MoveRect representa uma cópia de região na própria tela (scroll de janela,
 // arrasto), vinda do DXGI GetFrameMoveRects. Em vez de recomprimir os pixels
 // que o viewer já possui no <canvas>, enviamos apenas 12 bytes de comando.

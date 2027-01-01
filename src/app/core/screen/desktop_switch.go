@@ -23,6 +23,7 @@ import (
 
 var (
 	procOpenInputDesktop          = user32DLL.NewProc("OpenInputDesktop")
+	procGetThreadDesktop          = user32DLL.NewProc("GetThreadDesktop")
 	procCloseDesktop              = user32DLL.NewProc("CloseDesktop")
 	procSetThreadDesktop          = user32DLL.NewProc("SetThreadDesktop")
 	procGetUserObjectInformationW = user32DLL.NewProc("GetUserObjectInformationW")
@@ -86,10 +87,35 @@ func CheckDesktopSwitch() (bool, error) {
 	}
 	name := windows.UTF16ToString(buf[:])
 
-	// Anexa o thread ao desktop ativo — necessário para captura e SendInput
-	// funcionarem no desktop correto (logon, UAC, Default).
-	if ret, _, setErr := procSetThreadDesktop.Call(h); ret == 0 {
-		return false, fmt.Errorf("SetThreadDesktop falhou: %v", setErr)
+	// Só chama SetThreadDesktop se o desktop atual do thread diferir do input
+	// desktop ativo. Em threads com janela/hook já no desktop "Default",
+	// SetThreadDesktop falha com ERROR_BUSY ("The requested resource is in use").
+	curDesktop, _, _ := procGetThreadDesktop.Call(uintptr(tid))
+	needSet := true
+	if curDesktop != 0 {
+		var curBuf [256]uint16
+		var curNeeded uint32
+		if okCur, _, _ := procGetUserObjectInformationW.Call(
+			curDesktop,
+			UOI_NAME,
+			uintptr(unsafe.Pointer(&curBuf[0])),
+			uintptr(len(curBuf)*2),
+			uintptr(unsafe.Pointer(&curNeeded)),
+		); okCur != 0 {
+			curName := windows.UTF16ToString(curBuf[:])
+			if strings.EqualFold(curName, name) {
+				needSet = false
+			}
+		}
+	}
+	if needSet {
+		if ret, _, setErr := procSetThreadDesktop.Call(h); ret == 0 {
+			// Atualiza timestamp para respeitar throttle de 250ms e evitar spam de log.
+			threadDesktopMu.Lock()
+			threadDesktopStates[tid] = threadDesktopState{name: name, checkedAt: now}
+			threadDesktopMu.Unlock()
+			return false, fmt.Errorf("SetThreadDesktop falhou: %v", setErr)
+		}
 	}
 
 	threadDesktopMu.Lock()

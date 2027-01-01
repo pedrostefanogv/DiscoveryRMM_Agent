@@ -224,6 +224,7 @@ type SessionScreen struct {
 	congestedPauseUntilMs atomic.Int64
 	lastSentLowQ          atomic.Bool
 	stillRefineNeeded     atomic.Bool
+	dxgiSilentDead        atomic.Bool // true quando DXGI abre mas só retorna WAIT_TIMEOUT (VM/Proxmox)
 
 	// Estatisticas para log/metrics
 	lastLogTime     time.Time
@@ -1373,7 +1374,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			s.capturerMu.Unlock()
 			if screen.IsSecureDesktop() && usingDXGI {
 				s.swapCapturer("gdi", "troca imediata para desktop seguro (UAC/Winlogon)")
-			} else if !screen.IsSecureDesktop() && !usingDXGI {
+			} else if !screen.IsSecureDesktop() && !usingDXGI && !s.dxgiSilentDead.Load() {
 				s.swapCapturer("dxgi", "retorno do desktop seguro para Default")
 			}
 		}
@@ -1470,8 +1471,8 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		cap := s.currentCapturer()
 		if cap == nil {
 			// Capturer anterior foi fechado e a recriação falhou: tenta recriar limpamente.
-			if screen.IsSecureDesktop() {
-				s.swapCapturer("gdi", "recriação após capturer nil em desktop seguro")
+			if screen.IsSecureDesktop() || s.dxgiSilentDead.Load() {
+				s.swapCapturer("gdi", "recriação após capturer nil em desktop seguro/VM")
 			} else {
 				s.swapCapturer("dxgi", "recriação após capturer nil")
 			}
@@ -1660,6 +1661,18 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			if errors.Is(err, screen.ErrNoNewFrame) || err.Error() == "timeout" {
 				totalIdle++
 				consecutiveIdle++
+				// Detecta DXGI "mudo" (comum em VMs Proxmox/VirtIO/QXL): abre sem erro
+				// mas nunca entrega um frame DXGI real (100% WAIT_TIMEOUT). Após 6
+				// timeouts (~1.2s) com 0 frames reais, alterna imediatamente para GDI
+				// (BitBlt ~3ms + DirtyDetector 32x32 tiles em ~1ms).
+				if hr, ok := cap.(screen.DXGIHealthReporter); ok {
+					realFrames, timeouts := hr.DXGIHealth()
+					if realFrames == 0 && timeouts >= 6 {
+						s.dxgiSilentDead.Store(true)
+						s.swapCapturer("gdi", "DXGI sem frames reais (VM/display virtual) — alternando para GDI + tiles")
+						continue
+					}
+				}
 				curRtpMime := ""
 				if s.webrtcVideoCodecFn != nil {
 					curRtpMime = s.webrtcVideoCodecFn()
@@ -1972,13 +1985,15 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			}
 			totalIdle++
 			consecutiveIdle++
+			idleSleep := 33 * time.Millisecond
 			if consecutiveIdle > deepIdleThreshold {
-				if !sleepOrStop(ctx, s.stopCh, idleDelay*2) {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					return nil
+				idleSleep = idleDelay * 2
+			}
+			if !sleepOrStop(ctx, s.stopCh, idleSleep) {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
+				return nil
 			}
 			continue
 		}
@@ -2138,10 +2153,14 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 
 		// ── Throttle real por FPS ──
 		// curFps vem de q.EffectiveFps(): >0 = FPS máximo; 0 = sem limite.
-		// Sem throttle, o agent captura o mais rápido possível (bug: enviava
-		// mais frames que o definido). Aqui limitamos a taxa de captura.
-		if curFps > 0 {
-			frameInterval := time.Second / time.Duration(curFps)
+		// Em GDI (!hwDirtyRects), BitBlt não bloqueia como DXGI: quando curFps==0,
+		// aplicamos teto suave de 25 FPS para manter fluidez sem saturar CPU.
+		effectiveLoopFps := curFps
+		if effectiveLoopFps <= 0 && !s.hwDirtyRects {
+			effectiveLoopFps = 25
+		}
+		if effectiveLoopFps > 0 {
+			frameInterval := time.Second / time.Duration(effectiveLoopFps)
 			elapsed := time.Since(loopStart)
 			if elapsed < frameInterval {
 				select {
