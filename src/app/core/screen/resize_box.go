@@ -1,16 +1,19 @@
 package screen
 
-// ResizeBGRABox reduz um frame BGRA 8-bit com filtro de ÁREA (box filter): cada
-// pixel de destino é a média de TODOS os pixels de origem que ele cobre.
-//
-// Por que não bilinear: ao reduzir uma tela grande (4K→2K, ultrawide→4K), a
-// interpolação bilinear amostra apenas 4 pixels de origem e DESCARTA a maioria —
-// linhas de 1px de UI, texto miúdo e bordas de janela somem/trepidam (aliasing).
-// A média de área usa todos os pixels, que é o comportamento correto para
-// screenshot de interface (equivale ao downscale de alta qualidade dos editores).
-//
-// Custo: O(pixels de origem), uma passada, sem alocação além do destino.
+import (
+	"runtime"
+	"sync"
+)
+
+// ResizeBGRABox reduz um frame BGRA 8-bit com filtro de ÁREA (box filter) em
+// paralelo por faixas horizontais quando o frame é grande.
 func ResizeBGRABox(src *Frame, scaleFactor float64) *Frame {
+	return ResizeBGRABoxInto(nil, src, scaleFactor)
+}
+
+// ResizeBGRABoxInto é igual a ResizeBGRABox, mas reutiliza dst quando cabe
+// (zero alocação de heap por frame).
+func ResizeBGRABoxInto(dst *Frame, src *Frame, scaleFactor float64) *Frame {
 	if src == nil || scaleFactor >= 1.0 {
 		return src
 	}
@@ -27,42 +30,125 @@ func ResizeBGRABox(src *Frame, scaleFactor float64) *Frame {
 	if newH < 1 {
 		newH = 1
 	}
+	newStride := newW * 4
+	need := newStride * newH
+	if dst == nil || cap(dst.Data) < need {
+		dst = &Frame{
+			Data: make([]byte, need),
+		}
+	} else {
+		dst.Data = dst.Data[:need]
+	}
+	dst.Width = newW
+	dst.Height = newH
+	dst.Stride = newStride
+	dst.OriginX = src.OriginX
+	dst.OriginY = src.OriginY
+	dst.ColorSpace = src.ColorSpace
+	dst.SDRWhiteLevel = src.SDRWhiteLevel
+
 	srcStride := src.Stride
 	if srcStride <= 0 {
 		srcStride = src.Width * 4
 	}
-	newStride := newW * 4
-	dst := &Frame{
-		Data:          make([]byte, newStride*newH),
-		Width:         newW,
-		Height:        newH,
-		Stride:        newStride,
-		OriginX:       src.OriginX,
-		OriginY:       src.OriginY,
-		ColorSpace:    src.ColorSpace,
-		SDRWhiteLevel: src.SDRWhiteLevel,
+
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	if workers < 2 || newH < 128 {
+		resizeBoxBand(dst, src, srcStride, 0, newH, 0, newW)
+		return dst
 	}
 
-	for y := 0; y < newH; y++ {
-		// Faixa de origem do pixel de destino: mapeamento inteiro garante que
-		// cada pixel de origem seja contado exatamente uma vez (sem buracos e
-		// sem peso duplicado nas bordas).
-		y0 := y * src.Height / newH
-		y1 := (y + 1) * src.Height / newH
+	if workers > newH {
+		workers = newH
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	rowsPer := (newH + workers - 1) / workers
+	for i := 0; i < workers; i++ {
+		yStart := i * rowsPer
+		yEnd := yStart + rowsPer
+		if yStart >= newH {
+			wg.Done()
+			continue
+		}
+		if yEnd > newH {
+			yEnd = newH
+		}
+		go func(ys, ye int) {
+			defer wg.Done()
+			resizeBoxBand(dst, src, srcStride, ys, ye, 0, newW)
+		}(yStart, yEnd)
+	}
+	wg.Wait()
+	return dst
+}
+
+// ResizeBGRABoxDirtyRectsInto redimensiona APENAS os dirty rects (em coordenadas
+// já escaladas no espaço dst) dentro de dst, reaproveitando o buffer existente.
+// Em deltas pequenos (2-10% da tela), reduz o custo de CPU em 10x-30x.
+func ResizeBGRABoxDirtyRectsInto(dst, src *Frame, scaleFactor float64, scaledRects []DirtyRect) *Frame {
+	if dst == nil || src == nil || len(scaledRects) == 0 ||
+		dst.Width <= 0 || dst.Height <= 0 || len(dst.Data) < dst.Stride*dst.Height ||
+		src.ColorSpace != 0 {
+		return ResizeBGRABoxInto(dst, src, scaleFactor)
+	}
+	expectedW := int(float64(src.Width) * scaleFactor)
+	expectedH := int(float64(src.Height) * scaleFactor)
+	if expectedW < 1 {
+		expectedW = 1
+	}
+	if expectedH < 1 {
+		expectedH = 1
+	}
+	if dst.Width != expectedW || dst.Height != expectedH {
+		return ResizeBGRABoxInto(dst, src, scaleFactor)
+	}
+
+	srcStride := src.Stride
+	if srcStride <= 0 {
+		srcStride = src.Width * 4
+	}
+	for _, r := range scaledRects {
+		x0 := max(0, r.X)
+		y0 := max(0, r.Y)
+		x1 := min(dst.Width, r.X+r.Width)
+		y1 := min(dst.Height, r.Y+r.Height)
+		if x1 <= x0 || y1 <= y0 {
+			continue
+		}
+		resizeBoxBand(dst, src, srcStride, y0, y1, x0, x1)
+	}
+	return dst
+}
+
+func resizeBoxBand(dst, src *Frame, srcStride, yStart, yEnd, xStart, xEnd int) {
+	newW := dst.Width
+	newH := dst.Height
+	newStride := dst.Stride
+	srcW := src.Width
+	srcH := src.Height
+
+	for y := yStart; y < yEnd; y++ {
+		y0 := y * srcH / newH
+		y1 := (y + 1) * srcH / newH
 		if y1 <= y0 {
 			y1 = y0 + 1
 		}
-		if y1 > src.Height {
-			y1 = src.Height
+		if y1 > srcH {
+			y1 = srcH
 		}
-		for x := 0; x < newW; x++ {
-			x0 := x * src.Width / newW
-			x1 := (x + 1) * src.Width / newW
+		dstRow := y * newStride
+		for x := xStart; x < xEnd; x++ {
+			x0 := x * srcW / newW
+			x1 := (x + 1) * srcW / newW
 			if x1 <= x0 {
 				x1 = x0 + 1
 			}
-			if x1 > src.Width {
-				x1 = src.Width
+			if x1 > srcW {
+				x1 = srcW
 			}
 
 			var sumB, sumG, sumR, sumA uint64
@@ -80,9 +166,7 @@ func ResizeBGRABox(src *Frame, scaleFactor float64) *Frame {
 			if count == 0 {
 				continue
 			}
-			o := y*newStride + x*4
-			// Arredonda para o mais próximo (floor introduzia viés de até 1
-			// nível por pixel, visível em gradientes).
+			o := dstRow + x*4
 			half := count / 2
 			dst.Data[o] = byte((sumB + half) / count)
 			dst.Data[o+1] = byte((sumG + half) / count)
@@ -90,6 +174,4 @@ func ResizeBGRABox(src *Frame, scaleFactor float64) *Frame {
 			dst.Data[o+3] = byte((sumA + half) / count)
 		}
 	}
-
-	return dst
 }

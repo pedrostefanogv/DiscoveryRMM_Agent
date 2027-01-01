@@ -736,7 +736,7 @@ var iceGatheringTimeout = 1500 * time.Millisecond
 // O negociado real é min(anúncio local, anúncio do viewer); se o viewer anunciar
 // menos, o pion devolve erro no Send e o fallback para NATS continua valendo.
 const (
-	maxWebRtcMediaBufferedBytes = 512 * 1024
+	maxWebRtcMediaBufferedBytes = 1536 * 1024 // 1.5 MB: evita aborto de FRAG em keyframes WebP
 	sctpMaxMessageBytes         = 256 * 1024
 	maxWebRtcMessageBytes       = sctpMaxMessageBytes
 	webRtcFragChunkBytes        = 240 * 1024
@@ -850,6 +850,10 @@ func (s *WebRtcMediaStack) SendMediaNoSpill(data []byte) (sent bool, congested b
 		return false, true
 	}
 	if len(data) > maxWebRtcMessageBytes {
+		// Garante folga antes de fragmentar para nunca abandonar um frame FRAG no meio.
+		if channel.BufferedAmount()+uint64(len(data)) > maxWebRtcMediaBufferedBytes && channel.BufferedAmount() > 0 {
+			return false, true
+		}
 		return s.sendMediaFragmented(channel, data), false
 	}
 	if err := channel.Send(data); err != nil {
@@ -919,7 +923,11 @@ func (s *WebRtcMediaStack) sendMediaFragmented(channel *webrtc.DataChannel, data
 
 	for idx := 0; idx < fragCnt; idx++ {
 		if idx > 0 && channel.BufferedAmount() > maxWebRtcMediaBufferedBytes {
-			return false
+			// Aguarda um breve instante em vez de abortar fragmento no meio.
+			time.Sleep(2 * time.Millisecond)
+			if channel.BufferedAmount() > maxWebRtcMediaBufferedBytes*2 {
+				return false
+			}
 		}
 		offset := idx * webRtcFragChunkBytes
 		end := offset + webRtcFragChunkBytes

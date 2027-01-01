@@ -1226,6 +1226,25 @@ func (m *Manager) handleControlFrame(session *Session, data []byte) {
 				decoders = rawStrs
 			}
 			ss.SetViewerCapabilities(decoders)
+			if mv, ok := env.Payload["moveRects"].(bool); ok {
+				ss.SetViewerMoveRects(mv)
+			}
+		}
+	case ControlTypeViewport:
+		if env.From != sessioncontrol.RoleViewer {
+			break
+		}
+		if ss := m.screenSessionFor(session.ID); ss != nil {
+			vw, okW := toFloat64(env.Payload["width"])
+			vh, okH := toFloat64(env.Payload["height"])
+			dpr := 1.0
+			if d, okD := toFloat64(env.Payload["dpr"]); okD && d > 0 {
+				dpr = d
+			}
+			scaleMode, _ := env.Payload["scaleMode"].(string)
+			if okW && okH && vw > 0 && vh > 0 {
+				ss.SetViewport(int(vw), int(vh), dpr, scaleMode)
+			}
 		}
 	case ControlTypePong, ControlTypeClosed:
 		// presenca ja registrada acima
@@ -1536,6 +1555,18 @@ func (m *Manager) runScreenSession(ctx context.Context, session *Session) {
 	}
 	videoPolicy := ParseVideoPolicy(session.Meta["video"], basePolicy)
 	screenSession.ConfigureVideoStream(videoPolicy)
+	if vpRaw, ok := session.Meta["viewport"].(map[string]any); ok {
+		vw, okW := toFloat64(vpRaw["width"])
+		vh, okH := toFloat64(vpRaw["height"])
+		dpr := 1.0
+		if d, okD := toFloat64(vpRaw["dpr"]); okD && d > 0 {
+			dpr = d
+		}
+		scaleMode, _ := vpRaw["scaleMode"].(string)
+		if okW && okH && vw > 0 && vh > 0 {
+			screenSession.SetViewport(int(vw), int(vh), dpr, scaleMode)
+		}
+	}
 	screenSession.SetWebRtcSendFrame(func(data []byte) bool {
 		ws := m.webRtcSessionFor(session.ID)
 		if ws == nil {

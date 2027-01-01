@@ -281,39 +281,60 @@ func EncodeDirtyRectsScratch(frame *Frame, rects []DirtyRect, quality int, s *Ti
 	return EncodeDirtyRectsCodecScratch(frame, rects, quality, "jpeg", s)
 }
 
+// Flags do cabeçalho de tiles [numRects uint16][flags uint16].
+const (
+	FlagTileNone        uint16 = 0x00
+	FlagTileHasMoves    uint16 = 0x02 // seguem [numMoves uint16] + N * 12B (srcX,srcY,dstX,dstY,w,h)
+	FlagTileIsKeyframe  uint16 = 0x04 // payload cobre a tela inteira (ex.: slicing paralelo)
+)
+
 // EncodeDirtyRectsCodecScratch codifica apenas as regiões alteradas usando o
 // codec especificado ("webp" ou "jpeg"), reutilizando o *TileScratch da sessão.
 func EncodeDirtyRectsCodecScratch(frame *Frame, rects []DirtyRect, quality int, codec string, s *TileScratch) ([]byte, error) {
+	return EncodeTilesWithMovesCodecScratch(frame, nil, rects, quality, codec, s, false)
+}
+
+// EncodeTilesWithMovesCodecScratch codifica regiões movidas (COPY_RECT) +
+// tiles alterados. Quando moves está vazio e isKeyframe=false, o formato é
+// byte-a-byte idêntico ao protocolo legado de tiles.
+func EncodeTilesWithMovesCodecScratch(frame *Frame, moves []MoveRect, rects []DirtyRect, quality int, codec string, s *TileScratch, isKeyframe bool) ([]byte, error) {
 	if s == nil {
 		s = &TileScratch{}
 	}
 
-	// Header: numRects (uint16) + flags (uint16, 0 por enquanto).
-	//
-	// numRects é escrito com o número de tiles EFETIVAMENTE gravados (patch
-	// após o laço), não com len(rects): um rect pode ser descartado no caminho
-	// (fora do frame após recorte, ou erro de encode). Anunciar mais tiles do
-	// que existem faz o viewer iterar além do payload — hoje ele tolera
-	// (truncamento), mas a dessincronia é evitável e o header passa a ser
-	// confiável como contrato.
-	s.out = append(s.out[:0], 0, 0, 0, 0)
+	var flags uint16
+	if len(moves) > 0 {
+		flags |= FlagTileHasMoves
+	}
+	if isKeyframe {
+		flags |= FlagTileIsKeyframe
+	}
 
-	// ── Codificação dos tiles, EM PARALELO quando compensa (Fase 6, 2026-11-20) ──
-	//
-	// POR QUE: cada tile é uma imagem INDEPENDENTE — nenhum tile lê o resultado
-	// de outro. Eram codificados em série, e a medição de base mostrou que 64
-	// tiles de 240x135 custavam ~63 ms (BenchmarkEncodeDirtyRects) contra ~58 ms
-	// de um único JPEG do frame inteiro. Ou seja: o caminho que existe para
-	// ECONOMIZAR BANDA custava o MESMO TEMPO que mandar a tela toda — o pior
-	// dos dois mundos, porque a economia de bytes não pagava o custo de CPU.
-	//
-	// A paralelização muda essa conta: com N núcleos o trabalho de encode cai
-	// por um fator próximo de N, e o tile-mode passa a ser vantajoso nos DOIS
-	// eixos (banda E tempo de quadro).
-	//
-	// A ordem do payload é PRESERVADA: os resultados são escritos em posições
-	// fixas e montados na ordem original, não na ordem de conclusão — o viewer
-	// desenha tiles sobrepostos na ordem recebida.
+	// Header: numRects (uint16) + flags (uint16).
+	s.out = append(s.out[:0], 0, 0, byte(flags>>8), byte(flags))
+
+	// Seção opcional de MoveRects (COPY_RECT): [numMoves uint16] + N * 12 bytes
+	if len(moves) > 0 {
+		maxMoves := len(moves)
+		if maxMoves > 256 {
+			maxMoves = 256
+		}
+		var mHdr [2]byte
+		binary.BigEndian.PutUint16(mHdr[:], uint16(maxMoves))
+		s.out = append(s.out, mHdr[:]...)
+		var mv [12]byte
+		for i := 0; i < maxMoves; i++ {
+			m := moves[i]
+			binary.BigEndian.PutUint16(mv[0:2], uint16(m.SrcX))
+			binary.BigEndian.PutUint16(mv[2:4], uint16(m.SrcY))
+			binary.BigEndian.PutUint16(mv[4:6], uint16(m.DstX))
+			binary.BigEndian.PutUint16(mv[6:8], uint16(m.DstY))
+			binary.BigEndian.PutUint16(mv[8:10], uint16(m.Width))
+			binary.BigEndian.PutUint16(mv[10:12], uint16(m.Height))
+			s.out = append(s.out, mv[:]...)
+		}
+	}
+
 	encoded := encodeTilesParallelWithCodec(frame, rects, quality, codec)
 
 	escritos := 0
@@ -321,16 +342,6 @@ func EncodeDirtyRectsCodecScratch(frame *Frame, rects []DirtyRect, quality int, 
 		if te == nil || len(te.data) == 0 {
 			continue
 		}
-		// Tile header: x, y, w, h (uint16 cada = 8 bytes) + size (uint32 = 4 bytes)
-		//
-		// Largura/altura vêm da IMAGEM (já recortada nos limites do frame), não do
-		// rect original. Um rect que passa da borda direita/inferior tem o
-		// tamanho reduzido por extractTile; escrever o valor ORIGINAL no header
-		// anunciava um tile maior do que o JPEG contém, e o viewer desenhava os
-		// tiles de borda com escala/posição erradas. Defeito PRÉ-EXISTENTE
-		// (o código anterior também escrevia rect.Width com a imagem recortada),
-		// corrigido junto com a revisão de 2026-11-19 — ver
-		// TestEncodeDirtyRectsHeaderBateComImagemRecortada.
 		var hdr [12]byte
 		binary.BigEndian.PutUint16(hdr[0:2], uint16(te.x))
 		binary.BigEndian.PutUint16(hdr[2:4], uint16(te.y))
@@ -343,15 +354,42 @@ func EncodeDirtyRectsCodecScratch(frame *Frame, rects []DirtyRect, quality int, 
 		escritos++
 	}
 
-	// numRects = tiles EFETIVAMENTE gravados (ver comentário do header acima).
+	// numRects = tiles EFETIVAMENTE gravados.
 	binary.BigEndian.PutUint16(s.out[0:2], uint16(escritos))
+	binary.BigEndian.PutUint16(s.out[2:4], flags)
 
-	// Cópia defensiva: o resultado não pode ser um alias do scratch, senão o
-	// próximo EncodeDirtyRects da mesma sessão sobrescreveria o buffer que ainda
-	// está no caminho do encode/publish (corrupção de frame no stream).
 	result := make([]byte, len(s.out))
 	copy(result, s.out)
 	return result, nil
+}
+
+// BuildKeyframeSlices divide um frame completo em faixas horizontais (até 8
+// bandas, alinhadas em múltiplos de 16 px) para codificação paralela multi-core
+// e decodificação paralela via createImageBitmap no browser.
+func BuildKeyframeSlices(width, height, maxSlices int) []DirtyRect {
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	if maxSlices < 2 || height < 256 {
+		return []DirtyRect{{X: 0, Y: 0, Width: width, Height: height}}
+	}
+	if maxSlices > 8 {
+		maxSlices = 8
+	}
+	sliceH := (height + maxSlices - 1) / maxSlices
+	// Alinha em múltiplo de 16 px para favorecer blocos de WebP/JPEG.
+	if rem := sliceH % 16; rem != 0 {
+		sliceH += 16 - rem
+	}
+	var slices []DirtyRect
+	for y := 0; y < height; y += sliceH {
+		h := sliceH
+		if y+h > height {
+			h = height - y
+		}
+		slices = append(slices, DirtyRect{X: 0, Y: y, Width: width, Height: h})
+	}
+	return slices
 }
 
 // extractTile copia a região (rect) do frame BGRA para uma image.RGBA

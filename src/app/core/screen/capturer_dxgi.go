@@ -114,10 +114,11 @@ const (
 	slotDupGetFrameMoveRects  = 10
 	slotDupReleaseFrame       = 14
 	slotDevCreateTexture2D    = 5
-	slotCtxMap                = 14
-	slotCtxUnmap              = 15
-	slotCtxCopyResource       = 47
-	slotCtxUpdateSubresource  = 48
+	slotCtxMap                   = 14
+	slotCtxUnmap                 = 15
+	slotCtxCopySubresourceRegion = 46
+	slotCtxCopyResource          = 47
+	slotCtxUpdateSubresource     = 48
 )
 
 // ── Structs ──
@@ -253,9 +254,11 @@ type dxgiCapturer struct {
 	// a lista via DXGI_ERROR_MORE_DATA, então guardamos a capacidade).
 	// rectsFrame é a tradução para DirtyRect em coordenadas do frame, válida até
 	// o próximo AcquireNextFrame (mesmo contrato do Frame.Data).
-	dirtyBuf   []dxgiRect
-	moveBuf    []dxgiOutduplMoveRect
-	rectsFrame []DirtyRect
+	dirtyBuf       []dxgiRect
+	moveBuf        []dxgiOutduplMoveRect
+	rectsFrame     []DirtyRect
+	dirtyOnlyFrame []DirtyRect
+	moveRectsFrame []MoveRect
 
 	// lastHadMetadata registra se o último frame trouxe metadados de dirty rect.
 	// TotalMetadataBufferSize==0 significa "sem informação de região" (o DXGI
@@ -572,6 +575,19 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 	)
 
 	if uint32(hr) == DXGI_ERROR_WAIT_TIMEOUT {
+		// Garante 1º frame imediato em desktop 100% estático (evita deadlock
+		// quando o viewer pede keyframe antes de qualquer Present do DWM).
+		if !c.firstFrameDelivered || c.forceFullCopy.Load() {
+			if gdiFrame, gerr := c.captureFirstFrameGDI(); gerr == nil {
+				c.forceFullCopy.Store(false)
+				c.firstFrameDelivered = true
+				c.rectsFrame = nil
+				c.dirtyOnlyFrame = nil
+				c.moveRectsFrame = nil
+				c.lastHadMetadata = false
+				return gdiFrame, nil
+			}
+		}
 		return nil, ErrNoNewFrame
 	}
 	if isDXGIAccessLostHR(hr) {
@@ -617,7 +633,44 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 		c.releaseLocked()
 		return nil, fmt.Errorf("QI ID3D11Texture2D: HRESULT 0x%X", uint64(hr))
 	}
-	comCall(c.d3dContext, slotCtxCopyResource, uintptr(c.stagingTex), uintptr(desktopTex))
+
+	partialCopy := !c.forceFullCopy.Load() &&
+		c.firstFrameDelivered &&
+		c.calib.Verified() &&
+		!c.hdr &&
+		len(c.rectsFrame) > 0 &&
+		DirtyRectsCoverage(c.rectsFrame, c.width, c.height) < 0.85
+	if !partialCopy {
+		c.forceFullCopy.Store(false)
+		comCall(c.d3dContext, slotCtxCopyResource, uintptr(c.stagingTex), uintptr(desktopTex))
+	} else {
+		// Otimização nativa D3D11: copia da VRAM para a staging APENAS os
+		// dirty rects via CopySubresourceRegion (slot 46), evitando copiar
+		// ~19,8 MB (3440x1440) inteiros quando só uma pequena região mudou.
+		for _, r := range c.rectsFrame {
+			x0 := max(0, r.X)
+			y0 := max(0, r.Y)
+			x1 := min(c.width, r.X+r.Width)
+			y1 := min(c.height, r.Y+r.Height)
+			if x1 <= x0 || y1 <= y0 {
+				continue
+			}
+			box := d3d11Box{
+				Left:   uint32(x0),
+				Top:    uint32(y0),
+				Front:  0,
+				Right:  uint32(x1),
+				Bottom: uint32(y1),
+				Back:   1,
+			}
+			comCall(c.d3dContext, slotCtxCopySubresourceRegion,
+				uintptr(c.stagingTex), 0,
+				uintptr(x0), uintptr(y0), 0,
+				uintptr(desktopTex), 0,
+				uintptr(unsafe.Pointer(&box)),
+			)
+		}
+	}
 	comRelease(desktopTex)
 
 	// Map: staging → CPU
@@ -626,7 +679,7 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 		uintptr(c.stagingTex),
 		uintptr(0),
 		uintptr(D3D11_MAP_READ),
-		uintptr(0), // MapFlags = 0: aguarda CopyResource concluir sem DXGI_ERROR_WAS_STILL_DRAWING
+		uintptr(0), // MapFlags = 0: aguarda CopyResource/CopySubresourceRegion concluir
 		uintptr(unsafe.Pointer(&mapped)),
 	)
 	if hr != 0 {
@@ -642,18 +695,9 @@ func (c *dxgiCapturer) AcquireNextFrame() (*Frame, error) {
 	if cap(c.frameBuf) < bufSize {
 		c.frameBuf = make([]byte, bufSize)
 		c.firstFrameDelivered = false
+		partialCopy = false
 	}
 	frameData := c.frameBuf[:bufSize]
-
-	partialCopy := !c.forceFullCopy.Load() &&
-		c.firstFrameDelivered &&
-		c.calib.Verified() &&
-		!c.hdr &&
-		len(c.rectsFrame) > 0 &&
-		DirtyRectsCoverage(c.rectsFrame, c.width, c.height) < 0.85
-	if !partialCopy {
-		c.forceFullCopy.Store(false)
-	}
 
 	if mapped.Data != nil && mapped.RowPitch > 0 {
 		// mapped.Data aponta para memória GPU staging (não-GC) — o campo já é
@@ -927,6 +971,8 @@ func (c *dxgiCapturer) HardwareDirtyRects() []DirtyRect {
 func (c *dxgiCapturer) captureDirtyRectsLocked(fi *dxgiOutduplFrameInfo) {
 	c.lastHadMetadata = false
 	c.rectsFrame = nil
+	c.dirtyOnlyFrame = nil
+	c.moveRectsFrame = c.moveRectsFrame[:0]
 
 	if fi.TotalMetadataBufferSize == 0 {
 		// Sem metadados: o DXGI não rastreou regiões neste frame.
@@ -951,7 +997,7 @@ func (c *dxgiCapturer) captureDirtyRectsLocked(fi *dxgiOutduplFrameInfo) {
 			uintptr(unsafe.Pointer(&c.moveBuf[0])),
 			uintptr(unsafe.Pointer(&reqBytes)),
 		)
-		if uint64(hr) == DXGI_ERROR_MORE_DATA {
+		if uint32(hr) == DXGI_ERROR_MORE_DATA {
 			n := (int(reqBytes) + moveBytes - 1) / moveBytes
 			if n <= len(c.moveBuf) {
 				n = len(c.moveBuf) * 2
@@ -974,10 +1020,22 @@ func (c *dxgiCapturer) captureDirtyRectsLocked(fi *dxgiOutduplFrameInfo) {
 				if w <= 0 || h <= 0 {
 					continue
 				}
-				raw = append(raw,
-					normalizeDXGIRect(int(mv.SourcePoint.X), int(mv.SourcePoint.Y), w, h, c.originX, c.originY, c.width, c.height),
-					normalizeDXGIRect(int(mv.DestRect.Left), int(mv.DestRect.Top), w, h, c.originX, c.originY, c.width, c.height),
-				)
+				srcR := normalizeDXGIRect(int(mv.SourcePoint.X), int(mv.SourcePoint.Y), w, h, c.originX, c.originY, c.width, c.height)
+				dstR := normalizeDXGIRect(int(mv.DestRect.Left), int(mv.DestRect.Top), w, h, c.originX, c.originY, c.width, c.height)
+				if srcR.X >= 0 && srcR.Y >= 0 && dstR.X >= 0 && dstR.Y >= 0 &&
+					srcR.X+w <= c.width && srcR.Y+h <= c.height &&
+					dstR.X+w <= c.width && dstR.Y+h <= c.height &&
+					(srcR.X != dstR.X || srcR.Y != dstR.Y) {
+					c.moveRectsFrame = append(c.moveRectsFrame, MoveRect{
+						SrcX:   srcR.X,
+						SrcY:   srcR.Y,
+						DstX:   dstR.X,
+						DstY:   dstR.Y,
+						Width:  w,
+						Height: h,
+					})
+				}
+				raw = append(raw, srcR, dstR)
 			}
 		}
 		break
@@ -995,7 +1053,7 @@ func (c *dxgiCapturer) captureDirtyRectsLocked(fi *dxgiOutduplFrameInfo) {
 			uintptr(unsafe.Pointer(&c.dirtyBuf[0])),
 			uintptr(unsafe.Pointer(&requiredBytes)),
 		)
-		if uint64(hr) == DXGI_ERROR_MORE_DATA {
+		if uint32(hr) == DXGI_ERROR_MORE_DATA {
 			n := (int(requiredBytes) + rectBytes - 1) / rectBytes
 			if n <= len(c.dirtyBuf) {
 				n = len(c.dirtyBuf) * 2
@@ -1014,6 +1072,7 @@ func (c *dxgiCapturer) captureDirtyRectsLocked(fi *dxgiOutduplFrameInfo) {
 		if count > len(c.dirtyBuf) {
 			count = len(c.dirtyBuf)
 		}
+		var dirtyOnlyRaw []DirtyRect
 		for i := 0; i < count; i++ {
 			r := c.dirtyBuf[i]
 			w := int(r.Right - r.Left)
@@ -1021,7 +1080,12 @@ func (c *dxgiCapturer) captureDirtyRectsLocked(fi *dxgiOutduplFrameInfo) {
 			if w <= 0 || h <= 0 {
 				continue
 			}
-			raw = append(raw, normalizeDXGIRect(int(r.Left), int(r.Top), w, h, c.originX, c.originY, c.width, c.height))
+			nr := normalizeDXGIRect(int(r.Left), int(r.Top), w, h, c.originX, c.originY, c.width, c.height)
+			raw = append(raw, nr)
+			dirtyOnlyRaw = append(dirtyOnlyRaw, nr)
+		}
+		if len(dirtyOnlyRaw) > 0 {
+			c.dirtyOnlyFrame = CoalesceDirtyRects(dirtyOnlyRaw, c.width, c.height)
 		}
 		break
 	}
@@ -1057,6 +1121,76 @@ func normalizeDXGIRect(left, top, w, h, originX, originY, width, height int) Dir
 	return DirtyRect{X: left, Y: top, Width: w, Height: h}
 }
 
+// HardwareMoveRects retorna as regiões movidas (COPY_RECT) detectadas pelo
+// DXGI no último frame adquirido.
+func (c *dxgiCapturer) HardwareMoveRects() []MoveRect {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.moveRectsFrame) == 0 {
+		return nil
+	}
+	return c.moveRectsFrame
+}
+
+// HardwareDirtyRectsWithoutMoves retorna apenas os dirty rects de pixels novos
+// (sem duplicar as regiões que já serão copiadas via MoveRects no <canvas>).
+func (c *dxgiCapturer) HardwareDirtyRectsWithoutMoves() []DirtyRect {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || !c.lastHadMetadata {
+		return nil
+	}
+	return c.dirtyOnlyFrame
+}
+
+// captureFirstFrameGDI captura um snapshot completo imediato via GDI quando o
+// DXGI retorna WAIT_TIMEOUT antes do primeiro quadro (desktop 100% estático).
+func (c *dxgiCapturer) captureFirstFrameGDI() (*Frame, error) {
+	gdi, err := NewGDICapturerRegion(c.originX, c.originY, c.width, c.height)
+	if err != nil {
+		return nil, fmt.Errorf("abrir capturer GDI inicial: %w", err)
+	}
+	defer gdi.Close()
+
+	src, err := gdi.AcquireNextFrame()
+	if err != nil {
+		return nil, fmt.Errorf("captura GDI inicial: %w", err)
+	}
+	gdi.ReleaseFrame()
+	if src == nil || src.Width <= 0 || src.Height <= 0 {
+		return nil, fmt.Errorf("captura GDI inicial devolveu frame inválido")
+	}
+	bpp := c.bytesPerPixel
+	if bpp <= 0 {
+		bpp = 4
+	}
+	bufSize := src.Width * src.Height * bpp
+	if len(src.Data) < bufSize {
+		return nil, fmt.Errorf("captura GDI inicial curta (%d < %d)", len(src.Data), bufSize)
+	}
+	if cap(c.frameBuf) < bufSize {
+		c.frameBuf = make([]byte, bufSize)
+	}
+	dst := c.frameBuf[:bufSize]
+	if src.Stride == src.Width*bpp {
+		copy(dst, src.Data[:bufSize])
+	} else {
+		rowBytes := src.Width * bpp
+		for y := 0; y < src.Height; y++ {
+			copy(dst[y*rowBytes:(y+1)*rowBytes], src.Data[y*src.Stride:y*src.Stride+rowBytes])
+		}
+	}
+	return &Frame{
+		Data:    dst,
+		Width:   src.Width,
+		Height:  src.Height,
+		Stride:  src.Width * bpp,
+		OriginX: c.originX,
+		OriginY: c.originY,
+	}, nil
+}
+
 func (c *dxgiCapturer) Name() string { return "dxgi" }
 
 var _ Capturer = (*dxgiCapturer)(nil)
+var _ MoveRectsReporter = (*dxgiCapturer)(nil)

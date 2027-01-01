@@ -72,8 +72,9 @@ func CoalesceDirtyRects(rects []DirtyRect, width, height int) []DirtyRect {
 		return nil
 	}
 
-	// ── 2. Unir sobrepostos ──
+	// ── 2. Unir sobrepostos e muito próximos (gap <= 10px) ──
 	merged := mergeOverlapping(norm)
+	merged = mergeNearby(merged, 10)
 
 	// ── 3. Limitar ao teto do protocolo ──
 	if len(merged) > maxDirtyRectsProtocol {
@@ -137,6 +138,54 @@ func mergeOverlapping(in []DirtyRect) []DirtyRect {
 func rectsTouch(a, b DirtyRect) bool {
 	return a.X <= b.X+b.Width && b.X <= a.X+a.Width &&
 		a.Y <= b.Y+b.Height && b.Y <= a.Y+a.Height
+}
+
+// mergeNearby funde retângulos próximos (até gap px) apenas quando a área
+// desperdiçada pela união é pequena (<= 25% ou <= 1024 px), reduzindo
+// headers WebP/JPEG e chamadas createImageBitmap no browser sem inflar banda.
+func mergeNearby(in []DirtyRect, gap int) []DirtyRect {
+	if len(in) <= 1 || gap <= 0 {
+		return in
+	}
+	cur := in
+	for pass := 0; pass < 3; pass++ {
+		merged := make([]DirtyRect, 0, len(cur))
+		used := make([]bool, len(cur))
+		changed := false
+		for i := 0; i < len(cur); i++ {
+			if used[i] {
+				continue
+			}
+			acc := cur[i]
+			used[i] = true
+			for j := i + 1; j < len(cur); j++ {
+				if used[j] {
+					continue
+				}
+				if rectsWithinGap(acc, cur[j], gap) {
+					u := unionRect(acc, cur[j])
+					sumArea := area(acc) + area(cur[j])
+					waste := area(u) - sumArea
+					if waste <= 1024 || waste*4 <= sumArea {
+						acc = u
+						used[j] = true
+						changed = true
+					}
+				}
+			}
+			merged = append(merged, acc)
+		}
+		cur = merged
+		if !changed {
+			break
+		}
+	}
+	return cur
+}
+
+func rectsWithinGap(a, b DirtyRect, gap int) bool {
+	return a.X <= b.X+b.Width+gap && b.X <= a.X+a.Width+gap &&
+		a.Y <= b.Y+b.Height+gap && b.Y <= a.Y+a.Height+gap
 }
 
 func unionRect(a, b DirtyRect) DirtyRect {

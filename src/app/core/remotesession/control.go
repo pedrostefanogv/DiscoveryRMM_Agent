@@ -56,6 +56,9 @@ const (
 	ControlTypeVideoReady = "video_ready"
 	// ControlTypeRttPing mede RTT real fim-a-fim sem clock skew entre viewer e agente.
 	ControlTypeRttPing = "rtt_ping"
+	// ControlTypeViewport informa dimensões CSS/DPR da janela do operador para
+	// viewport-aware downscaling (modo Auto).
+	ControlTypeViewport = "viewport"
 )
 
 // DecodeRemoteSessionControl decodifica um frame recebido no .control.
@@ -81,6 +84,11 @@ func DecodeRemoteSessionControl(data []byte) (sessioncontrol.Envelope, error) {
 		Action        string   `json:"action"`
 		Ts            *float64 `json:"ts"`
 		VideoDecoders []string `json:"videoDecoders"`
+		MoveRects     *bool    `json:"moveRects"`
+		Width         *int     `json:"width"`
+		Height        *int     `json:"height"`
+		Dpr           *float64 `json:"dpr"`
+		ScaleMode     string   `json:"scaleMode"`
 	}
 	if jerr := json.Unmarshal(data, &legacy); jerr == nil {
 		if strings.EqualFold(strings.TrimSpace(legacy.Type), "rtt-ping") && legacy.Ts != nil {
@@ -104,12 +112,33 @@ func DecodeRemoteSessionControl(data []byte) (sessioncontrol.Envelope, error) {
 			return sessioncontrol.NewEnvelope(sessioncontrol.RoleViewer, normalized, "", 0, nil), nil
 		}
 		if normalized == ControlTypeViewerCapabilities {
+			payload := map[string]any{"videoDecoders": legacy.VideoDecoders}
+			if legacy.MoveRects != nil {
+				payload["moveRects"] = *legacy.MoveRects
+			}
 			return sessioncontrol.NewEnvelope(
 				sessioncontrol.RoleViewer,
 				ControlTypeViewerCapabilities,
 				"",
 				0,
-				map[string]any{"videoDecoders": legacy.VideoDecoders},
+				payload,
+			), nil
+		}
+		if normalized == ControlTypeViewport && legacy.Width != nil && legacy.Height != nil {
+			payload := map[string]any{
+				"width":     *legacy.Width,
+				"height":    *legacy.Height,
+				"scaleMode": legacy.ScaleMode,
+			}
+			if legacy.Dpr != nil {
+				payload["dpr"] = *legacy.Dpr
+			}
+			return sessioncontrol.NewEnvelope(
+				sessioncontrol.RoleViewer,
+				ControlTypeViewport,
+				"",
+				0,
+				payload,
 			), nil
 		}
 	}

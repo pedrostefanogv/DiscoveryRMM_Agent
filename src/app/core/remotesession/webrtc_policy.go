@@ -80,10 +80,10 @@ func disabledWebRtcPolicy() WebRtcPolicy {
 		DisconnectedTimeoutSeconds: defaultWebRtcDisconnectedTimeoutSeconds,
 		FailedTimeoutSeconds:       defaultWebRtcFailedTimeoutSeconds,
 		KeepAliveIntervalSeconds:   defaultWebRtcKeepAliveIntervalSeconds,
-		VideoCodecMode:             "auto",
-		HardwareEncodeEnabled:      true,
-		OpenH264FallbackEnabled:    true,
-		NatsHardwareVideoEnabled:   true,
+		VideoCodecMode:             "tiles",
+		HardwareEncodeEnabled:      false,
+		OpenH264FallbackEnabled:    false,
+		NatsHardwareVideoEnabled:   false,
 		PlayoutDelayMaxMs:          0,
 	}
 }
@@ -131,10 +131,10 @@ func ParseWebRtcPolicy(raw any) WebRtcPolicy {
 		DisconnectedTimeoutSeconds: defaultWebRtcDisconnectedTimeoutSeconds,
 		FailedTimeoutSeconds:       defaultWebRtcFailedTimeoutSeconds,
 		KeepAliveIntervalSeconds:   defaultWebRtcKeepAliveIntervalSeconds,
-		VideoCodecMode:             "auto",
-		HardwareEncodeEnabled:      true,
-		OpenH264FallbackEnabled:    true,
-		NatsHardwareVideoEnabled:   true,
+		VideoCodecMode:             "tiles",
+		HardwareEncodeEnabled:      false,
+		OpenH264FallbackEnabled:    false,
+		NatsHardwareVideoEnabled:   false,
 		PlayoutDelayMaxMs:          0,
 	}
 

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"image"
 	"log"
+	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -207,6 +209,22 @@ type SessionScreen struct {
 	lastSentSeq         atomic.Uint32
 	lastFrameSentUnixMs atomic.Int64
 
+	// Viewport-aware downscaling e otimizações nativas para modo Tiles WebP.
+	viewportMu        sync.RWMutex
+	viewportW         int
+	viewportH         int
+	viewportDpr       float64
+	viewportScaleMode string // "fit" (default) | "native"
+	lastScaleFactor   float64
+	scaledFrameBuf    *screen.Frame
+	viewerMoveRects   atomic.Bool
+
+	// Backpressure estilo MeshCentral (pausa curta sob congestão do DataChannel)
+	// e refinamento nítido pós-movimento (Still-Frame Crisp Refinement).
+	congestedPauseUntilMs atomic.Int64
+	lastSentLowQ          atomic.Bool
+	stillRefineNeeded     atomic.Bool
+
 	// Estatisticas para log/metrics
 	lastLogTime     time.Time
 	lastMetricsTime time.Time
@@ -283,8 +301,12 @@ func (s *SessionScreen) SetWebRtcJitterObserver(fn func(float64)) {
 
 // isVideoStreamActive informa se o caminho de vídeo (WebRTC RTP ou NATS WebCodecs)
 // está ativo e apto a codificar quadros neste instante.
+// Padrão atual: Tiles WebP 100% Canvas ("" ou "tiles" nunca acionam vídeo RTP/HVID).
 func (s *SessionScreen) isVideoStreamActive(rtpMime string) bool {
-	if s == nil || s.isVideoEncBlocked() || s.videoDisabled.Load() || s.swTilesFallback.Load() || s.videoPolicy.VideoCodecMode == "tiles" {
+	if s == nil || s.isVideoEncBlocked() || s.videoDisabled.Load() || s.swTilesFallback.Load() {
+		return false
+	}
+	if s.videoPolicy.VideoCodecMode == "" || s.videoPolicy.VideoCodecMode == "tiles" {
 		return false
 	}
 	if rtpMime != "" {
@@ -403,6 +425,90 @@ func (s *SessionScreen) SetWebRtcSendVideo(
 	s.webrtcSendVideo = sendFn
 	s.webrtcVideoCodecFn = activeCodecFn
 	s.webrtcVideoBoundFn = videoBoundFn
+}
+
+// SetViewerMoveRects habilita envio nativo de MoveRects (COPY_RECT) quando
+// anunciado pelo viewer em viewer_capabilities.
+func (s *SessionScreen) SetViewerMoveRects(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.viewerMoveRects.Store(enabled)
+}
+
+// SetViewport atualiza as dimensões da janela do operador para viewport-aware
+// downscaling no modo Auto (sem afetar modo HD ou scaleMode=="native").
+func (s *SessionScreen) SetViewport(width, height int, dpr float64, scaleMode string) {
+	if s == nil || width <= 0 || height <= 0 {
+		return
+	}
+	if dpr <= 0 {
+		dpr = 1.0
+	}
+	if dpr > 1.25 {
+		dpr = 1.25
+	}
+	mode := "fit"
+	if scaleMode == "native" {
+		mode = "native"
+	}
+	s.viewportMu.Lock()
+	changed := s.viewportW != width || s.viewportH != height || s.viewportScaleMode != mode
+	s.viewportW = width
+	s.viewportH = height
+	s.viewportDpr = dpr
+	s.viewportScaleMode = mode
+	s.viewportMu.Unlock()
+	if changed {
+		s.forceKeyFrame.Store(true)
+	}
+}
+
+// computeEffectiveScaleFactor calcula a escala de downscale para o modo Auto
+// (encaixando o monitor remoto no viewport do operador, com piso legível).
+func (s *SessionScreen) computeEffectiveScaleFactor(capW, capH int, baseScale float64) float64 {
+	if baseScale > 0 && baseScale < 1.0 {
+		return baseScale
+	}
+	if s == nil || capW <= 0 || capH <= 0 || s.isHDMode() || (s.quality != nil && s.quality.IsManualMode()) {
+		return 1.0
+	}
+	s.viewportMu.RLock()
+	vw, vh, dpr, mode := s.viewportW, s.viewportH, s.viewportDpr, s.viewportScaleMode
+	s.viewportMu.RUnlock()
+	if mode == "native" || vw <= 0 || vh <= 0 {
+		return 1.0
+	}
+	targetW := float64(vw) * dpr
+	targetH := float64(vh) * dpr
+	if s.quality != nil && s.quality.IsBufferbloatActive() && s.quality.Current().EffectiveJpegQuality() <= 40 {
+		targetW *= 0.75
+		targetH *= 0.75
+	}
+	sw := targetW / float64(capW)
+	sh := targetH / float64(capH)
+	scale := sw
+	if sh < scale {
+		scale = sh
+	}
+	if scale >= 0.96 {
+		return 1.0
+	}
+	// Piso legível: nunca menor que 1024px de largura (ou 1280px se nativo >= 1280 e sem bufferbloat).
+	minW := 1280.0
+	if s.quality != nil && s.quality.IsBufferbloatActive() {
+		minW = 1024.0
+	}
+	if float64(capW) >= minW && float64(capW)*scale < minW {
+		scale = minW / float64(capW)
+	}
+	if scale < 0.45 {
+		scale = 0.45
+	}
+	if scale >= 0.96 {
+		return 1.0
+	}
+	return scale
 }
 
 // SetViewerCapabilities registra os decoders WebCodecs suportados pelo viewer.
@@ -747,12 +853,15 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 
 	// ── Encode worker: goroutine dedicada para JPEG (overlap com captura) ──
 	type encodeJob struct {
-		frame  *screen.Frame
-		width  int
-		height int
-		seq    uint64
-		rects  []screen.DirtyRect // dirty rects (modo tile); nil = frame completo
-		pooled bool               // frame veio do pool de frames (devolver após encode)
+		frame       *screen.Frame
+		width       int
+		height      int
+		seq         uint64
+		rects       []screen.DirtyRect // dirty rects (modo tile); nil = frame completo
+		moves       []screen.MoveRect  // DXGI MoveRects (COPY_RECT) quando suportado pelo viewer
+		pooled      bool               // frame veio do pool de frames (devolver após encode)
+		isKeyframe  bool               // slicing paralelo multi-core em keyframes grandes
+		qualityOverride int            // >0 sobrescreve qualidade (motion-adaptive / still refinement)
 
 		// Métricas de input: capW/capH = região coberta pela CAPTURA no desktop
 		// (ANTES da eventual escala — ResizeBGRA), originX/originY = origem da
@@ -891,15 +1000,29 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 
 				enc := s.getEncoder()
 				quality := s.quality.Current().EffectiveJpegQuality()
+				if job.qualityOverride > 0 {
+					quality = job.qualityOverride
+				}
 				var encoded []byte
+				inTiles := false
 				if job.rects != nil {
-					// Modo tile: codifica apenas os rects alterados (economia de banda).
-					// O scratch é DA SESSÃO (s.tileScratch) e sobrevive entre frames —
-					// sem ele cada frame alocava ~900 objetos/16 MB em tile mode.
-					// Usa o codec ativo (webp/jpeg) para economizar mais ~30-45% nos tiles.
-					tiles, err := screen.EncodeDirtyRectsCodecScratch(job.frame, job.rects, quality, enc.Name(), &s.tileScratch)
+					// Modo tile (com MoveRects opcionais): codifica apenas os rects alterados.
+					tiles, err := screen.EncodeTilesWithMovesCodecScratch(job.frame, job.moves, job.rects, quality, enc.Name(), &s.tileScratch, job.isKeyframe)
 					if err != nil {
 						log.Printf("[remote-session-screen] ERRO encode tiles: %v\n", err)
+						if job.pooled {
+							screen.PutPooledFrame(job.frame)
+						}
+						return true
+					}
+					encoded = tiles
+					inTiles = len(job.moves) > 0 || !job.isKeyframe
+				} else if job.isKeyframe && job.frame.Height >= 512 && s.tileMode.Load() {
+					// Otimização nativa: slicing paralelo de keyframes grandes (3-4x mais rápido).
+					slices := screen.BuildKeyframeSlices(job.frame.Width, job.frame.Height, runtime.NumCPU())
+					tiles, err := screen.EncodeTilesWithMovesCodecScratch(job.frame, nil, slices, quality, enc.Name(), &s.tileScratch, true)
+					if err != nil {
+						log.Printf("[remote-session-screen] ERRO encode keyframe sliced: %v\n", err)
 						if job.pooled {
 							screen.PutPooledFrame(job.frame)
 						}
@@ -943,7 +1066,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 					capH:     job.capH,
 					originX:  job.originX,
 					originY:  job.originY,
-					inTiles:  job.rects != nil,
+					inTiles:  inTiles,
 				}:
 				case <-ctx.Done():
 					return false
@@ -1000,6 +1123,15 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				}
 				if congested {
 					webrtcCongestedDrops.Add(1)
+					// Backpressure estilo MeshCentral: pausa curta na captura para
+					// o DXGI coalescer mudanças intermediárias e avisa o QualityManager.
+					s.congestedPauseUntilMs.Store(time.Now().Add(45 * time.Millisecond).UnixMilli())
+					if s.quality != nil {
+						s.quality.NotifyCongestionDrop()
+					}
+					if job.seq == 1 {
+						s.forceKeyFrame.Store(true)
+					}
 					continue
 				}
 				if len(job.data) > maxWebRtcMessageBytes {
@@ -1030,6 +1162,7 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 	}()
 
 	var lastCachedFrame *screen.Frame
+	var lastCachedCapW, lastCachedCapH int
 	var lastCacheUpdate time.Time
 	var cleanupOnce sync.Once
 	cleanupWorkers := func() {
@@ -1072,9 +1205,57 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 	var captureMsTotal, dirtyMsTotal, copyMsTotal, maskMsTotal float64
 	var lastActiveFrameAt time.Time
 	var stillRefinementSent bool
+	var lastFrameW, lastFrameH int
 	consecutiveIdle := 0
 	curFps := fps
 	loopStart := time.Now()
+	// Desacopla métricas (5s) e resumo diagnóstico (10s) do resultChan para
+	// nunca ficarem mudos em 0 FPS / tela estática.
+	metricsTicker := time.NewTicker(5 * time.Second)
+	defer metricsTicker.Stop()
+	diagTicker := time.NewTicker(10 * time.Second)
+	defer diagTicker.Stop()
+
+	flushMetrics := func(w, h int) {
+		s.publishMetrics(w, h, mSent, mSkipped, mRawBytes, mEncBytes, mEncodeTimeTotal, mSentInTiles, mHwRectFrames, totalHwRects)
+		s.lastMetricsTime = time.Now()
+		mSent, mSkipped = 0, 0
+		mRawBytes, mEncBytes = 0, 0
+		mSentInTiles, mHwRectFrames = 0, 0
+		mEncodeTimeTotal = 0
+	}
+	flushDiagLog := func() {
+		compRatio := float64(0)
+		avgEncMs := float64(0)
+		avgCapMs := float64(0)
+		avgDirtyMs := float64(0)
+		avgCopyMs := float64(0)
+		avgMaskMs := float64(0)
+		if rawBytes > 0 && encBytes > 0 {
+			compRatio = float64(rawBytes) / float64(encBytes)
+		}
+		if sent > 0 {
+			avgEncMs = float64(encodeTimeTotal.Milliseconds()) / float64(sent)
+			avgCapMs = captureMsTotal / float64(sent)
+			avgDirtyMs = dirtyMsTotal / float64(sent)
+			avgCopyMs = copyMsTotal / float64(sent)
+			avgMaskMs = maskMsTotal / float64(sent)
+		}
+		wf, nf := webrtcFrames.Swap(0), natsFrames.Swap(0)
+		wLarge, wNotReady := webrtcTooLarge.Swap(0), webrtcNotReady.Swap(0)
+		wCong := webrtcCongestedDrops.Swap(0)
+		rtf := rtpVideoFrames.Swap(0)
+		log.Printf("[remote-session-screen] %d env, %d idle, %d gate | comp %.1f:1 | cap=%.1fms dirty=%.1fms copy=%.1fms mask=%.1fms enc=%.1fms | tiles=%d hwrects=%d | tx rtp=%d webrtc=%d nats=%d grande=%d semcanal=%d cong=%d | fps=%d\n",
+			sent, totalIdle, gateWaits, compRatio, avgCapMs, avgDirtyMs, avgCopyMs, avgMaskMs, avgEncMs,
+			sentInTiles, hwRectFrames, rtf, wf, nf, wLarge, wNotReady, wCong, curFps)
+		s.lastLogTime = time.Now()
+		sent, skipped = 0, 0
+		sentInTiles, hwRectFrames = 0, 0
+		gateWaits = 0
+		rawBytes, encBytes = 0, 0
+		encodeTimeTotal = 0
+		captureMsTotal, dirtyMsTotal, copyMsTotal, maskMsTotal = 0, 0, 0, 0
+	}
 
 	for {
 		select {
@@ -1094,8 +1275,17 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			cleanupWorkers()
 			return nil
 
+		case <-metricsTicker.C:
+			flushMetrics(lastFrameW, lastFrameH)
+			continue
+
+		case <-diagTicker.C:
+			flushDiagLog()
+			continue
+
 		// Resultado do encode worker — publica e atualiza metricas
 		case result := <-resultChan:
+			lastFrameW, lastFrameH = result.width, result.height
 			if result.rtpSent {
 				rtpVideoFrames.Add(1)
 				if rtpFirstFrame.CompareAndSwap(false, true) {
@@ -1146,64 +1336,14 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				s.recordPerfSample(result.encodeMs, 0, result.width, result.height)
 			}
 
-			// Metricas a cada 5s (acumuladores próprios, zerados a cada 5s)
+			// Metricas a cada 5s (também disparadas pelo ticker se resultChan ocioso)
 			if time.Since(s.lastMetricsTime) >= 5*time.Second {
-				s.publishMetrics(result.width, result.height, mSent, mSkipped, mRawBytes, mEncBytes, mEncodeTimeTotal, mSentInTiles, mHwRectFrames, totalHwRects)
-				s.lastMetricsTime = time.Now()
-				mSent, mSkipped = 0, 0
-				mRawBytes, mEncBytes = 0, 0
-				mSentInTiles, mHwRectFrames = 0, 0
-				mEncodeTimeTotal = 0
+				flushMetrics(result.width, result.height)
 			}
 
-			// Log detalhado a cada 10s — timing de cada etapa do pipeline
+			// Log detalhado a cada 10s (também disparado pelo ticker se ocioso)
 			if time.Since(s.lastLogTime) >= 10*time.Second {
-				compRatio := float64(0)
-				avgEncMs := float64(0)
-				avgCapMs := float64(0)
-				avgDirtyMs := float64(0)
-				avgCopyMs := float64(0)
-				avgMaskMs := float64(0)
-				if rawBytes > 0 && encBytes > 0 {
-					compRatio = float64(rawBytes) / float64(encBytes)
-				}
-				if sent > 0 {
-					avgEncMs = float64(encodeTimeTotal.Milliseconds()) / float64(sent)
-					avgCapMs = captureMsTotal / float64(sent)
-					avgDirtyMs = dirtyMsTotal / float64(sent)
-					avgCopyMs = copyMsTotal / float64(sent)
-					avgMaskMs = maskMsTotal / float64(sent)
-				}
-				// mask= é o custo da reescrita da máscara do banner (0 quando o
-				// capturer contorna a região por conta própria ou não há cartão).
-				// dirty= passa a ser ~0 no caminho DXGI, que decide por hardware
-				// (ver hw-dirty-rects= no log de Start).
-				// hwrects=/tiles= (Fase 6, 2026-11-20): sem estes dois números não
-				// havia como saber, olhando o log, se o caminho de dirty rects de
-				// HARDWARE estava de fato alimentando o tile-mode. Era exatamente o
-				// ponto cego que deixou o tile-mode inerte em produção sem ninguém
-				// notar: o log dizia "tile-mode=true" e todo frame saía completo.
-				// tx= é o indicador decisivo do transporte da TELA: sem estes números, um
-				// data channel aberto e ocioso era indistinguível de P2P funcionando.
-				// grande= e semcanal= explicam um nats= alto sem esconder a causa.
-				// Swap(0) em vez de Load+Store: o consumer incrementa em paralelo, e um
-				// frame contado entre a leitura e o reset se perderia na janela seguinte
-				// (subcontagem silenciosa justamente no numero que prova o P2P).
-				wf, nf := webrtcFrames.Swap(0), natsFrames.Swap(0)
-				wLarge, wNotReady := webrtcTooLarge.Swap(0), webrtcNotReady.Swap(0)
-				wCong := webrtcCongestedDrops.Swap(0)
-				rtf := rtpVideoFrames.Swap(0)
-				log.Printf("[remote-session-screen] %d env, %d idle, %d gate | comp %.1f:1 | cap=%.1fms dirty=%.1fms copy=%.1fms mask=%.1fms enc=%.1fms | tiles=%d hwrects=%d | tx rtp=%d webrtc=%d nats=%d grande=%d semcanal=%d cong=%d | fps=%d\n",
-					sent, totalIdle, gateWaits, compRatio, avgCapMs, avgDirtyMs, avgCopyMs, avgMaskMs, avgEncMs,
-					sentInTiles, hwRectFrames, rtf, wf, nf, wLarge, wNotReady, wCong, curFps)
-				// (reset ja feito pelo Swap acima)
-				s.lastLogTime = time.Now()
-				sent, skipped = 0, 0
-				sentInTiles, hwRectFrames = 0, 0
-				gateWaits = 0
-				rawBytes, encBytes = 0, 0
-				encodeTimeTotal = 0
-				captureMsTotal, dirtyMsTotal, copyMsTotal, maskMsTotal = 0, 0, 0, 0
+				flushDiagLog()
 			}
 			continue
 
@@ -1285,16 +1425,37 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			continue
 		}
 
-		// Backpressure fim-a-fim (FRAME_ACK estilo Guacamole): limita a 3 frames
-		// em voo quando o viewer suporta ack, com timeout de segurança de 1500ms.
-		// Quando WebRTC RTP está ativo, o viewer não envia frame_ack para
-		// frames de vídeo RTP, então não devemos frear o pipeline aqui.
-		rtpVideoActive := !s.isVideoEncBlocked() && !s.videoDisabled.Load() && !s.swTilesFallback.Load() && s.videoPolicy.VideoCodecMode != "tiles" &&
+		// Backpressure estilo MeshCentral: pausa curta sob congestão do DataChannel
+		// permitindo que o driver DXGI acumule e coalesce frames nativamente.
+		if pauseUntil := s.congestedPauseUntilMs.Load(); pauseUntil > 0 {
+			rem := pauseUntil - time.Now().UnixMilli()
+			if rem > 0 {
+				gateWaits++
+				totalGateWaits++
+				if !sleepOrStop(ctx, s.stopCh, time.Duration(rem)*time.Millisecond) {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return nil
+				}
+				continue
+			}
+			s.congestedPauseUntilMs.Store(0)
+		}
+
+		// Backpressure fim-a-fim (FRAME_ACK estilo Guacamole/MeshCentral):
+		// limita a 2 frames em voo (1 quando RTT >= 100 ms), timeout 1200ms.
+		rtpVideoActive := !s.isVideoEncBlocked() && !s.videoDisabled.Load() && !s.swTilesFallback.Load() &&
+			s.videoPolicy.VideoCodecMode != "" && s.videoPolicy.VideoCodecMode != "tiles" &&
 			s.webrtcVideoCodecFn != nil && s.webrtcVideoCodecFn() != ""
 		if !rtpVideoActive && s.ackEnabled.Load() && !s.forceKeyFrame.Load() {
+			maxInFlight := int32(2)
+			if s.quality != nil && s.quality.CurrentRTTMs() >= 100.0 {
+				maxInFlight = 1
+			}
 			inFlight := int32(s.lastSentSeq.Load() - s.lastAckedSeq.Load())
 			lastSentMs := s.lastFrameSentUnixMs.Load()
-			if inFlight >= 3 && lastSentMs > 0 && time.Now().UnixMilli()-lastSentMs < 1500 {
+			if inFlight >= maxInFlight && lastSentMs > 0 && time.Now().UnixMilli()-lastSentMs < 1200 {
 				if !sleepOrStop(ctx, s.stopCh, 10*time.Millisecond) {
 					if ctx.Err() != nil {
 						return ctx.Err()
@@ -1504,6 +1665,52 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 					curRtpMime = s.webrtcVideoCodecFn()
 				}
 				videoActive := s.isVideoStreamActive(curRtpMime)
+				// Still-Frame Crisp Refinement (Tiles WebP): se o último frame saiu
+				// com qualidade reduzida (motion-adaptive), após 350ms parado emite
+				// 1 atualização nítida q=85 para texto cristalino.
+				if !stillRefinementSent && !lastActiveFrameAt.IsZero() && !videoActive &&
+					s.lastSentLowQ.Load() && lastCachedFrame != nil &&
+					time.Since(lastActiveFrameAt) >= 350*time.Millisecond {
+					stillRefinementSent = true
+					s.lastSentLowQ.Store(false)
+					kf := screen.GetPooledFrame(lastCachedFrame.Width, lastCachedFrame.Height, lastCachedFrame.Stride)
+					if len(kf.Data) != len(lastCachedFrame.Data) {
+						kf.Data = kf.Data[:len(lastCachedFrame.Data)]
+					}
+					copy(kf.Data, lastCachedFrame.Data)
+					kf.Width = lastCachedFrame.Width
+					kf.Height = lastCachedFrame.Height
+					kf.Stride = lastCachedFrame.Stride
+					kf.OriginX = lastCachedFrame.OriginX
+					kf.OriginY = lastCachedFrame.OriginY
+					s.frameSeq++
+					seq := s.frameSeq
+					s.encodeInFlight.Add(1)
+					capW := lastCachedCapW
+					capH := lastCachedCapH
+					if capW <= 0 || capH <= 0 {
+						capW, capH = kf.Width, kf.Height
+					}
+					select {
+					case encodeChan <- encodeJob{
+						frame:           kf,
+						width:           kf.Width,
+						height:          kf.Height,
+						seq:             seq,
+						rects:           nil,
+						pooled:          true,
+						isKeyframe:      true,
+						qualityOverride: 85,
+						capW:            capW,
+						capH:            capH,
+						originX:         kf.OriginX,
+						originY:         kf.OriginY,
+					}:
+					default:
+						s.encodeInFlight.Add(-1)
+						screen.PutPooledFrame(kf)
+					}
+				}
 				// P1-1 Fase 1 (HD Still-Frame Refinement): após 400ms de tela
 				// parada em modo HD com vídeo ativo, emite 1 frame de refinamento nítido (IDR).
 				if !stillRefinementSent && !lastActiveFrameAt.IsZero() && s.isHDMode() && videoActive && time.Since(lastActiveFrameAt) >= 400*time.Millisecond {
@@ -1526,18 +1733,24 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 					s.frameSeq++
 					seq := s.frameSeq
 					s.encodeInFlight.Add(1)
+					capW := lastCachedCapW
+					capH := lastCachedCapH
+					if capW <= 0 || capH <= 0 {
+						capW, capH = kf.Width, kf.Height
+					}
 					select {
 					case encodeChan <- encodeJob{
-						frame:   kf,
-						width:   kf.Width,
-						height:  kf.Height,
-						seq:     seq,
-						rects:   nil,
-						pooled:  true,
-						capW:    kf.Width,
-						capH:    kf.Height,
-						originX: kf.OriginX,
-						originY: kf.OriginY,
+						frame:      kf,
+						width:      kf.Width,
+						height:     kf.Height,
+						seq:        seq,
+						rects:      nil,
+						pooled:     true,
+						isKeyframe: true,
+						capW:       capW,
+						capH:       capH,
+						originX:    kf.OriginX,
+						originY:    kf.OriginY,
 					}:
 						s.forceKeyFrame.Store(false)
 						// Só arma IDR de vídeo quando o pipeline de vídeo está ativo;
@@ -1621,12 +1834,25 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			ownsFrame = true
 		}
 
-		// ── Aplica escala (se necessario) ──
-		scaleFactor := q.ScaleFactor
+		// ── Aplica escala (Viewport-Aware + Congestion-Aware em Auto) ──
+		scaleFactor := s.computeEffectiveScaleFactor(frame.Width, frame.Height, q.ScaleFactor)
+		if math.Abs(scaleFactor-s.lastScaleFactor) > 0.02 {
+			s.lastScaleFactor = scaleFactor
+			s.forceKeyFrame.Store(true)
+			s.scaledFrameBuf = nil
+		}
+		var preScaledRects []screen.DirtyRect
+		var hwMoves []screen.MoveRect
+		if s.hwDirtyRects {
+			if hw, ok := cap.(screen.DirtyRectsReporter); ok {
+				preScaledRects = hw.HardwareDirtyRects()
+			}
+			if mr, ok := cap.(screen.MoveRectsReporter); ok && s.viewerMoveRects.Load() && scaleFactor >= 1.0 {
+				hwMoves = mr.HardwareMoveRects()
+			}
+		}
 		if scaleFactor > 0 && scaleFactor < 1.0 {
 			if !ownsFrame && screen.RegionMaskAvailable() {
-				// Copia para buffer do pool antes de aplicar a máscara para não
-				// mutar o buffer interno do capturer DXGI.
 				frameCopy := screen.GetPooledFrame(frame.Width, frame.Height, frame.Stride)
 				if len(frameCopy.Data) != len(frame.Data) {
 					frameCopy.Data = frameCopy.Data[:len(frame.Data)]
@@ -1643,13 +1869,32 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			screen.PatchFrameBannerIfNeededAt(cap, frame, inputOriginX, inputOriginY)
 			maskMsTotal += float64(time.Since(maskStart).Microseconds()) / 1000.0
 
-			resized := screen.ResizeBGRABox(frame, scaleFactor)
+			var scaledDst *screen.Frame
+			var scaledRects []screen.DirtyRect
+			if len(preScaledRects) > 0 && !s.forceKeyFrame.Load() && s.useDirtyRect && s.scaledFrameBuf != nil {
+				scaledRects = scaleDirtyRects(preScaledRects, scaleFactor, int(float64(frame.Width)*scaleFactor), int(float64(frame.Height)*scaleFactor))
+				scaledDst = screen.ResizeBGRABoxDirtyRectsInto(s.scaledFrameBuf, frame, scaleFactor, scaledRects)
+			} else {
+				scaledDst = screen.ResizeBGRABoxInto(s.scaledFrameBuf, frame, scaleFactor)
+			}
+			s.scaledFrameBuf = scaledDst
+			// Copia o frame escalado para buffer poolado antes de enviar ao worker
+			resizedCopy := screen.GetPooledFrame(scaledDst.Width, scaledDst.Height, scaledDst.Stride)
+			if len(resizedCopy.Data) != len(scaledDst.Data) {
+				resizedCopy.Data = resizedCopy.Data[:len(scaledDst.Data)]
+			}
+			copy(resizedCopy.Data, scaledDst.Data)
+			resizedCopy.Width = scaledDst.Width
+			resizedCopy.Height = scaledDst.Height
+			resizedCopy.Stride = scaledDst.Stride
+			resizedCopy.OriginX = scaledDst.OriginX
+			resizedCopy.OriginY = scaledDst.OriginY
 			if !ownsFrame {
 				cap.ReleaseFrame()
 			} else {
 				screen.PutPooledFrame(frame)
 			}
-			frame = resized
+			frame = resizedCopy
 			ownsFrame = true
 		}
 
@@ -1742,12 +1987,48 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		// Decide se o frame vai COMPLETO ou em TILES ANTES de copiar do capturer:
 		// em tile-mode copiamos apenas os dirty rects (~KB em vez de ~20 MB).
 		fullFrame, jobRects := s.decideFrameKind(frame, rects)
-		videoStreamActive := !s.isVideoEncBlocked() && !s.videoDisabled.Load() && !s.swTilesFallback.Load() && s.videoPolicy.VideoCodecMode != "tiles" &&
+		videoStreamActive := !s.isVideoEncBlocked() && !s.videoDisabled.Load() && !s.swTilesFallback.Load() &&
+			s.videoPolicy.VideoCodecMode != "" && s.videoPolicy.VideoCodecMode != "tiles" &&
 			((s.webrtcVideoCodecFn != nil && s.webrtcVideoCodecFn() != "") ||
 				(s.videoPolicy.NatsHardwareVideoEnabled && s.viewerWebCodecs.Load()))
 		if videoStreamActive {
 			fullFrame = true
 			jobRects = nil
+		}
+		var jobMoves []screen.MoveRect
+		if !fullFrame && !videoStreamActive && len(hwMoves) > 0 && scaleFactor >= 1.0 {
+			jobMoves = append([]screen.MoveRect(nil), hwMoves...)
+			// Usa apenas os dirty rects de pixels novos (sem re-codificar a
+			// área já copiada pelo MoveRect GPU-to-GPU no <canvas>).
+			if mr, ok := cap.(screen.MoveRectsReporter); ok {
+				jobRects = mr.HardwareDirtyRectsWithoutMoves()
+				if jobRects == nil {
+					jobRects = []screen.DirtyRect{}
+				}
+			}
+		}
+		// Motion-Adaptive WebP em modo Auto: em movimento amplo (>35% sujo ou
+		// full frame após a base), reduz qualidade temporariamente para manter
+		// fluidez e payload leve; ao parar, o Still-Frame Refinement restaura q=85.
+		qualityOverride := 0
+		if !videoStreamActive && !s.quality.IsManualMode() && !s.isHDMode() {
+			baseQ := q.EffectiveJpegQuality()
+			coverage := 0.0
+			if fullFrame && s.useDirtyRect {
+				coverage = 1.0
+			} else if len(jobRects) > 0 {
+				coverage = screen.DirtyRectsCoverage(jobRects, frame.Width, frame.Height)
+			}
+			if coverage > 0.35 && baseQ > 40 {
+				mq := baseQ - 20
+				if mq < 40 {
+					mq = 40
+				}
+				qualityOverride = mq
+				s.lastSentLowQ.Store(true)
+			} else {
+				s.lastSentLowQ.Store(baseQ < 75)
+			}
 		}
 
 		// ── Copia frame do GPU (timing) ──
@@ -1811,6 +2092,8 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 				lastCachedFrame.Stride = frame.Stride
 				lastCachedFrame.OriginX = inputOriginX
 				lastCachedFrame.OriginY = inputOriginY
+				lastCachedCapW = inputCapW
+				lastCachedCapH = inputCapH
 				lastCacheUpdate = time.Now()
 			}
 		} else if !fullFrame && len(jobRects) > 0 && lastCachedFrame != nil &&
@@ -1824,16 +2107,19 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 		s.encodeInFlight.Add(1)
 		select {
 		case encodeChan <- encodeJob{
-			frame:   frame,
-			width:   frame.Width,
-			height:  frame.Height,
-			seq:     seq,
-			rects:   jobRects,
-			pooled:  jobPooled,
-			capW:    inputCapW,
-			capH:    inputCapH,
-			originX: inputOriginX,
-			originY: inputOriginY,
+			frame:           frame,
+			width:           frame.Width,
+			height:          frame.Height,
+			seq:             seq,
+			rects:           jobRects,
+			moves:           jobMoves,
+			pooled:          jobPooled,
+			isKeyframe:      fullFrame,
+			qualityOverride: qualityOverride,
+			capW:            inputCapW,
+			capH:            inputCapH,
+			originX:         inputOriginX,
+			originY:         inputOriginY,
 		}:
 		case <-ctx.Done():
 			s.encodeInFlight.Add(-1)

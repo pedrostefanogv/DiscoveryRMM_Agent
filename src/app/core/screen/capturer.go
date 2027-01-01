@@ -124,6 +124,28 @@ type HardwareDirtyRectsReporter interface {
 	HasHardwareDirtyRects() bool
 }
 
+// MoveRect representa uma cópia de região na própria tela (scroll de janela,
+// arrasto), vinda do DXGI GetFrameMoveRects. Em vez de recomprimir os pixels
+// que o viewer já possui no <canvas>, enviamos apenas 12 bytes de comando.
+type MoveRect struct {
+	SrcX   int `json:"srcX"`
+	SrcY   int `json:"srcY"`
+	DstX   int `json:"dstX"`
+	DstY   int `json:"dstY"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+// MoveRectsReporter é implementado por capturers que expõem regiões movidas
+// (COPY_RECT) separadas dos dirty rects de pixels novos.
+type MoveRectsReporter interface {
+	HardwareMoveRects() []MoveRect
+	// HardwareDirtyRectsWithoutMoves retorna apenas os dirty rects de pixels
+	// novos (sem as áreas já cobertas por MoveRects), evitando re-codificar em
+	// WebP os pixels que o <canvas> já moveu via COPY_RECT.
+	HardwareDirtyRectsWithoutMoves() []DirtyRect
+}
+
 // DirtyRectsReporter é implementado por capturers que, ALÉM de saberem que a
 // tela mudou, sabem ONDE mudou — pela GPU, de graça.
 //

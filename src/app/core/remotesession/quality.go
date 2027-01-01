@@ -99,10 +99,13 @@ type QualityManager struct {
 	netstatsSeen   bool
 	lastNetstatsAt time.Time
 
-	// Sinais de máquina e pressão de transporte (REMB) para adaptação real no Auto.
-	machinePerf     MachinePerfSnapshot
-	rembCapKbps     int
-	rembDesiredKbps int
+	// Sinais de máquina e pressão de transporte (REMB/bufferbloat) para adaptação real no Auto.
+	machinePerf      MachinePerfSnapshot
+	rembCapKbps      int
+	rembDesiredKbps  int
+	baselineRttMs    float64
+	baselineRttAt    time.Time
+	congestedDrops   int64
 
 	// ── Recovery frame (padrão ControlR, FrameBasedCapturer.cs) ──
 	// sentQuality: qualidade com que o ÚLTIMO frame foi efetivamente enviado.
@@ -482,14 +485,18 @@ func (qm *QualityManager) ConsumeRecoveryFrame() bool {
 	return true
 }
 
-// UpdateNetworkMetrics recebe o feedback do VIEWER (netstats a cada 2s). O
-// bitrate recebido fica para telemetria, mas só perda, jitter, fila/RTT da
-// versão 2 movem a qualidade. A adaptação é feita aqui, na janela de rede, e
-// não depende de um frame nosso ser enviado no instante do feedback.
+// UpdateNetworkMetrics recebe o feedback do VIEWER (netstats a cada 2s).
 func (qm *QualityManager) UpdateNetworkMetrics(fb NetworkFeedback, now time.Time) {
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
-	qm.rttMs = fb.RTTMs
+	if fb.RTTMs > 0 {
+		qm.rttMs = fb.RTTMs
+		// Atualiza baseline deslizante (mínimo em 60s) para detectar bufferbloat.
+		if qm.baselineRttMs <= 0 || fb.RTTMs < qm.baselineRttMs || now.Sub(qm.baselineRttAt) > 60*time.Second {
+			qm.baselineRttMs = fb.RTTMs
+			qm.baselineRttAt = now
+		}
+	}
 	qm.recvKbps = fb.RecvKbps
 	qm.recvFrames = fb.RecvFrames
 	qm.lossPct = fb.LossPct
@@ -506,17 +513,53 @@ func (qm *QualityManager) UpdateNetworkMetrics(fb NetworkFeedback, now time.Time
 	}
 }
 
+// NotifyCongestionDrop sinaliza descarte de frame no DataChannel/transporte
+// para que o Auto reduza qualidade e FPS mesmo sem esperar o próximo netstats.
+func (qm *QualityManager) NotifyCongestionDrop() {
+	qm.mu.Lock()
+	qm.congestedDrops++
+	qm.mu.Unlock()
+}
+
+// CurrentRTTMs retorna o último RTT medido (ms) para ajuste dinâmico de backpressure.
+func (qm *QualityManager) CurrentRTTMs() float64 {
+	qm.mu.RLock()
+	defer qm.mu.RUnlock()
+	return qm.rttMs
+}
+
+// IsBufferbloatActive indica inflação significativa de latência (bufferbloat).
+func (qm *QualityManager) IsBufferbloatActive() bool {
+	qm.mu.RLock()
+	defer qm.mu.RUnlock()
+	return qm.isBufferbloatLocked(qm.rttMs)
+}
+
+func (qm *QualityManager) isBufferbloatLocked(rttMs float64) bool {
+	if rttMs <= 0 || qm.baselineRttMs <= 0 {
+		return false
+	}
+	threshold := qm.baselineRttMs * 1.8
+	if qm.baselineRttMs+45.0 > threshold {
+		threshold = qm.baselineRttMs + 45.0
+	}
+	return rttMs > threshold
+}
+
 // adapt roda a cada 2s e move a escada de qualidade do modo AUTO em passos de
-// 10, combinando evidências de rede (perda/jitter/fila/RTT/REMB) com carga real
-// da máquina (CPU com histerese 85%/65%, avgEncodeMs vs orçamento do quadro,
-// videoSkips). Em SW sob carga, reduz FPS teto (30 -> 20 -> 15) antes de
-// comprimir bppf abaixo de 0,040 em telas >= 1080p.
+// 10, combinando evidências de rede (perda/jitter/fila/RTT/bufferbloat/REMB),
+// drops locais de congestão e carga real da máquina.
 func (qm *QualityManager) adaptLocked(fb NetworkFeedback) {
 	if qm.manualMode || !qm.netstatsSeen || time.Since(qm.lastNetstatsAt) > netstatsStaleAfter {
 		return
 	}
-	if qm.recvFrames <= 0 || !fb.HasCongestionEvidence() {
-		return // tela ociosa ou viewer antigo: manter, nunca adivinhar
+	drops := qm.congestedDrops
+	qm.congestedDrops = 0
+	if qm.recvFrames <= 0 && drops <= 0 {
+		return // tela ociosa sem congestão: manter
+	}
+	if !fb.HasCongestionEvidence() && drops <= 0 {
+		return
 	}
 
 	nominalFps := qm.current.EffectiveFps()
@@ -533,21 +576,24 @@ func (qm *QualityManager) adaptLocked(fb NetworkFeedback) {
 
 	rembHeavy := qm.rembCapKbps > 0 && qm.rembDesiredKbps > 0 &&
 		float64(qm.rembCapKbps) < 0.7*float64(qm.rembDesiredKbps)
+	bufferbloat := qm.isBufferbloatLocked(fb.RTTMs)
 
 	cpuGood := cpu < 0 || cpu < 65.0
 	encodeGood := qm.machinePerf.AvgEncodeMs <= 0 || qm.machinePerf.AvgEncodeMs < 0.5*frameBudgetMs
 	hostGood := cpuGood && encodeGood && !skipsHeavy
 
 	netDown := fb.LossPct >= adaptiveLossDownPct || fb.JitterMs >= adaptiveJitterDownMs ||
-		fb.FrameAgeMs >= adaptiveFrameAgeDownMs || fb.RTTMs >= adaptiveRTTDownMs || rembHeavy
+		fb.FrameAgeMs >= adaptiveFrameAgeDownMs || fb.RTTMs >= adaptiveRTTDownMs ||
+		rembHeavy || bufferbloat || drops > 0
 	down := netDown || hostHeavy
-	good := hostGood && !rembHeavy && fb.LossPct < adaptiveLossGoodPct && fb.JitterMs < adaptiveJitterGoodMs &&
+	good := hostGood && !rembHeavy && !bufferbloat && drops == 0 &&
+		fb.LossPct < adaptiveLossGoodPct && fb.JitterMs < adaptiveJitterGoodMs &&
 		fb.FrameAgeMs < adaptiveFrameAgeGoodMs && fb.RTTMs < adaptiveRTTGoodMs
 
 	switch {
 	case down:
 		steppedFps := false
-		if (qm.machinePerf.IsSW && hostHeavy) || rembHeavy {
+		if netDown || (qm.machinePerf.IsSW && hostHeavy) {
 			switch {
 			case qm.current.adaptiveMaxFps == 0 || qm.current.adaptiveMaxFps > 20:
 				qm.current.adaptiveMaxFps = 20
@@ -555,12 +601,16 @@ func (qm *QualityManager) adaptLocked(fb NetworkFeedback) {
 			case qm.current.adaptiveMaxFps > 15:
 				qm.current.adaptiveMaxFps = 15
 				steppedFps = true
+			case qm.current.adaptiveMaxFps > 12:
+				qm.current.adaptiveMaxFps = 12
+				steppedFps = true
+			case qm.current.adaptiveMaxFps > 8:
+				qm.current.adaptiveMaxFps = 8
+				steppedFps = true
 			}
 		}
 		isHighRes := qm.machinePerf.Width*qm.machinePerf.Height >= 1920*1080
 		nextQ := qm.autoImageQ - 10
-		// Em SW sob carga em >= 1080p, reduz FPS (30 -> 20 -> 15) antes de
-		// comprimir bppf abaixo de 0,040 (q < 30 na curva 0,015..0,115).
 		protectBpp := steppedFps && isHighRes && autoQualityBpp(nextQ) < 0.040
 		if !protectBpp && qm.autoImageQ > imageQualityMin {
 			qm.autoImageQ -= 10
@@ -573,9 +623,14 @@ func (qm *QualityManager) adaptLocked(fb NetworkFeedback) {
 				qm.autoImageQ += 10
 			}
 			if qm.current.adaptiveMaxFps > 0 {
-				if qm.current.adaptiveMaxFps < 20 {
+				switch {
+				case qm.current.adaptiveMaxFps < 12:
+					qm.current.adaptiveMaxFps = 12
+				case qm.current.adaptiveMaxFps < 15:
+					qm.current.adaptiveMaxFps = 15
+				case qm.current.adaptiveMaxFps < 20:
 					qm.current.adaptiveMaxFps = 20
-				} else {
+				case qm.baselineRttMs > 0 && qm.baselineRttMs < 20:
 					qm.current.adaptiveMaxFps = 0
 				}
 			}
@@ -584,7 +639,6 @@ func (qm *QualityManager) adaptLocked(fb NetworkFeedback) {
 	default:
 		qm.goodStreak = 0
 	}
-	// Consome videoSkips da janela já avaliada para evitar degradação presa.
 	qm.machinePerf.VideoSkips = 0
 	qm.current.overrideImageQ = qm.autoImageQ
 }
