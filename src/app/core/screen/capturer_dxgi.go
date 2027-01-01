@@ -1207,6 +1207,54 @@ func (c *dxgiCapturer) DXGIHealth() (int64, int) {
 	return c.realDxgiFrames.Load(), int(c.consecutiveTimeouts.Load())
 }
 
+// ProbeGDIChanged faz uma sonda GDI rápida (~2ms) sem alterar c.frameBuf e
+// verifica se houve mudança real de pixels em relação a ref. Evita falso
+// positivo em PCs físicos saudáveis cuja tela apenas ficou parada.
+func (c *dxgiCapturer) ProbeGDIChanged(ref *Frame) bool {
+	c.mu.Lock()
+	ox, oy, w, h := c.originX, c.originY, c.width, c.height
+	c.mu.Unlock()
+	if ref == nil || w <= 0 || h <= 0 || len(ref.Data) == 0 {
+		return false
+	}
+	gdi, err := NewGDICapturerRegion(ox, oy, w, h)
+	if err != nil {
+		return false
+	}
+	defer gdi.Close()
+	src, err := gdi.AcquireNextFrame()
+	if err != nil || src == nil || len(src.Data) == 0 {
+		return false
+	}
+	defer gdi.ReleaseFrame()
+	// Se ref foi escalado (downscale ativo), compara apenas contra a última
+	// cópia nativa em c.frameBuf; caso contrário compara diretamente com ref.
+	c.mu.Lock()
+	cmpBuf := c.frameBuf
+	c.mu.Unlock()
+	if len(cmpBuf) < src.Width*src.Height*4 {
+		cmpBuf = ref.Data
+	}
+	rowBytes := src.Width * 4
+	if len(cmpBuf) < rowBytes*src.Height {
+		return false
+	}
+	// Amostra 1 a cada 4 linhas (rápido: <0.5ms em 1080p)
+	for y := 0; y < src.Height; y += 4 {
+		sOff := y * src.Stride
+		cOff := y * rowBytes
+		if sOff+rowBytes > len(src.Data) || cOff+rowBytes > len(cmpBuf) {
+			break
+		}
+		for i := 0; i+8 <= rowBytes; i += 8 {
+			if *(*uint64)(unsafe.Pointer(&src.Data[sOff+i])) != *(*uint64)(unsafe.Pointer(&cmpBuf[cOff+i])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *dxgiCapturer) Name() string { return "dxgi" }
 
 var _ Capturer = (*dxgiCapturer)(nil)

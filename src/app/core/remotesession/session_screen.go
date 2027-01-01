@@ -225,6 +225,7 @@ type SessionScreen struct {
 	lastSentLowQ          atomic.Bool
 	stillRefineNeeded     atomic.Bool
 	dxgiSilentDead        atomic.Bool // true quando DXGI abre mas só retorna WAIT_TIMEOUT (VM/Proxmox)
+	lastKeyFrameReqUnixMs atomic.Int64
 
 	// Estatisticas para log/metrics
 	lastLogTime     time.Time
@@ -1661,16 +1662,18 @@ func (s *SessionScreen) Start(ctx context.Context, fps int) error {
 			if errors.Is(err, screen.ErrNoNewFrame) || err.Error() == "timeout" {
 				totalIdle++
 				consecutiveIdle++
-				// Detecta DXGI "mudo" (comum em VMs Proxmox/VirtIO/QXL): abre sem erro
-				// mas nunca entrega um frame DXGI real (100% WAIT_TIMEOUT). Após 6
-				// timeouts (~1.2s) com 0 frames reais, alterna imediatamente para GDI
-				// (BitBlt ~3ms + DirtyDetector 32x32 tiles em ~1ms).
+				// Detecta DXGI "mudo" (VM Proxmox/VirtIO/QXL): só alterna para GDI
+				// quando uma sonda GDI rápida (~2ms) PROVA que a tela realmente mudou
+				// enquanto o DXGI retornou WAIT_TIMEOUT com 0 frames reais — evitando
+				// qualquer falso positivo em PCs físicos com tela parada.
 				if hr, ok := cap.(screen.DXGIHealthReporter); ok {
 					realFrames, timeouts := hr.DXGIHealth()
-					if realFrames == 0 && timeouts >= 6 {
-						s.dxgiSilentDead.Store(true)
-						s.swapCapturer("gdi", "DXGI sem frames reais (VM/display virtual) — alternando para GDI + tiles")
-						continue
+					if realFrames == 0 && timeouts >= 5 && timeouts%5 == 0 && lastCachedFrame != nil {
+						if hr.ProbeGDIChanged(lastCachedFrame) {
+							s.dxgiSilentDead.Store(true)
+							s.swapCapturer("gdi", "DXGI mudo confirmado por sonda GDI (VM/display virtual) — alternando para GDI + tiles")
+							continue
+						}
 					}
 				}
 				curRtpMime := ""
@@ -2520,15 +2523,18 @@ func (s *SessionScreen) swapCapturer(kind, reason string) {
 // do navegador) — o canvas pode ter sido descartado pelo browser e sem isso
 // a tela ficaria preta até a próxima mudança de pixels na máquina remota.
 func (s *SessionScreen) RequestKeyFrame() {
+	now := time.Now().UnixMilli()
+	prev := s.lastKeyFrameReqUnixMs.Load()
+	if prev > 0 && now-prev < 250 && s.forceKeyFrame.Load() {
+		return // coalesca rajadas de keyframes em <250ms (ex.: +OK + connected + media open)
+	}
+	s.lastKeyFrameReqUnixMs.Store(now)
 	if cap := s.currentCapturer(); cap != nil {
 		if ff, ok := cap.(screen.FullFrameForcer); ok {
 			ff.ForceFullFrame()
 		}
 	}
 	s.forceKeyFrame.Store(true)
-	// Pedido de keyframe do viewer (aba voltou, PLI do browser, recovery) tem
-	// que virar IDR NOVO no encoder de vídeo: só o frame completo não basta,
-	// porque o decoder do browser não ressincroniza sem IDR/SPS-PPS.
 	s.forceVideoIDR.Store(true)
 	log.Printf("[remote-session-screen] keyframe solicitado pelo viewer (sessionId=%s)\n", s.sessionID)
 }
