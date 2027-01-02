@@ -674,6 +674,39 @@ func (s *Service) UpgradeFromSource(installationType, packageID string) (string,
 	return out, err
 }
 
+// UpgradeWingetWithPolicy executa upgrade Winget endurecido respeitando a fila
+// única de pacotes (F3): valida fonte permitida, rejeita --ignore-security-hash,
+// impõe --scope machine em auto-patch e checa apps em uso antes do upgrade.
+func (s *Service) UpgradeWingetWithPolicy(packageID string, policy winget.UpgradePolicy) winget.UpgradeResult {
+	release, ok := s.tryLockPackageOperation()
+	if !ok {
+		return winget.UpgradeResult{
+			PackageID:    strings.TrimSpace(packageID),
+			ExitCode:     1,
+			Status:       winget.StatusFailed,
+			FailureClass: "queue_busy",
+			Error:        fmt.Sprintf("fila de pacotes ocupada: outra operação não terminou em %s", packageOperationQueueTimeout),
+		}
+	}
+	defer release()
+	done := s.beginActivity("atualização")
+	if done != nil {
+		defer done()
+	}
+
+	packageID = strings.TrimSpace(packageID)
+	s.logf("[software-update " + packageID + "] " + time.Now().Format("15:04:05"))
+
+	res := winget.NewClient(5*time.Minute).UpgradeWithPolicy(s.ctx(), packageID, "", "", policy, nil)
+	if res.Output != "" {
+		s.logf(res.Output)
+	}
+	if res.Status == winget.StatusSucceeded || res.Status == winget.StatusNoOp {
+		s.scheduleInventoryRefreshAfterPackageChange("upgrade", packageID)
+	}
+	return res
+}
+
 // InstallFromSource instala um pacote do catálogo sem consultar a política
 // da loja. Usado pelo comando remoto de instalação do dashboard (o servidor
 // aplica o gate de confirmação antes de despachar). Continua passando pelo

@@ -23,6 +23,7 @@ import (
 	"discovery/app/core/maintenance"
 	"discovery/app/core/mcp"
 	"discovery/app/core/models"
+	"discovery/app/core/netprobe"
 	"discovery/app/core/platform"
 	"discovery/app/core/printer"
 	"discovery/app/core/remotedebug"
@@ -321,6 +322,30 @@ func (a *App) initAutomationWiring() {
 		}
 	}, func(line string) {
 		a.Logs.Append("[automation] " + line)
+	})
+	a.NetProbeMgr = netprobe.NewManager(netprobe.Config{
+		BaseURLFunc: func() string {
+			cfg := a.getDebugConfigInternal()
+			scheme := strings.TrimSpace(cfg.ApiScheme)
+			server := strings.TrimSpace(cfg.ApiServer)
+			if scheme == "" || server == "" {
+				return ""
+			}
+			return scheme + "://" + server
+		},
+		AuthHeader: func() string {
+			tok := strings.TrimSpace(a.getDebugConfigInternal().AuthToken)
+			if tok == "" {
+				return ""
+			}
+			return "Bearer " + tok
+		},
+		AgentID: func() string {
+			return strings.TrimSpace(a.getDebugConfigInternal().AgentID)
+		},
+		Logf: func(line string) {
+			a.Logs.Append("[netprobe] " + line)
+		},
 	})
 	a.packageManagerRouter = newAutomationPackageManagerRouter(a, a.AppsSvc)
 	a.AutomationSvc.SetPackageManager(a.packageManagerRouter)

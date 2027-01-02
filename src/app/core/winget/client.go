@@ -150,6 +150,67 @@ func (c *Client) UpgradeWithSwitches(ctx context.Context, id, silent, silentWith
 	return c.run(ctx, args...)
 }
 
+// UpgradeWithPolicy performs a hardened winget upgrade enforcing source
+// allowlist, rejecting --ignore-security-hash, checking machine scope for
+// auto-patch, and deferring when a protected app is currently running.
+func (c *Client) UpgradeWithPolicy(ctx context.Context, id, silent, silentWithProgress string, policy UpgradePolicy, listProcs func() ([]string, error)) UpgradeResult {
+	res := UpgradeResult{
+		PackageID:   strings.TrimSpace(id),
+		VersionFrom: strings.TrimSpace(policy.VersionFrom),
+		VersionTo:   strings.TrimSpace(policy.VersionTo),
+		Source:      strings.TrimSpace(policy.Source),
+		Scope:       NormalizeScope(policy.InstalledScope),
+	}
+
+	if policy.EnforceMachineScope && res.Scope == "user" {
+		res.ExitCode = 0
+		res.Status = StatusUserScopeSkipped
+		res.FailureClass = StatusUserScopeSkipped
+		return res
+	}
+
+	if !policy.AllowCloseRunningApp {
+		running, err := CheckRunningApps(res.PackageID, policy.ProcessNames, listProcs)
+		if err == nil && len(running) > 0 {
+			res.ExitCode = 0
+			res.Status = StatusDeferredAppInUse
+			res.FailureClass = StatusDeferredAppInUse
+			res.RunningApps = running
+			return res
+		}
+	}
+
+	args, validatedSource, err := BuildHardenedUpgradeArgs(res.PackageID, silent, silentWithProgress, policy)
+	if err != nil {
+		res.ExitCode = 2
+		res.Status = StatusSecurityBlocked
+		res.FailureClass = StatusSecurityBlocked
+		res.Error = err.Error()
+		return res
+	}
+	res.Source = validatedSource
+	if policy.EnforceMachineScope && res.Scope == "" {
+		res.Scope = "machine"
+	}
+
+	out, runErr := c.run(ctx, args...)
+	res.Output = out
+	if runErr != nil {
+		res.ExitCode = 1
+		res.Status = StatusFailed
+		res.Error = runErr.Error()
+		return res
+	}
+	if hasNoopUpgradeOutput(out) {
+		res.ExitCode = 0
+		res.Status = StatusNoOp
+		return res
+	}
+	res.ExitCode = 0
+	res.Status = StatusSucceeded
+	return res
+}
+
 func (c *Client) UpgradeAll(ctx context.Context) (string, error) {
 	return c.run(ctx,
 		"upgrade",
@@ -241,6 +302,9 @@ func acquireWingetRun(ctx context.Context) error {
 func releaseWingetRun() { <-wingetRunSem }
 
 func (c *Client) run(ctx context.Context, args ...string) (string, error) {
+	if err := RejectUnsafeArgs(args); err != nil {
+		return "", err
+	}
 	if err := acquireWingetRun(ctx); err != nil {
 		return "", err
 	}

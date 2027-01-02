@@ -15,6 +15,7 @@ import (
 	"discovery/app/core/logstore"
 	"discovery/app/core/mcp"
 	"discovery/app/core/netcost"
+	"discovery/app/core/netprobe"
 	"discovery/app/core/platform"
 	"discovery/app/core/screenshot"
 	"discovery/app/coreagent"
@@ -114,6 +115,7 @@ type App struct {
 	mcpRegistry *mcp.Registry
 	chatSvc     *chat.Service
 	psadtSvc    *psadt.Service
+	NetProbeMgr *netprobe.Manager
 
 	// ── Chat de suporte vinculado ao chamado ──
 	// Estado 100% em memória (sem persistência no agent) + a janela dedicada,

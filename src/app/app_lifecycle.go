@@ -383,6 +383,14 @@ func (a *App) runStagedStartup(ctx context.Context) {
 			})
 		}
 
+		// Probe de rede (SNMP/ICMP/TCP): roda em background ocioso e so segura
+		// credenciais em RAM enquanto possuir lease ativo do site.
+		if a.NetProbeMgr != nil {
+			a.safeGo(func() {
+				a.NetProbeMgr.Run(ctx)
+			})
+		}
+
 		// Auto-update da Loja (F2): SÓ em ServiceMode e exclusivamente no Windows —
 		// Winget/Chocolatey não existem no Linux. Warm-up de 5 min + ciclos de 6h com jitter ≤ 30 min.
 		if runtime.GOOS == "windows" && a.AutoUpdateSvc != nil && a.RuntimeFlags.ServiceMode {

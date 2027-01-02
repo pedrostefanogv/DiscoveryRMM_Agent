@@ -47,6 +47,11 @@ func (a *App) handleAgentRuntimeCommand(parent context.Context, cmdType string, 
 		return a.handleRunSensorsCommand(parent, payload)
 	}
 
+	// Probe de rede (SNMP/ICMP/TCP): descoberta sob demanda no site ativo.
+	if isNetworkProbeDiscoverCommandType(cmdType) {
+		return a.handleNetworkProbeDiscoverCommand(parent, payload)
+	}
+
 	// Scripts de automação (RunNow / teste ao vivo / dry-run).
 	if isScriptCommandType(cmdType) {
 		return a.handleScriptCommand(parent, payload)

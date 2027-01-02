@@ -16,7 +16,84 @@ var (
 	ipv4UnspecifiedPrefix = netip.MustParsePrefix("0.0.0.0/8")
 	ipv4Broadcast         = netip.MustParseAddr("255.255.255.255")
 	awsIMDSv2IPv6         = netip.MustParseAddr("fd00:ec2::254")
+	rfc1918Prefixes       = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+	}
+	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 )
+
+// ValidateProbeTarget valida estritamente (sempre fail-closed) um destino de
+// probe de rede (SNMP/ICMP/TCP).
+//
+// Bloqueia incondicionalmente:
+//   - enderecos invalidos ou com zone ID IPv6
+//   - unspecified (0.0.0.0/8, ::)
+//   - loopback (127.0.0.0/8, ::1)
+//   - link-local e IMDS (169.254.0.0/16, fe80::/10, fd00:ec2::254)
+//   - multicast e broadcast (255.255.255.255)
+//   - IPs publicos
+//
+// Permite SOMENTE enderecos RFC 1918 contidos em allowedSubnets (e CGNAT
+// 100.64.0.0/10 apenas quando allowCgnat=true e tambem contido em allowedSubnets).
+func ValidateProbeTarget(ip netip.Addr, port int, allowedSubnets []netip.Prefix, allowCgnat bool) error {
+	if !ip.IsValid() {
+		return fmt.Errorf("probe bloqueado: IP invalido")
+	}
+	if ip.Zone() != "" {
+		return fmt.Errorf("probe bloqueado: zone ID IPv6 nao permitido")
+	}
+	ip = ip.Unmap()
+
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("probe bloqueado: porta invalida %d", port)
+	}
+	if isUnconditionalSSRF(ip) {
+		return fmt.Errorf("probe bloqueado (SSRF): %s:%d", ip, port)
+	}
+	if ip.IsLoopback() {
+		return fmt.Errorf("probe bloqueado (loopback): %s:%d", ip, port)
+	}
+	if len(allowedSubnets) == 0 {
+		return fmt.Errorf("probe bloqueado: nenhuma subnet permitida configurada")
+	}
+
+	isPrivateAllowed := false
+	if ip.Is4() {
+		for _, p := range rfc1918Prefixes {
+			if p.Contains(ip) {
+				isPrivateAllowed = true
+				break
+			}
+		}
+		if !isPrivateAllowed && allowCgnat && cgnatPrefix.Contains(ip) {
+			isPrivateAllowed = true
+		}
+	}
+	if !isPrivateAllowed {
+		return fmt.Errorf("probe bloqueado (IP nao privado/publico): %s", ip)
+	}
+
+	inAllowedSubnet := false
+	for _, sub := range allowedSubnets {
+		if !sub.IsValid() {
+			continue
+		}
+		masked := sub.Masked()
+		if masked.Addr().Is4In6() && masked.Bits() >= 96 {
+			masked = netip.PrefixFrom(masked.Addr().Unmap(), masked.Bits()-96).Masked()
+		}
+		if masked.Contains(ip) {
+			inAllowedSubnet = true
+			break
+		}
+	}
+	if !inAllowedSubnet {
+		return fmt.Errorf("probe bloqueado: IP %s fora das subnets permitidas do site", ip)
+	}
+	return nil
+}
 
 // IPResolver abstrai a resolucao DNS para permitir injecao em testes (anti-TOCTOU).
 type IPResolver interface {

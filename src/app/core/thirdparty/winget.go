@@ -2,6 +2,7 @@ package thirdparty
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"discovery/app/core/winget"
@@ -46,7 +47,24 @@ func (p *WingetProvider) Upgrade(ctx context.Context, id string) (string, error)
 	if !ValidWingetID(id) {
 		return "", ErrInvalidAppID
 	}
-	return p.client.Upgrade(ctx, id)
+	res := p.client.UpgradeWithPolicy(ctx, id, "", "", winget.UpgradePolicy{
+		Source:               "winget",
+		EnforceMachineScope:  true,
+		AllowCloseRunningApp: false,
+	}, nil)
+	switch res.Status {
+	case winget.StatusSucceeded, winget.StatusNoOp:
+		return res.Output, nil
+	case winget.StatusDeferredAppInUse, winget.StatusUserScopeSkipped:
+		return res.Status, fmt.Errorf("%s", res.Status)
+	case winget.StatusSecurityBlocked:
+		return res.Output, fmt.Errorf("upgrade bloqueado por politica de seguranca: %s", res.Error)
+	default:
+		if res.Error != "" {
+			return res.Output, fmt.Errorf("%s", res.Error)
+		}
+		return res.Output, fmt.Errorf("upgrade falhou com status %s", res.Status)
+	}
 }
 
 // ParseWingetUpgradable parseia a saida de "winget upgrade --output json".
